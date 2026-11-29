@@ -10,24 +10,21 @@ use serde::{Deserialize, Serialize};
 /// Top-level navigation tabs in the Kotodama desktop interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NavTab {
-    /// Deck selection, field mapping, and audio quality pre-flight view.
-    Setup,
     /// Active pronunciation practice modes (Mora, Pitch, and Shadowing).
     Practice,
     /// Daily streaks, accuracy trends, per-kana mistakes, and data exports.
     Dashboard,
-    /// Audio, VAD, playback speed, daily goal, and FSRS threshold configuration.
+    /// Deck sync, audio calibration, VAD, playback speed, daily goal, and FSRS settings.
     Settings,
 }
 
 impl NavTab {
     /// Ordered list of all primary navigation tabs.
-    pub const ALL: [Self; 4] = [Self::Setup, Self::Practice, Self::Dashboard, Self::Settings];
+    pub const ALL: [Self; 3] = [Self::Practice, Self::Dashboard, Self::Settings];
 
     /// Short display label for navigation buttons.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Setup => "Setup",
             Self::Practice => "Practice",
             Self::Dashboard => "Dashboard",
             Self::Settings => "Settings",
@@ -37,10 +34,9 @@ impl NavTab {
     /// Brief contextual subtitle describing the active view.
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Setup => "Connect your Anki deck, map note fields, and check reference audio.",
             Self::Practice => "Drill mora clarity, pitch contours, and sentence shadowing.",
             Self::Dashboard => "Track streaks, accuracy trends, and per-kana confusion pairs.",
-            Self::Settings => "Tune VAD silence timing, playback speed, daily goals, and FSRS.",
+            Self::Settings => "Manage Anki sync, mic gain, VAD timing, playback speed, and FSRS.",
         }
     }
 }
@@ -2393,7 +2389,11 @@ mod tests {
     }
 
     #[test]
-    fn deck_sync_report_formats_summary_line() {
+    fn nav_tab_has_three_tabs_without_setup_and_deck_sync_report_formats() {
+        assert_eq!(
+            NavTab::ALL,
+            [NavTab::Practice, NavTab::Dashboard, NavTab::Settings]
+        );
         let report = DeckSyncReport {
             deck_name: "Core 2k".to_string(),
             added_cards: 5,

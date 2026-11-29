@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use iced::alignment::Vertical;
 use iced::widget::text::Alignment as TextAlignment;
 use iced::widget::{
@@ -628,7 +628,7 @@ fn render_accuracy_charts_card<'a>(
     resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let today = Utc::now().date_naive();
+    let today = Local::now().date_naive();
     let series = snapshot.filtered_series(state.time_range, today);
 
     let mora_points: Vec<(String, f32)> = series

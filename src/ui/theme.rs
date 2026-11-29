@@ -254,6 +254,39 @@ pub fn toast_card_style(severity: ErrorSeverity) -> impl Fn(&Theme) -> container
     }
 }
 
+/// Translucent scrim style for modal dialog backdrops.
+pub fn modal_backdrop_style(theme: &Theme) -> container::Style {
+    let alpha = if tokens_for_theme(theme) == &DARK_TOKENS {
+        0.68
+    } else {
+        0.52
+    };
+    container::Style {
+        background: Some(Color::from_rgba(29.0 / 255.0, 25.0 / 255.0, 23.0 / 255.0, alpha).into()),
+        ..container::Style::default()
+    }
+}
+
+/// Elevated rounded dialog container style for modal overlays such as first-run deck onboarding.
+pub fn modal_dialog_style(theme: &Theme) -> container::Style {
+    let colors = tokens_for_theme(theme);
+    container::Style {
+        text_color: Some(colors.text_primary),
+        background: Some(colors.canvas_bg.into()),
+        border: Border {
+            color: colors.border,
+            width: 1.5,
+            radius: 20.0.into(),
+        },
+        shadow: Shadow {
+            color: colors.shadow_color,
+            offset: Vector::new(0.0, 12.0),
+            blur_radius: 32.0,
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Returns a button style closure for sidebar navigation entries.
 pub fn nav_button_style(is_active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
@@ -751,6 +784,11 @@ mod tests {
             let hovered_row = selectable_row_button_style(false)(&theme, button::Status::Hovered);
             assert_eq!(hovered_row.background, Some(colors.card_surface.into()));
             assert_eq!(hovered_row.border.color, colors.border);
+
+            let dialog = modal_dialog_style(&theme);
+            assert_eq!(dialog.background, Some(colors.canvas_bg.into()));
+            assert_eq!(dialog.border.color, colors.border);
+            assert!(modal_backdrop_style(&theme).background.is_some());
         }
     }
 }

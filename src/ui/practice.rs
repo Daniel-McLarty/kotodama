@@ -758,7 +758,7 @@ fn render_lobby<'a>(
             button(text("Open Deck Setup").size(14))
                 .padding([10, 16])
                 .style(theme::secondary_button_style)
-                .on_press(Message::SelectTab(NavTab::Setup)),
+                .on_press(Message::OpenSetupModal),
         ]
         .spacing(10)
         .align_y(Alignment::Center)

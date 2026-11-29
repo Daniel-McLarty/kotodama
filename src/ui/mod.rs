@@ -14,11 +14,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Error;
-use chrono::Utc;
+use chrono::{Local, NaiveDate, Utc};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, canvas, column, container, pick_list, row, scrollable, slider, space, stack, text,
-    toggler,
+    button, canvas, column, container, opaque, pick_list, row, scrollable, slider, space, stack,
+    text, toggler,
 };
 use iced::{
     Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
@@ -30,9 +30,10 @@ use crate::audio::capture::{self, MicMonitorHandle, RecordingSession};
 use crate::audio::{dsp, playback};
 use crate::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, AppErrorToast, AppSettings, CsvExportReport,
-    DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange, DecodedAudio, DeckAudioReport,
-    DeckConfig, DeckWorkspaceConfig, FsrsCardState, FsrsRating, FsrsSchedulingOutcome,
-    InputDeviceInfo, KanaSortOrder, MicLevelSnapshot, NavTab, PitchExtractionConfig,
+    DEFAULT_MIC_INPUT_GAIN, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
+    DecodedAudio, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport, DeckWorkspaceConfig,
+    FsrsCardState, FsrsRating, FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder,
+    MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, MicLevelSnapshot, NavTab, PitchExtractionConfig,
     PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult, PracticeMicViewState,
     PracticeMode, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
     ReferenceContourPreview, ResolvedTheme, ScoreThresholds, ThemePreference, VadConfig,
@@ -90,6 +91,10 @@ pub enum Message {
     SelectInputDevice(String),
     /// Adjusts the Voice Activity Detection RMS speech sensitivity threshold.
     SetVadRmsThreshold(f32),
+    /// Adjusts the software microphone input gain multiplier (`0.25x..=3.0x`).
+    SetMicInputGain(f32),
+    /// Resets the microphone input gain multiplier back to `1.0x`.
+    ResetMicInputGain,
     /// Adjusts the trailing silence auto-stop duration preset in milliseconds.
     SetVadSilenceMs(u64),
     /// Starts or stops the live microphone calibration level monitor in Settings.
@@ -149,8 +154,21 @@ pub enum Message {
     AudioPlaybackFinished(Result<(), String>),
     /// Validates and imports all graduated cards for the mapped deck, then saves config.
     ValidateAndSaveDeck,
-    /// Receives the validated deck config, learned cards, and GIGO audio report.
-    DeckImportCompleted(Result<(DeckConfig, Vec<AnkiCard>, DeckAudioReport), String>),
+    /// Receives the validated deck config, learned cards, and SQLite sync report.
+    DeckImportCompleted(Result<(DeckConfig, Vec<AnkiCard>, DeckSyncReport), String>),
+    /// Opens the Anki deck onboarding / management modal overlay.
+    OpenSetupModal,
+    /// Closes the Anki deck onboarding / management modal overlay.
+    CloseSetupModal,
+    /// Triggers an incremental Anki sync for the active deck while preserving FSRS history.
+    SyncActiveDeckFromAnki,
+    /// Receives the outcome of an incremental Anki deck sync.
+    #[allow(clippy::type_complexity)]
+    DeckSyncCompleted(
+        Result<(DeckConfig, Vec<AnkiCard>, DeckSyncReport, Option<PathBuf>), String>,
+    ),
+    /// Toggles automatic Anki sync checking on application launch.
+    ToggleAutoSyncOnLaunch(bool),
     /// Excludes the currently previewed card from Kotodama practice queues.
     ExcludePreviewCard,
     /// Restores a previously excluded card back into active practice for `deck_name`.
@@ -258,8 +276,8 @@ pub enum Message {
     PracticeKeyShortcut(PracticeShortcutAction),
     /// Increments the active practice session timer once per second.
     PracticeSessionTick,
-    /// Triggers a sample recoverable error toast from Settings for testing UX.
-    TriggerSampleError,
+    /// Periodically checks whether the local calendar date crossed midnight.
+    CalendarDateCheckTick,
     /// Requests a fresh SQLite analytics snapshot for the Dashboard view.
     DashboardRefreshRequested,
     /// Receives a loaded analytics snapshot for the Dashboard view.
@@ -286,6 +304,10 @@ pub enum Message {
 pub struct KotodamaApp {
     active_tab: NavTab,
     active_mode: PracticeMode,
+    show_setup_modal: bool,
+    is_syncing_deck: bool,
+    last_deck_sync_status: Option<String>,
+    last_checked_local_date: NaiveDate,
     deck_workspace: DeckWorkspaceConfig,
     loaded_cards: Vec<AnkiCard>,
     setup_state: SetupState,
@@ -318,8 +340,12 @@ impl Default for KotodamaApp {
             ..DailyStreak::default()
         };
         Self {
-            active_tab: NavTab::Setup,
+            active_tab: NavTab::Practice,
             active_mode: PracticeMode::CombinedShadowing,
+            show_setup_modal: true,
+            is_syncing_deck: false,
+            last_deck_sync_status: None,
+            last_checked_local_date: Local::now().date_naive(),
             deck_workspace: DeckWorkspaceConfig::default(),
             loaded_cards: Vec::new(),
             setup_state: SetupState::default(),
@@ -347,66 +373,80 @@ impl Default for KotodamaApp {
 }
 
 impl KotodamaApp {
-    /// Loads persisted local settings and deck workspace, then queries the OS color scheme on startup.
+    /// Loads persisted local settings, SQLite deck state, and OS color scheme on startup.
     pub fn boot() -> (Self, Task<Message>) {
+        let settings_path = storage::default_settings_path().ok();
+        let deck_config_path = storage::default_deck_config_path().ok();
+        let db_path = storage::default_database_path().ok();
+
+        let mut app = Self::boot_from_paths(settings_path, deck_config_path, db_path);
+
+        if app.settings_path.is_none()
+            && let Err(err) = storage::default_settings_path()
+        {
+            app.report_warning(
+                "Settings Persistence Unavailable",
+                format!("{err:#}"),
+                Some("Theme and practice changes will apply for this session only.".to_string()),
+            );
+        }
+        if app.db_path.is_none()
+            && let Err(err) = storage::default_database_path()
+        {
+            app.report_warning(
+                "Local Database Unavailable",
+                format!("{err:#}"),
+                Some("Deck persistence, analytics exports, and FSRS require a writable data directory.".to_string()),
+            );
+        }
+
+        let mut startup_tasks = vec![
+            iced::system::theme().map(Message::SystemThemeChanged),
+            Task::perform(
+                run_blocking(capture::list_input_devices),
+                Message::InputDevicesLoaded,
+            ),
+        ];
+
+        if app.settings.auto_sync_deck_on_launch && app.deck_workspace.active_deck.is_some() {
+            startup_tasks.push(app.launch_sync_active_deck());
+        }
+
+        (app, Task::batch(startup_tasks))
+    }
+
+    fn boot_from_paths(
+        settings_path: Option<PathBuf>,
+        deck_config_path: Option<PathBuf>,
+        db_path: Option<PathBuf>,
+    ) -> Self {
         let mut app = Self::default();
+        let today = Local::now().date_naive();
+        app.last_checked_local_date = today;
 
-        match storage::default_settings_path() {
-            Ok(path) => {
-                match storage::load_settings(&path) {
-                    Ok(loaded) => {
-                        app.streak.daily_goal = loaded.daily_goal;
-                        app.settings = loaded;
-                    }
-                    Err(err) => {
-                        app.report_warning(
-                            "Settings Reset to Defaults",
-                            format!("{err:#}"),
-                            Some("Default preferences are active; new changes will overwrite the file.".to_string()),
-                        );
-                    }
+        if let Some(path) = settings_path {
+            match storage::load_settings(&path) {
+                Ok(loaded) => {
+                    app.streak.daily_goal = loaded.daily_goal;
+                    app.settings = loaded;
                 }
-                app.settings_path = Some(path);
+                Err(err) => {
+                    app.report_warning(
+                        "Settings Reset to Defaults",
+                        format!("{err:#}"),
+                        Some("Default preferences are active; new changes will overwrite the file.".to_string()),
+                    );
+                }
             }
-            Err(err) => {
-                app.report_warning(
-                    "Settings Persistence Unavailable",
-                    format!("{err:#}"),
-                    Some("Theme and practice changes will apply for this session only.".to_string()),
-                );
-            }
+            app.settings_path = Some(path);
         }
 
-        match storage::default_deck_config_path() {
-            Ok(path) => {
-                match storage::load_deck_workspace(&path) {
-                    Ok(workspace) => {
-                        app.setup_state.apply_workspace(&workspace);
-                        app.deck_workspace = workspace;
-                    }
-                    Err(err) => {
-                        app.report_warning(
-                            "Deck Configuration Reset",
-                            format!("{err:#}"),
-                            Some("Re-select your Anki deck in Setup to save a fresh configuration.".to_string()),
-                        );
-                    }
-                }
-                app.deck_config_path = Some(path);
-            }
-            Err(err) => {
-                app.report_warning(
-                    "Deck Persistence Unavailable",
-                    format!("{err:#}"),
-                    Some("Deck field mappings will apply for this session only.".to_string()),
-                );
-            }
-        }
-
-        match storage::default_database_path() {
-            Ok(db_path) => match KotodamaDb::open(&db_path) {
-                Ok(db) => {
-                    match db.load_dashboard_snapshot() {
+        let mut loaded_from_db = false;
+        if let Some(db_path_val) = db_path {
+            match KotodamaDb::open(&db_path_val) {
+                Ok(mut db) => {
+                    app.db_path = Some(db_path_val);
+                    match db.load_dashboard_snapshot_for_date(today) {
                         Ok(mut snapshot) => {
                             snapshot.streak.daily_goal = app.settings.daily_goal;
                             app.streak = snapshot.streak.clone();
@@ -421,7 +461,54 @@ impl KotodamaApp {
                             );
                         }
                     }
-                    app.db_path = Some(db_path);
+
+                    match db.load_deck_workspace_metadata() {
+                        Ok(mut workspace) => {
+                            let has_sqlite_state = workspace.active_deck.is_some()
+                                || !workspace.saved_mappings.is_empty()
+                                || !workspace.excluded_card_ids.is_empty();
+
+                            if !has_sqlite_state
+                                && let Some(ref legacy_path) = deck_config_path
+                                && let Ok(legacy_workspace) = storage::load_deck_workspace(legacy_path)
+                                && (legacy_workspace.active_deck.is_some()
+                                    || !legacy_workspace.saved_mappings.is_empty()
+                                    || !legacy_workspace.excluded_card_ids.is_empty())
+                            {
+                                let _ = db.save_deck_workspace_metadata(&legacy_workspace);
+                                workspace = legacy_workspace;
+                            }
+
+                            if let Some(active) = &workspace.active_deck {
+                                match db.load_imported_cards(&active.deck_name) {
+                                    Ok(cards) => {
+                                        app.loaded_cards = cards;
+                                    }
+                                    Err(err) => {
+                                        app.report_warning(
+                                            "Persisted Cards Unavailable",
+                                            format!("{err:#}"),
+                                            Some("Use Sync / Update Deck from Anki in Settings to reload cards.".to_string()),
+                                        );
+                                    }
+                                }
+                                if let Ok(report_opt) = db.load_active_deck_audio_report() {
+                                    app.setup_state.audio_report = report_opt;
+                                }
+                            }
+
+                            app.setup_state.apply_workspace(&workspace);
+                            app.deck_workspace = workspace;
+                            loaded_from_db = true;
+                        }
+                        Err(err) => {
+                            app.report_warning(
+                                "Deck State Unavailable",
+                                format!("{err:#}"),
+                                Some("Re-connect your Anki deck to rebuild local deck persistence.".to_string()),
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     app.report_warning(
@@ -430,26 +517,30 @@ impl KotodamaApp {
                         Some("FSRS scheduling and review history persistence are unavailable.".to_string()),
                     );
                 }
-            },
-            Err(err) => {
-                app.report_warning(
-                    "Local Database Unavailable",
-                    format!("{err:#}"),
-                    Some("Analytics exports and local FSRS persistence require a writable data directory.".to_string()),
-                );
             }
         }
 
-        (
-            app,
-            Task::batch([
-                iced::system::theme().map(Message::SystemThemeChanged),
-                Task::perform(
-                    run_blocking(capture::list_input_devices),
-                    Message::InputDevicesLoaded,
-                ),
-            ]),
-        )
+        if let Some(path) = deck_config_path {
+            if !loaded_from_db {
+                match storage::load_deck_workspace(&path) {
+                    Ok(workspace) => {
+                        app.setup_state.apply_workspace(&workspace);
+                        app.deck_workspace = workspace;
+                    }
+                    Err(err) => {
+                        app.report_warning(
+                            "Deck Configuration Reset",
+                            format!("{err:#}"),
+                            Some("Re-select your Anki deck in Manage / Re-import Deck to save a fresh configuration.".to_string()),
+                        );
+                    }
+                }
+            }
+            app.deck_config_path = Some(path);
+        }
+
+        app.show_setup_modal = app.deck_workspace.active_deck.is_none();
+        app
     }
 
     /// Creates an application instance bound to explicit config paths for testing.
@@ -460,6 +551,16 @@ impl KotodamaApp {
             deck_config_path: Some(deck_config_path),
             ..Self::default()
         }
+    }
+
+    /// Creates an application instance bound to explicit config and SQLite database paths for testing.
+    #[cfg(test)]
+    fn with_storage_paths(
+        settings_path: PathBuf,
+        deck_config_path: PathBuf,
+        db_path: PathBuf,
+    ) -> Self {
+        Self::boot_from_paths(Some(settings_path), Some(deck_config_path), Some(db_path))
     }
 
     /// Returns the desktop window title.
@@ -477,9 +578,12 @@ impl KotodamaApp {
         theme::kotodama_theme(self.resolved_theme())
     }
 
-    /// Subscribes to live OS light/dark theme change notifications, active mic telemetry, session timers, and Practice shortcuts.
+    /// Subscribes to live OS light/dark theme change notifications, active mic telemetry, calendar rollover, session timers, and Practice shortcuts.
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![iced::system::theme_changes().map(Message::SystemThemeChanged)];
+        let mut subs = vec![
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
+            iced::time::every(Duration::from_secs(60)).map(|_| Message::CalendarDateCheckTick),
+        ];
 
         if self.mic_monitor.is_some()
             || self.mic_recording.is_some()
@@ -497,7 +601,7 @@ impl KotodamaApp {
             );
         }
 
-        if self.active_tab == NavTab::Practice {
+        if self.active_tab == NavTab::Practice && !self.show_setup_modal {
             subs.push(iced::event::listen_with(practice_keyboard_event));
         }
 
@@ -542,6 +646,7 @@ impl KotodamaApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectTab(tab) => {
+                self.reconcile_local_date_rollover(Local::now().date_naive());
                 if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
                     self.stop_mic_activity();
                 }
@@ -790,6 +895,21 @@ impl KotodamaApp {
                     monitor.set_vad_threshold(clamped);
                 }
                 self.persist_settings();
+            }
+            Message::SetMicInputGain(gain) => {
+                let clamped = if gain.is_finite() {
+                    gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
+                } else {
+                    DEFAULT_MIC_INPUT_GAIN
+                };
+                self.settings.mic_input_gain = clamped;
+                if let Some(monitor) = &self.mic_monitor {
+                    monitor.set_input_gain(clamped);
+                }
+                self.persist_settings();
+            }
+            Message::ResetMicInputGain => {
+                return self.update(Message::SetMicInputGain(DEFAULT_MIC_INPUT_GAIN));
             }
             Message::SetVadSilenceMs(ms) => {
                 self.settings.vad_silence_ms = ms;
@@ -1148,21 +1268,25 @@ impl KotodamaApp {
                 self.setup_state.busy_label = None;
 
                 match result {
-                    Ok((config, cards, report)) => {
+                    Ok((config, cards, sync_report)) => {
+                        let audio_report = sync_report.audio_report.clone();
                         self.deck_workspace
                             .saved_mappings
                             .insert(config.deck_name.clone(), config.field_mapping.clone());
                         self.deck_workspace.active_deck = Some(config);
                         self.loaded_cards = cards;
-                        self.setup_state.audio_report = Some(report.clone());
+                        self.setup_state.audio_report = Some(audio_report.clone());
+                        self.last_deck_sync_status = Some(sync_report.summary_line());
                         self.persist_deck_workspace();
 
-                        if report.has_issues() {
+                        if audio_report.has_issues() {
                             self.report_warning(
                                 "Audio Quality Warnings Detected",
-                                report.summary_line(),
-                                Some("Use Auto-Exclude Invalid Audio Cards in Setup or replace flagged clips in Anki.".to_string()),
+                                audio_report.summary_line(),
+                                Some("Use Auto-Exclude Invalid Audio Cards below or click Continue to Practice.".to_string()),
                             );
+                        } else {
+                            self.show_setup_modal = false;
                         }
                     }
                     Err(err_msg) => {
@@ -1174,6 +1298,58 @@ impl KotodamaApp {
                         );
                     }
                 }
+            }
+            Message::OpenSetupModal => {
+                self.stop_mic_activity();
+                self.stop_practice_audio_and_countdown();
+                self.show_setup_modal = true;
+            }
+            Message::CloseSetupModal => {
+                self.show_setup_modal = false;
+            }
+            Message::SyncActiveDeckFromAnki => {
+                return self.launch_sync_active_deck();
+            }
+            Message::DeckSyncCompleted(result) => {
+                self.is_syncing_deck = false;
+                match result {
+                    Ok((config, cards, sync_report, discovered_media)) => {
+                        let audio_report = sync_report.audio_report.clone();
+                        self.deck_workspace
+                            .saved_mappings
+                            .insert(config.deck_name.clone(), config.field_mapping.clone());
+                        self.deck_workspace.active_deck = Some(config);
+                        self.loaded_cards = cards;
+                        self.setup_state.audio_report = Some(audio_report.clone());
+                        self.last_deck_sync_status = Some(sync_report.summary_line());
+                        if self.setup_state.media_dir_input.trim().is_empty()
+                            && let Some(dir) = discovered_media
+                        {
+                            self.setup_state.media_dir_input = dir.display().to_string();
+                        }
+                        self.persist_deck_workspace();
+
+                        if audio_report.has_issues() {
+                            self.report_warning(
+                                "Audio Quality Warnings Detected During Sync",
+                                audio_report.summary_line(),
+                                Some("Open Manage / Re-import Deck or Excluded Cards below to auto-exclude flagged clips.".to_string()),
+                            );
+                        }
+                    }
+                    Err(err_msg) => {
+                        let err = anyhow::anyhow!(err_msg);
+                        self.report_error(
+                            "Deck Sync Failed",
+                            &err,
+                            Some("Your previously persisted cards and FSRS progress remain intact. Verify Anki is accessible and retry.".to_string()),
+                        );
+                    }
+                }
+            }
+            Message::ToggleAutoSyncOnLaunch(enabled) => {
+                self.settings.auto_sync_deck_on_launch = enabled;
+                self.persist_settings();
             }
             Message::ExcludePreviewCard => {
                 let Some(deck_name) = self.active_or_selected_deck_name().map(str::to_string) else {
@@ -1512,6 +1688,8 @@ impl KotodamaApp {
                 return self.handle_practice_shortcut(action);
             }
             Message::PracticeSessionTick => {
+                let today = Local::now().date_naive();
+                self.reconcile_local_date_rollover(today);
                 if self.practice_state.phase == PracticePhase::ActiveCard {
                     self.practice_state.session_elapsed_ms =
                         self.practice_state.session_elapsed_ms.saturating_add(1000);
@@ -1528,6 +1706,14 @@ impl KotodamaApp {
                             if added > 0 {
                                 self.streak.minutes_practiced_today =
                                     self.streak.minutes_practiced_today.saturating_add(added);
+                                self.streak.last_practice_date = Some(today);
+                                if self.streak.current_streak_days == 0 {
+                                    self.streak.current_streak_days = 1;
+                                    if self.streak.longest_streak_days == 0 {
+                                        self.streak.longest_streak_days = 1;
+                                    }
+                                }
+                                self.dashboard_state.snapshot.streak = self.streak.clone();
                                 if let Some(db_path) = self.db_path.as_deref()
                                     && let Ok(db) = KotodamaDb::open(db_path)
                                 {
@@ -1546,15 +1732,8 @@ impl KotodamaApp {
                     }
                 }
             }
-            Message::TriggerSampleError => {
-                let err = anyhow::anyhow!(
-                    "Could not open collection.anki2: no deck file has been selected yet."
-                );
-                self.report_error(
-                    "Deck Path Unavailable",
-                    &err,
-                    Some("Choose a valid collection.anki2 file or retry AnkiConnect.".to_string()),
-                );
+            Message::CalendarDateCheckTick => {
+                self.reconcile_local_date_rollover(Local::now().date_naive());
             }
             Message::DashboardRefreshRequested => {
                 return self.launch_dashboard_refresh();
@@ -1624,7 +1803,7 @@ impl KotodamaApp {
         Task::none()
     }
 
-    /// Builds the root Iced widget tree including navigation sidebar, top bar, active view, and toast overlay.
+    /// Builds the root Iced widget tree including navigation sidebar, top bar, active view, onboarding modal, and toast overlay.
     pub fn view(&self) -> Element<'_, Message> {
         let resolved_theme = self.resolved_theme();
         let colors = theme::tokens(resolved_theme);
@@ -1633,12 +1812,6 @@ impl KotodamaApp {
         let top_bar = self.render_top_bar(resolved_theme, colors);
 
         let active_content = match self.active_tab {
-            NavTab::Setup => setup::view(
-                &self.setup_state,
-                &self.deck_workspace,
-                &self.loaded_cards,
-                resolved_theme,
-            ),
             NavTab::Practice => practice::view(
                 &self.practice_state,
                 self.active_mode,
@@ -1690,11 +1863,20 @@ impl KotodamaApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        if self.toasts.is_empty() {
-            shell.into()
+        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+        if self.show_setup_modal {
+            layers.push(opaque(self.render_setup_modal(resolved_theme, colors)));
+        }
+        if !self.toasts.is_empty() {
+            layers.push(self.render_toast_overlay(colors));
+        }
+
+        if layers.len() == 1 {
+            layers
+                .pop()
+                .unwrap_or_else(|| container(text("")).into())
         } else {
-            let toast_overlay = self.render_toast_overlay(colors);
-            stack![shell, toast_overlay]
+            stack(layers)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -1900,11 +2082,12 @@ impl KotodamaApp {
     }
 
     fn handle_practice_start_session(&mut self, extra_study: bool) -> Task<Message> {
+        self.reconcile_local_date_rollover(Local::now().date_naive());
         if self.deck_workspace.active_deck.is_none() && self.loaded_cards.is_empty() {
             self.report_warning(
                 "No Anki Deck Connected",
-                "Connect and validate an Anki deck in Setup before starting practice.",
-                Some("Open the Setup tab, map your fields, and click Validate Audio & Save Deck.".to_string()),
+                "Connect and validate an Anki deck before starting practice.",
+                Some("Click Open Deck Setup or Manage / Re-import Deck in Settings.".to_string()),
             );
             return Task::none();
         }
@@ -1937,6 +2120,8 @@ impl KotodamaApp {
             run_blocking(move || {
                 let mut cards = existing_cards;
                 let mut discovered_media: Option<PathBuf> = None;
+                let mut imported_fresh = false;
+                let mut fresh_audio_report = DeckAudioReport::default();
 
                 if cards.is_empty()
                     && let Some(deck) = active_deck.as_ref()
@@ -1957,9 +2142,10 @@ impl KotodamaApp {
                         }
                     };
                     if let Some(ref dir) = media_dir {
-                        let _ = validator::validate_deck_cards(&mut cards, dir);
+                        fresh_audio_report = validator::validate_deck_cards(&mut cards, dir);
                     }
                     discovered_media = media_dir;
+                    imported_fresh = true;
                 }
 
                 let active_ids: Vec<i64> = workspace
@@ -1969,7 +2155,10 @@ impl KotodamaApp {
                     .collect();
 
                 if let Some(db_path) = db_path {
-                    let db = KotodamaDb::open(&db_path)?;
+                    let mut db = KotodamaDb::open(&db_path)?;
+                    if imported_fresh && let Some(deck) = active_deck.as_ref() {
+                        let _ = db.sync_imported_deck(deck, &cards, &fresh_audio_report);
+                    }
                     let latest_pitch = db.latest_pitch_errors_by_card()?;
                     let ordered_ids = if extra_study {
                         active_ids
@@ -2349,12 +2538,13 @@ impl KotodamaApp {
             }
         };
 
+        let local_streak_date = Local::now().date_naive();
         self.practice_state.is_committing = true;
         Task::perform(
             run_blocking(move || {
                 let mut db = KotodamaDb::open(&db_path)?;
                 let scheduler = FsrsScheduler::default_scheduler()?;
-                let (_review_id, outcome, streak) = scheduler.record_review_with_streak_minutes(
+                let (_review_id, outcome, streak) = scheduler.record_review_with_streak_minutes_on_date(
                     &mut db,
                     &card,
                     &breakdown,
@@ -2366,6 +2556,7 @@ impl KotodamaApp {
                     streak_minutes_to_add,
                     daily_goal,
                     Utc::now(),
+                    local_streak_date,
                 )?;
                 Ok((outcome, streak, latest_pitch))
             }),
@@ -2476,6 +2667,10 @@ impl KotodamaApp {
         self.setup_state.busy_label = Some(format!(
             "Importing learned cards and checking audio quality for {deck_name}..."
         ));
+        let db_path = self
+            .db_path
+            .clone()
+            .or_else(|| storage::default_database_path().ok());
 
         Task::perform(
             run_blocking(move || {
@@ -2489,10 +2684,118 @@ impl KotodamaApp {
                     flagged_audio_count: report.flagged_cards,
                 };
                 config.validate()?;
-                Ok((config, cards, report))
+
+                let sync_report = if let Some(db_path) = db_path {
+                    let mut db = KotodamaDb::open(&db_path)?;
+                    let sync_report = db.sync_imported_deck(&config, &cards, &report)?;
+                    cards = db.load_imported_cards(&config.deck_name)?;
+                    sync_report
+                } else {
+                    DeckSyncReport {
+                        deck_name: config.deck_name.clone(),
+                        added_cards: cards.len(),
+                        updated_cards: 0,
+                        removed_cards: 0,
+                        total_cards: cards.len(),
+                        preserved_exclusions: 0,
+                        preserved_fsrs_states: 0,
+                        audio_report: report,
+                    }
+                };
+                Ok((config, cards, sync_report))
             }),
             Message::DeckImportCompleted,
         )
+    }
+
+    fn launch_sync_active_deck(&mut self) -> Task<Message> {
+        if self.is_syncing_deck {
+            return Task::none();
+        }
+        let Some(active) = self.deck_workspace.active_deck.clone() else {
+            self.report_warning(
+                "No Active Deck to Sync",
+                "Connect an Anki deck before running incremental sync.",
+                Some("Click Manage / Re-import Deck to choose your Anki deck.".to_string()),
+            );
+            return Task::none();
+        };
+
+        let db_path = self
+            .db_path
+            .clone()
+            .or_else(|| storage::default_database_path().ok());
+        let fallback_media_dir = self.setup_state.effective_media_dir();
+
+        self.is_syncing_deck = true;
+        Task::perform(
+            run_blocking(move || {
+                let mut cards = reader::import_learned_cards(
+                    &active.source,
+                    &active.deck_name,
+                    &active.field_mapping,
+                )?;
+                let discovered_media = match &active.source {
+                    DeckSource::LocalCollection { media_dir, .. } => Some(media_dir.clone()),
+                    DeckSource::AnkiConnect { endpoint_url } => {
+                        reader::inspect_ankiconnect(endpoint_url)
+                            .ok()
+                            .and_then(|(_, dir)| dir)
+                            .or(fallback_media_dir)
+                    }
+                };
+                let report = if let Some(ref media_dir) = discovered_media {
+                    validator::validate_deck_cards(&mut cards, media_dir)
+                } else {
+                    DeckAudioReport {
+                        total_cards: cards.len(),
+                        ..DeckAudioReport::default()
+                    }
+                };
+
+                let updated_config = DeckConfig {
+                    deck_name: active.deck_name.clone(),
+                    source: active.source.clone(),
+                    field_mapping: active.field_mapping.clone(),
+                    last_synced_at: Some(Utc::now()),
+                    flagged_audio_count: report.flagged_cards,
+                };
+                updated_config.validate()?;
+
+                let sync_report = if let Some(db_path) = db_path {
+                    let mut db = KotodamaDb::open(&db_path)?;
+                    let sync_report = db.sync_imported_deck(&updated_config, &cards, &report)?;
+                    cards = db.load_imported_cards(&updated_config.deck_name)?;
+                    sync_report
+                } else {
+                    DeckSyncReport {
+                        deck_name: updated_config.deck_name.clone(),
+                        added_cards: cards.len(),
+                        updated_cards: 0,
+                        removed_cards: 0,
+                        total_cards: cards.len(),
+                        preserved_exclusions: 0,
+                        preserved_fsrs_states: 0,
+                        audio_report: report,
+                    }
+                };
+
+                Ok((updated_config, cards, sync_report, discovered_media))
+            }),
+            Message::DeckSyncCompleted,
+        )
+    }
+
+    fn reconcile_local_date_rollover(&mut self, today: NaiveDate) {
+        self.last_checked_local_date = today;
+        let changed = self.streak.refresh_for_date(today);
+        self.dashboard_state.snapshot.streak = self.streak.clone();
+        if changed
+            && let Some(db_path) = self.db_path.as_deref()
+            && let Ok(db) = KotodamaDb::open(db_path)
+        {
+            let _ = db.save_daily_streak(&self.streak);
+        }
     }
 
     fn allocate_toast_id(&mut self) -> u64 {
@@ -2519,9 +2822,10 @@ impl KotodamaApp {
             }
         };
 
+        let today = Local::now().date_naive();
         self.dashboard_state.is_loading = true;
         Task::perform(
-            run_blocking(move || KotodamaDb::open(&db_path)?.load_dashboard_snapshot()),
+            run_blocking(move || KotodamaDb::open(&db_path)?.load_dashboard_snapshot_for_date(today)),
             Message::DashboardLoaded,
         )
     }
@@ -2541,6 +2845,18 @@ impl KotodamaApp {
     }
 
     fn persist_deck_workspace(&mut self) {
+        if let Some(db_path) = self.db_path.as_deref() {
+            let result = KotodamaDb::open(db_path)
+                .and_then(|mut db| db.save_deck_workspace_metadata(&self.deck_workspace));
+            if let Err(err) = result {
+                self.report_error(
+                    "Could Not Save Deck State to Database",
+                    &err,
+                    Some("Ensure your local Kotodama database is writable.".to_string()),
+                );
+            }
+        }
+
         let Some(path) = self.deck_config_path.as_deref() else {
             return;
         };
@@ -2677,6 +2993,8 @@ impl KotodamaApp {
             ThemePreference::Dark => "Manual Dark mode override active.".to_string(),
         };
 
+        let deck_sync_card = self.render_deck_sync_card(colors);
+
         let appearance_card = container(
             column![
                 text("Appearance").size(18).color(colors.text_primary),
@@ -2790,10 +3108,6 @@ impl KotodamaApp {
                 ))
                 .size(13)
                 .color(colors.sage),
-                button(text("Preview Recoverable Error Toast").size(14))
-                    .padding([10, 16])
-                    .style(theme::secondary_button_style)
-                    .on_press(Message::TriggerSampleError),
             ]
             .spacing(12),
         )
@@ -2847,7 +3161,7 @@ impl KotodamaApp {
             container(
                 column![
                     text("Excluded Cards").size(18).color(colors.text_primary),
-                    text("Connect a deck in Setup to manage cards excluded from pronunciation practice.")
+                    text("Connect a deck via Manage / Re-import Deck to manage cards excluded from pronunciation practice.")
                         .size(14)
                         .color(colors.text_muted),
                 ]
@@ -2859,6 +3173,7 @@ impl KotodamaApp {
         };
 
         column![
+            deck_sync_card,
             appearance_card,
             mic_calibration_card,
             ergonomics_card,
@@ -2867,6 +3182,225 @@ impl KotodamaApp {
         ]
         .spacing(18)
             .width(Length::Fill)
+            .into()
+    }
+
+    fn render_setup_modal(
+        &self,
+        resolved_theme: ResolvedTheme,
+        colors: &'static ThemeTokens,
+    ) -> Element<'_, Message> {
+        let has_active_deck = self.deck_workspace.active_deck.is_some();
+        let (title, subtitle, close_label) = if has_active_deck {
+            (
+                "Manage / Re-import Anki Deck",
+                "Switch decks, adjust field mappings, or re-validate reference audio.",
+                "Close",
+            )
+        } else {
+            (
+                "Welcome to Kotodama — Connect Your Anki Deck",
+                "Import your learned (queue = 2) Anki cards once; they persist locally across restarts.",
+                "Skip for Now",
+            )
+        };
+
+        let close_label = if !self.loaded_cards.is_empty() {
+            "Continue to Practice"
+        } else {
+            close_label
+        };
+
+        let header = row![
+            column![
+                text(title).size(20).color(colors.text_primary),
+                text(subtitle).size(13).color(colors.text_muted),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            button(text(close_label).size(13))
+                .padding([8, 16])
+                .style(if has_active_deck {
+                    theme::primary_button_style
+                } else {
+                    theme::secondary_button_style
+                })
+                .on_press(Message::CloseSetupModal),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let body = scrollable(
+            column![setup::view(
+                &self.setup_state,
+                &self.deck_workspace,
+                &self.loaded_cards,
+                resolved_theme,
+            )]
+            .spacing(16)
+            .padding([4, 8])
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let dialog = container(
+            column![header, body]
+                .spacing(16)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .max_width(940)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .style(theme::modal_dialog_style);
+
+        container(dialog)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(32)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(theme::modal_backdrop_style)
+            .into()
+    }
+
+    fn render_deck_sync_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let mut header = row![
+            text("Anki Deck & Incremental Sync")
+                .size(18)
+                .color(colors.text_primary),
+            space().width(Length::Fill),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut body = column![].spacing(12);
+
+        if let Some(active) = &self.deck_workspace.active_deck {
+            let total_cards = self.loaded_cards.len();
+            let active_cards = self
+                .deck_workspace
+                .filter_active_cards(&active.deck_name, &self.loaded_cards)
+                .len();
+            let excluded_count = self
+                .deck_workspace
+                .excluded_count_for_deck(&active.deck_name);
+
+            header = header.push(
+                container(
+                    text(format!("{} ({active_cards} active)", active.deck_name))
+                        .size(12)
+                        .color(colors.sage),
+                )
+                .padding([4, 10])
+                .style(theme::badge_style(colors.sage_soft, colors.sage)),
+            );
+
+            let source_label = match &active.source {
+                DeckSource::LocalCollection {
+                    collection_path, ..
+                } => format!("Local collection: {}", collection_path.display()),
+                DeckSource::AnkiConnect { endpoint_url } => {
+                    format!("AnkiConnect: {endpoint_url}")
+                }
+            };
+
+            let synced_label = active
+                .last_synced_at
+                .map(|utc_ts| {
+                    utc_ts
+                        .with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Never synced".to_string());
+
+            let sync_btn_label = if self.is_syncing_deck {
+                "Syncing from Anki..."
+            } else {
+                "Sync / Update Deck from Anki"
+            };
+
+            body = body
+                .push(header)
+                .push(
+                    text("Pull newly graduated (queue = 2) cards and updated audio from Anki without losing your FSRS intervals, review history, or excluded cards.")
+                        .size(14)
+                        .color(colors.text_muted),
+                )
+                .push(
+                    container(
+                        column![
+                            text(source_label).size(13).color(colors.text_primary),
+                            text(format!(
+                                "{total_cards} learned cards saved locally · {excluded_count} excluded · Last synced {synced_label}"
+                            ))
+                            .size(12)
+                            .color(colors.text_muted),
+                        ]
+                        .spacing(4),
+                    )
+                    .width(Length::Fill)
+                    .padding([10, 14])
+                    .style(theme::muted_card_style),
+                )
+                .push(
+                    row![
+                        button(text(sync_btn_label).size(14))
+                            .padding([10, 16])
+                            .style(theme::primary_button_style)
+                            .on_press_maybe(
+                                (!self.is_syncing_deck).then_some(Message::SyncActiveDeckFromAnki)
+                            ),
+                        button(text("Manage / Re-import Deck").size(14))
+                            .padding([10, 16])
+                            .style(theme::secondary_button_style)
+                            .on_press(Message::OpenSetupModal),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .push(
+                    toggler(self.settings.auto_sync_deck_on_launch)
+                        .label("Auto-check Anki for newly learned cards on launch")
+                        .on_toggle(Message::ToggleAutoSyncOnLaunch),
+                );
+        } else {
+            header = header.push(
+                container(text("No deck configured").size(12).color(colors.amber))
+                    .padding([4, 10])
+                    .style(theme::badge_style(colors.amber_soft, colors.amber)),
+            );
+
+            body = body
+                .push(header)
+                .push(
+                    text("Connect an Anki deck to persist your learned cards locally and unlock incremental sync.")
+                        .size(14)
+                        .color(colors.text_muted),
+                )
+                .push(
+                    button(text("Manage / Re-import Deck").size(14))
+                        .padding([10, 18])
+                        .style(theme::primary_button_style)
+                        .on_press(Message::OpenSetupModal),
+                );
+        }
+
+        if let Some(status) = &self.last_deck_sync_status {
+            body = body.push(
+                container(text(status).size(12).color(colors.sage))
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(theme::muted_card_style),
+            );
+        }
+
+        container(body)
+            .width(Length::Fill)
+            .padding(20)
+            .style(theme::card_style)
             .into()
     }
 
@@ -3132,11 +3666,50 @@ impl KotodamaApp {
             );
         }
 
+        let gain_db = capture::gain_to_db(self.settings.mic_input_gain);
+        let gain_is_unity = (self.settings.mic_input_gain - DEFAULT_MIC_INPUT_GAIN).abs() <= 0.01;
+        let mut gain_header = row![
+            text("Microphone Gain / Sensitivity")
+                .size(14)
+                .color(colors.text_muted),
+            space().width(Length::Fill),
+            text(format!(
+                "{:.2}x ({:+.1} dB)",
+                self.settings.mic_input_gain, gain_db
+            ))
+            .size(13)
+            .color(colors.sage),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if !gain_is_unity {
+            gain_header = gain_header.push(
+                button(text("Reset 1.0x").size(11))
+                    .padding([4, 10])
+                    .style(theme::secondary_button_style)
+                    .on_press(Message::ResetMicInputGain),
+            );
+        }
+
         body = body
             .push(
                 column![
+                    gain_header,
+                    slider(
+                        MIN_MIC_INPUT_GAIN..=MAX_MIC_INPUT_GAIN,
+                        self.settings.mic_input_gain,
+                        Message::SetMicInputGain,
+                    )
+                    .step(0.05_f32)
+                    .style(theme::slider_style),
+                ]
+                .spacing(6),
+            )
+            .push(
+                column![
                     row![
-                        text("VAD Speech Sensitivity")
+                        text("VAD Noise-Floor Threshold")
                             .size(14)
                             .color(colors.text_muted),
                         space().width(Length::Fill),
@@ -3421,11 +3994,19 @@ mod tests {
     #[test]
     fn update_switches_tabs_modes_and_settings() {
         let mut app = KotodamaApp::default();
-        assert_eq!(app.active_tab, NavTab::Setup);
-
-        let _ = app.update(Message::SelectTab(NavTab::Practice));
         assert_eq!(app.active_tab, NavTab::Practice);
-        assert_eq!(app.title(), "Kotodama — Practice");
+        assert!(app.show_setup_modal);
+
+        let _ = app.update(Message::CloseSetupModal);
+        assert!(!app.show_setup_modal);
+
+        let _ = app.update(Message::SelectTab(NavTab::Dashboard));
+        assert_eq!(app.active_tab, NavTab::Dashboard);
+        assert_eq!(app.title(), "Kotodama — Dashboard");
+
+        let _ = app.update(Message::SelectTab(NavTab::Settings));
+        assert_eq!(app.active_tab, NavTab::Settings);
+        assert_eq!(app.title(), "Kotodama — Settings");
 
         let _ = app.update(Message::SelectPracticeMode(PracticeMode::PitchAccent));
         assert_eq!(app.active_mode, PracticeMode::PitchAccent);
@@ -3636,15 +4217,27 @@ mod tests {
             decode_failures: 0,
         };
 
+        let sync_report = DeckSyncReport {
+            deck_name: "Core 2k".to_string(),
+            added_cards: 1,
+            updated_cards: 0,
+            removed_cards: 0,
+            total_cards: 1,
+            preserved_exclusions: 0,
+            preserved_fsrs_states: 0,
+            audio_report: report,
+        };
+
         let _ = app.update(Message::DeckImportCompleted(Ok((
             config.clone(),
             vec![card],
-            report,
+            sync_report,
         ))));
 
         assert_eq!(app.deck_workspace.active_deck.as_ref(), Some(&config));
         assert_eq!(app.loaded_cards.len(), 1);
         assert_eq!(app.active_practice_cards().len(), 1);
+        assert!(app.show_setup_modal);
         assert_eq!(app.toasts.len(), 1);
         assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
 
@@ -3713,10 +4306,21 @@ mod tests {
             decode_failures: 0,
         };
 
+        let sync_report = DeckSyncReport {
+            deck_name: "Core 2k".to_string(),
+            added_cards: 2,
+            updated_cards: 0,
+            removed_cards: 0,
+            total_cards: 2,
+            preserved_exclusions: 0,
+            preserved_fsrs_states: 0,
+            audio_report: report,
+        };
+
         let _ = app.update(Message::DeckImportCompleted(Ok((
             config,
             vec![clean_card.clone(), bad_card],
-            report,
+            sync_report,
         ))));
         assert_eq!(app.active_practice_cards().len(), 2);
 
@@ -3768,18 +4372,22 @@ mod tests {
     }
 
     #[test]
-    fn recoverable_errors_create_and_dismiss_toasts_without_panicking() {
+    fn recoverable_errors_create_render_and_dismiss_toasts_without_panicking() {
         let mut app = KotodamaApp::default();
         assert!(app.toasts.is_empty());
 
         let err = anyhow::anyhow!("Missing audio file test.mp3");
         app.report_error("Audio Missing", &err, Some("Pick another deck".to_string()));
-        let _ = app.update(Message::TriggerSampleError);
         let _ = app.update(Message::CollectionFilePicked(Err("Portal closed".to_string())));
         let _ = app.update(Message::CollectionLoaded(Err("Bad SQLite".to_string())));
         let _ = app.update(Message::AudioPlaybackFinished(Err("No device".to_string())));
+        let _ = app.update(Message::DeckSyncCompleted(Err("AnkiConnect offline".to_string())));
         assert_eq!(app.toasts.len(), 5);
         assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+
+        {
+            let _rendered_with_toasts = app.view();
+        }
 
         let first_id = app.toasts[0].id;
         let _ = app.update(Message::DismissToast(first_id));
@@ -4188,5 +4796,219 @@ mod tests {
         assert!(!app.dashboard_state.is_loading);
         assert_eq!(app.toasts.len(), 1);
         assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+    }
+
+    #[test]
+    fn first_run_opens_setup_modal_and_clean_import_closes_it_while_persisting_sqlite() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("sqlite_restart");
+        let db_path = dir.join("kotodama.db");
+
+        {
+            let mut app = KotodamaApp::with_storage_paths(
+                settings_path.clone(),
+                deck_path.clone(),
+                db_path.clone(),
+            );
+            assert!(app.show_setup_modal);
+            assert_eq!(app.active_tab, NavTab::Practice);
+
+            let mapping = FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: Some("Sentence".to_string()),
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: None,
+            };
+            let config = DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::LocalCollection {
+                    collection_path: PathBuf::from("/tmp/collection.anki2"),
+                    media_dir: PathBuf::from("/tmp/collection.media"),
+                },
+                field_mapping: mapping,
+                last_synced_at: Some(Utc::now()),
+                flagged_audio_count: 0,
+            };
+            let cards = vec![
+                sample_practice_card(101, "水", "みず"),
+                sample_practice_card(102, "靴", "くつ"),
+            ];
+            let report = DeckAudioReport {
+                total_cards: 2,
+                total_clips_checked: 2,
+                ..DeckAudioReport::default()
+            };
+
+            let mut db = KotodamaDb::open(&db_path)?;
+            let sync_report = db.sync_imported_deck(&config, &cards, &report)?;
+            let _ = app.update(Message::DeckImportCompleted(Ok((config, cards, sync_report))));
+            assert!(!app.show_setup_modal);
+            assert_eq!(app.loaded_cards.len(), 2);
+            assert!(app.last_deck_sync_status.is_some());
+        }
+
+        let restarted = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+        assert!(!restarted.show_setup_modal);
+        assert_eq!(restarted.active_tab, NavTab::Practice);
+        assert_eq!(
+            restarted
+                .deck_workspace
+                .active_deck
+                .as_ref()
+                .map(|d| d.deck_name.as_str()),
+            Some("Core 2k")
+        );
+        assert_eq!(restarted.loaded_cards.len(), 2);
+        assert_eq!(restarted.active_practice_cards().len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn deck_sync_completion_updates_cards_and_preserves_exclusions() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("deck_sync_ui");
+        let db_path = dir.join("kotodama.db");
+        let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+
+        let config = DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::AnkiConnect {
+                endpoint_url: "http://127.0.0.1:8765".to_string(),
+            },
+            field_mapping: FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: None,
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: None,
+            },
+            last_synced_at: Some(Utc::now()),
+            flagged_audio_count: 0,
+        };
+        let c1 = sample_practice_card(1, "水", "みず");
+        let c2 = sample_practice_card(2, "靴", "くつ");
+        app.deck_workspace.active_deck = Some(config.clone());
+        app.deck_workspace
+            .exclude_card("Core 2k", 2, Some(c2.display_label()));
+        app.loaded_cards = vec![c1.clone(), c2.clone()];
+
+        let c3 = sample_practice_card(3, "橋", "はし");
+        let sync_report = DeckSyncReport {
+            deck_name: "Core 2k".to_string(),
+            added_cards: 1,
+            updated_cards: 0,
+            removed_cards: 0,
+            total_cards: 3,
+            preserved_exclusions: 1,
+            preserved_fsrs_states: 1,
+            audio_report: DeckAudioReport {
+                total_cards: 3,
+                total_clips_checked: 3,
+                ..DeckAudioReport::default()
+            },
+        };
+
+        app.is_syncing_deck = true;
+        let _ = app.update(Message::DeckSyncCompleted(Ok((
+            config,
+            vec![c1, c2, c3],
+            sync_report,
+            Some(PathBuf::from("/tmp/collection.media")),
+        ))));
+        assert!(!app.is_syncing_deck);
+        assert_eq!(app.loaded_cards.len(), 3);
+        assert!(app.deck_workspace.is_card_excluded("Core 2k", 2));
+        assert_eq!(app.active_practice_cards().len(), 2);
+        assert!(
+            app.last_deck_sync_status
+                .as_deref()
+                .is_some_and(|s| s.contains("+1 new") && s.contains("1 exclusions preserved"))
+        );
+
+        app.is_syncing_deck = true;
+        let _ = app.update(Message::DeckSyncCompleted(Err("Connection refused".to_string())));
+        assert!(!app.is_syncing_deck);
+        assert_eq!(app.loaded_cards.len(), 3);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mic_gain_slider_clamps_resets_and_persists_to_settings() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("mic_gain_ui");
+        let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+
+        let _ = app.update(Message::SetMicInputGain(2.25));
+        assert!((app.settings.mic_input_gain - 2.25).abs() < 1e-6);
+        assert!((storage::load_settings(&settings_path)?.mic_input_gain - 2.25).abs() < 1e-6);
+
+        let _ = app.update(Message::SetMicInputGain(9.0));
+        assert!((app.settings.mic_input_gain - MAX_MIC_INPUT_GAIN).abs() < 1e-6);
+
+        let _ = app.update(Message::SetMicInputGain(0.05));
+        assert!((app.settings.mic_input_gain - MIN_MIC_INPUT_GAIN).abs() < 1e-6);
+
+        let _ = app.update(Message::ResetMicInputGain);
+        assert!((app.settings.mic_input_gain - DEFAULT_MIC_INPUT_GAIN).abs() < 1e-6);
+
+        let _ = app.update(Message::ToggleAutoSyncOnLaunch(true));
+        assert!(storage::load_settings(&settings_path)?.auto_sync_deck_on_launch);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn local_date_rollover_resets_daily_goal_and_breaks_missed_streak_in_app_and_db() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("rollover_ui");
+        let db_path = dir.join("kotodama.db");
+        let day1 = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap_or(NaiveDate::MIN);
+        let day2 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
+        let day4 = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN);
+
+        {
+            let db = KotodamaDb::open(&db_path)?;
+            db.record_practice_activity(day1, 7, 4, DailyGoal::Cards(10))?;
+        }
+
+        let mut app = KotodamaApp::with_storage_paths(
+            settings_path,
+            deck_path,
+            db_path.clone(),
+        );
+        app.streak = DailyStreak {
+            current_streak_days: 3,
+            longest_streak_days: 5,
+            total_sessions: 10,
+            cards_practiced_today: 7,
+            minutes_practiced_today: 4,
+            last_practice_date: Some(day1),
+            daily_goal: DailyGoal::Cards(10),
+        };
+        KotodamaDb::open(&db_path)?.save_daily_streak(&app.streak)?;
+
+        app.reconcile_local_date_rollover(day2);
+        assert_eq!(app.streak.cards_practiced_today, 0);
+        assert_eq!(app.streak.minutes_practiced_today, 0);
+        assert_eq!(app.streak.current_streak_days, 3);
+        assert_eq!(
+            KotodamaDb::open(&db_path)?.load_daily_streak()?.cards_practiced_today,
+            0
+        );
+
+        app.reconcile_local_date_rollover(day4);
+        assert_eq!(app.streak.current_streak_days, 0);
+        assert_eq!(app.streak.longest_streak_days, 5);
+        assert_eq!(
+            KotodamaDb::open(&db_path)?.load_daily_streak()?.current_streak_days,
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
