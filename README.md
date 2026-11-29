@@ -21,26 +21,29 @@
   - Tracks daily streaks, configurable daily goals (cards or minutes), accuracy over time, per-card pitch error %, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
   - Exports session history, confusion matrices, and pitch error logs to **CSV** and **JSON**.
 
-## Current Status (`v0.6.0`)
+## Current Status (`v0.7.0`)
 
-Phase 6 (Analytics Dashboard & Export UI) is complete:
-- Full **Analytics Dashboard** (`src/ui/dashboard.rs`, `src/ui/mod.rs`) featuring a daily streak badge, daily goal completion progress, live KPI summary cards, and dual Iced `Canvas` accuracy-over-time charts (**Mora Clarity %** and **Pitch Accent Error %**) with `7 Days` / `30 Days` / `All Time` windows.
-- Searchable, sortable **Per-Kana Pronunciation Clarity** breakdown showing exact accuracy % and top-5 substitutions per kana with expandable phonetic/allophone realization guidance, plus **Per-Card Pitch Accent Error History** with per-card trend charts and DTW logs.
-- Interactive **Practice** workflows (`src/ui/practice.rs`, `src/ui/mod.rs`) for **Mora Purity**, **Pitch Accent** (with an Iced `Canvas` semitone pitch contour overlay), and **Combined Shadowing** (with a `3 · 2 · 1` visual countdown and auto-record flow), keyboard-first shortcuts (`Space`, `R`, `T`, `1`–`4`, `Enter`, `B`, `S`, `Esc`), **Blind / Audio-Only Mode**, `0.75x`/`1.0x` WSOLA playback, and **Daily Session Cap** enforcement.
-- Local SQLite persistence (`src/storage/db.rs`) tracking daily streaks, review logs, per-kana confusion matrices, pitch error logs, and independent `fsrs` scheduling states without modifying Anki databases, alongside UTF-8 **CSV** and **JSON** exports (`src/storage/export.rs`).
-- Pluggable `MoraScorer` trait and pure-Rust `HeuristicAcousticMoraScorer` (`src/scoring/mora.rs`), `cpal` microphone capture & VAD calibration, YIN `F0` + DTW pitch engine, safe `collection.anki2` / `AnkiConnect` ingestion (`queue = 2`), interactive 5-field Setup mapper, GIGO audio checks, per-deck exclusions, and adaptive Light/Dark mode.
+Phase 7 (Persistence, Rollover & UX Flow Fixes) is complete:
+- **SQLite Deck Persistence & Incremental Anki Sync**: Imported deck configurations, field mappings, learned (`queue = 2`) cards, audio quality reports, and exclusions persist across restarts in local SQLite (`src/storage/db.rs`). Settings provides **Sync / Update Deck from Anki** (plus an optional **Auto-check Anki for newly learned cards on launch** toggle) to pull newly graduated cards without disturbing FSRS intervals, review history, or card exclusions.
+- **First-Run Onboarding Modal**: Clean 3-tab navigation (**Practice**, **Dashboard**, **Settings**) with the deck setup wizard launching automatically as a modal on first run and accessible anytime via **Manage / Re-import Deck** in Settings.
+- **Local Midnight Rollover**: Daily goal progress resets automatically at local calendar midnight (`chrono::Local`), and streaks reset to `0` if an entire local calendar day is missed while preserving `longest_streak_days`.
+- **Microphone Gain & VAD Calibration**: Persisted **Microphone Gain / Sensitivity** (`0.25x`–`3.0x`) and **VAD Noise-Floor Threshold** sliders in Settings (`src/audio/capture.rs`, `src/ui/mod.rs`) with live meter feedback.
+- Full **Analytics Dashboard** (`src/ui/dashboard.rs`) with daily streak badge, dual Iced `Canvas` accuracy-over-time charts (**Mora Clarity %** and **Pitch Accent Error %**), searchable/sortable **Per-Kana Pronunciation Clarity** with top-5 substitutions, **Per-Card Pitch Accent Error History**, and UTF-8 **CSV** / **JSON** exports (`src/storage/export.rs`).
+- Interactive **Practice** workflows (`src/ui/practice.rs`) for **Mora Purity**, **Pitch Accent** (`Canvas` semitone pitch contour overlay), and **Combined Shadowing** (`3 · 2 · 1` countdown and auto-record), keyboard-first shortcuts, **Blind / Audio-Only Mode**, `0.75x`/`1.0x` WSOLA playback, and **Daily Session Cap** enforcement.
 
-Upcoming phases focus on error-path hardening, end-to-end integration testing, and UI polish (`v0.9.0`), followed by the production `v1.0.0` release.
+Upcoming phases focus on Japanese phoneme-level CTC mora scoring (`v0.8.0`), end-to-end integration hardening and UI polish (`v0.9.0`), and the production `v1.0.0` release.
 
-## Connecting an Anki Deck & Mapping Fields
+## Connecting & Syncing an Anki Deck
 
-1. Open the **Setup** tab and choose either **Local collection.anki2** or **AnkiConnect (localhost:8765)**.
+1. On first launch (when no deck is configured yet), Kotodama opens the **Connect Your Anki Deck** onboarding modal automatically. You can reopen it later from **Settings → Manage / Re-import Deck**.
+2. Choose either **Local collection.anki2** or **AnkiConnect (localhost:8765)**.
    - For local collections, browse to your Anki profile's `collection.anki2` (Kotodama automatically infers the sibling `collection.media` folder and reads from an isolated temporary copy so Anki is never locked).
    - For AnkiConnect, verify Anki is running with AnkiConnect installed and click **Connect to AnkiConnect**.
-2. Pick your target deck from the **Deck** dropdown (subdecks are included automatically, and only graduated `queue = 2` cards are loaded).
-3. Verify or adjust the **Note Field Mapping** dropdowns while watching the **Live Sample Card Preview** update in real time, and click **Play Test Audio** to confirm reference playback.
-4. Click **Validate Audio & Save Deck** to run GIGO pre-flight checks across all learned cards and persist your deck mapping locally.
-5. Optionally click **Exclude Card** in the card preview or **Auto-Exclude Invalid Audio Cards** in the GIGO banner to filter problematic cards out of active practice queues (you can inspect or restore excluded cards anytime in Setup or Settings).
+3. Pick your target deck from the **Deck** dropdown (subdecks are included automatically, and only graduated `queue = 2` cards are loaded).
+4. Verify or adjust the **Note Field Mapping** dropdowns while watching the **Live Sample Card Preview** update in real time, and click **Play Test Audio** to confirm reference playback.
+5. Click **Validate Audio & Save Deck** to run GIGO pre-flight checks across all learned cards and persist your deck, mappings, and cards in local SQLite.
+6. Optionally click **Exclude Card** in the card preview or **Auto-Exclude Invalid Audio Cards** in the GIGO banner to filter problematic cards out of active practice queues (you can inspect or restore excluded cards anytime in Settings).
+7. As you graduate more cards in Anki, open **Settings** and click **Sync / Update Deck from Anki** (or enable **Auto-check Anki for newly learned cards on launch**) to merge new cards while preserving all existing FSRS intervals and exclusions.
 
 ## Keyboard Shortcuts (Practice Tab)
 

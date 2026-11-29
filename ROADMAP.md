@@ -31,7 +31,7 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Build Dashboard with daily streak badge, daily goal progress, and accuracy-over-time line graphs (mora clarity % and pitch error %).
   - Build per-kana breakdown view displaying accuracy % and top-5 most common mistakes per kana, plus per-card pitch error history and CSV/JSON export buttons.
 
-- [ ] **Phase 7: Persistence, Rollover & UX Flow Fixes (`v0.7.0`)**
+- [x] **Phase 7: Persistence, Rollover & UX Flow Fixes (`v0.7.0`)**
   - Persist imported deck metadata, field mappings, and learned cards in SQLite so they survive app restarts without re-importing.
   - Add a **"Sync / Update Deck from Anki"** button in Settings (and optional auto-check on launch) that merges newly learned Anki cards while preserving existing FSRS states and card exclusions.
   - Convert Setup from a permanent sidebar tab into a **first-launch modal onboarding dialog** (when no deck is saved), accessible later via Settings.

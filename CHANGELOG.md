@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-29
+
+### Added
+- Full SQLite persistence (`src/storage/db.rs`) for active deck configurations (`deck_configs`), per-deck field mappings (`deck_field_mappings`), imported learned cards (`imported_cards`), audio pre-flight reports, and card exclusions (`excluded_cards`), including seamless migration from legacy `deck_config.json` on startup.
+- Incremental Anki sync (`KotodamaDb::sync_imported_deck` and `DeckSyncReport`) triggered via **"Sync / Update Deck from Anki"** or optional **"Auto-check Anki for newly learned cards on launch"** in Settings, merging newly graduated (`queue = 2`) cards and updated audio while preserving FSRS states, review history, kana stats, and excluded cards.
+- First-run **Onboarding Modal** (`render_setup_modal` in `src/ui/mod.rs`, `modal_backdrop_style` and `modal_dialog_style` in `src/ui/theme.rs`) shown automatically on launch when no deck is configured and reopenable via **"Manage / Re-import Deck"** in Settings or **"Open Deck Setup"** in Practice.
+- **Microphone Gain / Sensitivity** slider (`0.25x` – `3.0x` with dB readout and `Reset 1.0x` action) persisted in `AppSettings.mic_input_gain` and applied in `src/audio/capture.rs` prior to live metering, VAD silence detection, recording, pitch extraction, and mora scoring, alongside a clearer **VAD Noise-Floor Threshold** slider.
+- Local calendar-date rollover helpers (`DailyStreak::refresh_for_date`, `KotodamaDb::reconcile_daily_streak_for_date`, `KotodamaDb::load_dashboard_snapshot_for_date`, `FsrsScheduler::record_review_with_streak_minutes_on_date`, and periodic `CalendarDateCheckTick`) resetting daily goal counters at local midnight and breaking the streak to `0` after a missed calendar day.
+
+### Changed
+- Removed `NavTab::Setup` from the primary navigation sidebar (`NavTab::ALL` is now `Practice`, `Dashboard`, `Settings`) and defaulted startup to the `Practice` screen.
+- Updated `KotodamaApp::boot`, Dashboard trend filtering (`src/ui/dashboard.rs`), and FSRS review commits (`src/scoring/fsrs_bridge.rs`) to use `chrono::Local` calendar dates consistently.
+
+### Removed
+- Removed the debug `"Preview Recoverable Error Toast"` button (`Message::TriggerSampleError`) from Settings while preserving error toast rendering and dismissal unit tests.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added
