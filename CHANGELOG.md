@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
+### Added
+- Local ONNX Runtime (`ort` `2.0.0-rc.15`) Japanese phoneme CTC scoring (`PhonemeCtcMoraScorer`, `PhonemeCtcBackend`, and `OrtPhonemeCtcBackend`) using `air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX` (`Apache-2.0`, ~63 MB 4-bit quantized HuBERT OpenJTalk phoneme CTC model).
+- Phoneme model manager (`src/scoring/model_manager.rs`) with atomic `.part` streaming downloads from Hugging Face, progress tracking (`ModelDownloadHandle`, `PhonemeModelDownloadProgress`), cancellation, local cache validation (`inspect_cached_model`), and offline error detection (`is_offline_ureq_error`).
+- Anti-aliased Hann-windowed sinc 16 kHz mono resampler (`dsp::resample_mono`) and 150 ms edge silence padding (`dsp::pad_silence`) in `src/audio/dsp.rs`, plus `storage::default_models_dir` in `src/storage/mod.rs`.
+- Centralized Phase 8 domain models (`PhonemeModelSpec`, `PhonemeModelDownloadProgress`, `PhonemeModelStatus`, `CtcLogitsMatrix`, and `MoraEvaluation.recognized_phonemes`) in `src/models.rs`.
+- First-run model download/caching progress bar, offline warning banners/toasts with Retry/Cancel controls, **Japanese Phoneme Model (Local ONNX)** Settings card, and `"Heard phonemes"` breakdown in Practice (`src/ui/mod.rs`, `src/ui/practice.rs`).
+- Strict regression tests in `src/scoring/mora.rs` verifying accurate Japanese words pass (`100%`), single-mora substitutions populate the confusion matrix (`くす` vs `くつ`), allophone/devoicing rules are honored, and mismatched English (`"something else"` vs `にほんご`) or wrong Japanese speech (`ありがとう` vs `にほんご`) fails at `0%`.
+
+### Changed
+- Replaced `HeuristicAcousticMoraScorer` with `PhonemeCtcMoraScorer` using allophone-aware CTC Viterbi forced alignment, per-mora Goodness-of-Pronunciation (GOP) posteriors, competing-phoneme reverse kana mapping, and utterance-level mismatch rejection.
+- Updated `evaluate_practice_take` (`src/ui/mod.rs`) to require the local phoneme scorer for Mora Purity and Combined Shadowing while allowing Pitch Accent mode to work offline without the phoneme model.
+
+### Removed
+- Removed `HeuristicAcousticMoraScorer` and envelope/ZCR mora classification heuristics from `src/scoring/mora.rs`.
+
 ## [0.7.0] - 2026-11-29
 
 ### Added

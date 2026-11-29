@@ -569,7 +569,7 @@ fn classify_download_error(url: &str, err: &ureq::Error) -> ModelDownloadFailure
 }
 
 fn is_offline_io_error(err: &std::io::Error) -> bool {
-    matches!(
+    if matches!(
         err.kind(),
         ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
@@ -581,7 +581,16 @@ fn is_offline_io_error(err: &std::io::Error) -> bool {
             | ErrorKind::NetworkUnreachable
             | ErrorKind::NetworkDown
             | ErrorKind::AddrNotAvailable
-    )
+    ) {
+        return true;
+    }
+
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("failed to lookup address")
+        || msg.contains("temporary failure in name resolution")
+        || msg.contains("name or service not known")
+        || msg.contains("nodename nor servname")
+        || msg.contains("no such host")
 }
 
 fn cleanup_part_files(cache_dir: &Path) {
@@ -854,6 +863,11 @@ mod tests {
         assert!(offline_err.is_offline);
         assert!(offline_err.message.contains("offline"));
         let _ = fs::remove_dir_all(&offline_dir);
+
+        let dns_err = ureq::Error::Io(std::io::Error::other(
+            "failed to lookup address information: Temporary failure in name resolution",
+        ));
+        assert!(is_offline_ureq_error(&dns_err));
 
         let spec = default_model_spec();
         assert_eq!(spec.license, "Apache-2.0");

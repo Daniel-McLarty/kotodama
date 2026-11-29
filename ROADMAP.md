@@ -40,7 +40,7 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Remove the debug `"Preview Recoverable Error Toast"` button from Settings.
   - Add unit tests for deck persistence, incremental Anki sync, daily goal rollover, missed-day streak reset, and mic gain scaling.
 
-- [ ] **Phase 8: Real Japanese Phoneme Mora Scoring (`v0.8.0`)**
+- [x] **Phase 8: Real Japanese Phoneme Mora Scoring (`v0.8.0`)**
   - Replace the heuristic/envelope mora scorer in `src/scoring/mora.rs` with genuine Japanese phoneme/CTC recognition (e.g., local ONNX Japanese `wav2vec2` phoneme CTC model via `ort` or equivalent pure/local phonetic aligner) computing per-mora Goodness-of-Pronunciation (GOP) posteriors.
   - Preserve Japanese allophone tolerances (`[g]`/`[ŋ]` for `が`-row, devoiced `い`/`う` in voiceless contexts and `です`/`ます`, assimilated `ん`).
   - Handle first-run model download/caching gracefully with a progress bar and clear offline error handling.
@@ -50,7 +50,19 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Audit all error paths to verify zero panics on missing files, changed Anki schemas, offline model checks, or unplugged audio devices.
   - Add end-to-end integration tests covering first-run deck import -> restart persistence -> incremental Anki sync -> audio scoring -> FSRS update -> date rollover -> CSV/JSON export.
   - Refine UI spacing, warm micro-copy, and `Canvas` rendering performance across Light and Dark modes.
+  - Add a progress reset option in the settings with verification that resets all app progress.
 
-- [ ] **Phase 10: Production Release (`v1.0.0`)**
-  - Finalize user-facing `README.md` (features, first-run onboarding guide, Anki sync workflow, mic calibration, keyboard shortcuts, build instructions).
-  - Finalize `CHANGELOG.md` for `1.0.0`, verify clean `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps`, and tag `v1.0.0`.
+- [ ] **Phase 10: Cross-Platform CI/CD Packaging & Production Release (`v1.0.0`)**
+  - Add `.github/workflows/ci.yml` to run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps` on every push and pull request across Linux, macOS, and Windows.
+  - Add desktop metadata & assets (`assets/kotodama.desktop`, SVG/PNG icons, AppStream metainfo) for clean Linux desktop integration.
+  - Add `packaging/arch/PKGBUILD` (and `.SRCINFO`) configured to build Kotodama via `makepkg` with `alsa-lib` dependencies.
+  - Add `.github/workflows/release.yml` triggered on `v*` tags (and `workflow_dispatch`) to build and upload release artifacts to the GitHub Release:
+    - **Linux:** `.deb`, `.rpm`, and `.AppImage` packages (built with `libasound2-dev`), plus Arch Linux `.pkg.tar.zst` verified inside an `archlinux:base-devel` container via `makepkg`.
+    - **Windows:** `.msi` / NSIS `.exe` installer and `.zip` archive (`x86_64-pc-windows-msvc`).
+    - **macOS:** `.dmg` application bundle (`aarch64-apple-darwin` and `x86_64-apple-darwin`).
+    - Auto-populate release notes from `CHANGELOG.md` and generate SHA256 checksums (`SHA256SUMS.txt`).
+  - **App Icon & Cross-Platform Asset Pipeline:**
+    - Design a clean vector master icon at `assets/icon.svg` matching Kotodama's warm palette (coral/sage/cream acoustic wave + pitch-accent motif) and render multi-resolution PNGs (`16x16` through `512x512`), `assets/icon.ico` (Windows), and `assets/icon.icns` (macOS).
+    - Embed the window icon at runtime via `iced::window::icon` and configure `build.rs` (`winres`) plus `cargo-packager` / `.desktop` / `PKGBUILD` metadata so Windows `.exe`/`.msi`, macOS `.app`/`.dmg`, and Linux `.deb`/`.rpm`/`.AppImage`/`makepkg` builds all ship with the icon.
+  - Finalize user-facing `README.md` (download & install instructions for Windows, macOS, `.deb`, `.rpm`, `AppImage`, and Arch `makepkg`, first-run onboarding guide, Anki sync workflow, mic calibration, keyboard shortcuts).
+  - Finalize `CHANGELOG.md` for `1.0.0`, verify all local and CI checks pass, and push the signed `v1.0.0` tag to trigger the automated cross-platform release.

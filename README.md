@@ -10,7 +10,7 @@
   - Interactive **Field Mapper** for Word/Expression, Kana Reading, optional Example Sentence, Word Audio, and optional Sentence Audio, with live card preview and test audio playback.
   - **Garbage-In, Garbage-Out (GIGO) Audio Validator** that flags missing files, ultra-short clips (`< 200ms`), and clipped audio before practice.
 - **Mora Purity Testing**
-  - Isolates individual kana/mora clarity (such as distinguishing つ, す, and ず) behind a clean scoring boundary.
+  - Evaluates individual kana/mora clarity (such as distinguishing つ, す, and ず) using a local ONNX Japanese phoneme CTC model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0, ~63 MB) with Viterbi forced alignment, per-mora Goodness-of-Pronunciation (GOP) posteriors, and Japanese allophone/devoicing rules.
 - **Word & Sentence Pitch Contour DTW**
   - Extracts fundamental frequency ($F_0$), normalizes to semitones relative to each speaker's median, and compares your contour against the native reference using Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
 - **Combined Shadowing**
@@ -21,17 +21,17 @@
   - Tracks daily streaks, configurable daily goals (cards or minutes), accuracy over time, per-card pitch error %, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
   - Exports session history, confusion matrices, and pitch error logs to **CSV** and **JSON**.
 
-## Current Status (`v0.7.0`)
+## Current Status (`v0.8.0`)
 
-Phase 7 (Persistence, Rollover & UX Flow Fixes) is complete:
+Phase 8 (Real Japanese Phoneme Mora Scoring) is complete:
+- **Local Japanese Phoneme CTC-GOP Scoring**: Replaced envelope heuristics with genuine Japanese phoneme CTC recognition powered by `ort` (`2.0.0-rc.15`) and `air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX` (`src/scoring/mora.rs`, `src/scoring/model_manager.rs`), resampling recordings to 16 kHz mono (`dsp::resample_mono`) with 150 ms edge padding (`dsp::pad_silence`), running CTC Viterbi forced alignment and GOP posterior scoring, and rejecting mismatched or non-Japanese utterances at `0%`.
+- **Japanese Allophone & Devoicing Rules**: Preserves standard `[g]`/`[ŋ]` for `が`-row, devoiced `い`/`う` (`I`/`U` and held voiceless beats in `です`/`ます`/`すき`, rejected in voiced `すず`), assimilated `ん` (`[m]`/`[n]`/`[ɴ]`), and `じ`/`ぢ` + `ず`/`づ` equivalence.
+- **First-Run Model Caching & Offline Resilience**: Automatically downloads and caches the ~63 MB quantized ONNX model into the local data directory on first launch with a live progress bar, cancellation, Re-download option in Settings, and clear offline error recovery (while keeping Pitch Accent mode functional offline).
 - **SQLite Deck Persistence & Incremental Anki Sync**: Imported deck configurations, field mappings, learned (`queue = 2`) cards, audio quality reports, and exclusions persist across restarts in local SQLite (`src/storage/db.rs`). Settings provides **Sync / Update Deck from Anki** (plus an optional **Auto-check Anki for newly learned cards on launch** toggle) to pull newly graduated cards without disturbing FSRS intervals, review history, or card exclusions.
-- **First-Run Onboarding Modal**: Clean 3-tab navigation (**Practice**, **Dashboard**, **Settings**) with the deck setup wizard launching automatically as a modal on first run and accessible anytime via **Manage / Re-import Deck** in Settings.
-- **Local Midnight Rollover**: Daily goal progress resets automatically at local calendar midnight (`chrono::Local`), and streaks reset to `0` if an entire local calendar day is missed while preserving `longest_streak_days`.
-- **Microphone Gain & VAD Calibration**: Persisted **Microphone Gain / Sensitivity** (`0.25x`–`3.0x`) and **VAD Noise-Floor Threshold** sliders in Settings (`src/audio/capture.rs`, `src/ui/mod.rs`) with live meter feedback.
-- Full **Analytics Dashboard** (`src/ui/dashboard.rs`) with daily streak badge, dual Iced `Canvas` accuracy-over-time charts (**Mora Clarity %** and **Pitch Accent Error %**), searchable/sortable **Per-Kana Pronunciation Clarity** with top-5 substitutions, **Per-Card Pitch Accent Error History**, and UTF-8 **CSV** / **JSON** exports (`src/storage/export.rs`).
-- Interactive **Practice** workflows (`src/ui/practice.rs`) for **Mora Purity**, **Pitch Accent** (`Canvas` semitone pitch contour overlay), and **Combined Shadowing** (`3 · 2 · 1` countdown and auto-record), keyboard-first shortcuts, **Blind / Audio-Only Mode**, `0.75x`/`1.0x` WSOLA playback, and **Daily Session Cap** enforcement.
+- **First-Run Onboarding Modal & Local Midnight Rollover**: Clean 3-tab navigation (**Practice**, **Dashboard**, **Settings**) with modal deck setup, persisted **Microphone Gain / Sensitivity** (`0.25x`–`3.0x`) and **VAD Noise-Floor Threshold** sliders, and `chrono::Local` calendar-date rollover for daily goals and streaks.
+- Full **Analytics Dashboard** (`src/ui/dashboard.rs`), interactive **Practice** workflows (`src/ui/practice.rs`), and UTF-8 **CSV** / **JSON** exports (`src/storage/export.rs`).
 
-Upcoming phases focus on Japanese phoneme-level CTC mora scoring (`v0.8.0`), end-to-end integration hardening and UI polish (`v0.9.0`), and the production `v1.0.0` release.
+Upcoming phases focus on end-to-end integration hardening and UI polish (`v0.9.0`), and cross-platform packaging for the production `v1.0.0` release.
 
 ## Connecting & Syncing an Anki Deck
 
