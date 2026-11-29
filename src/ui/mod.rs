@@ -39,7 +39,7 @@ use crate::models::{
     ReferenceContourPreview, ResolvedTheme, ScoreThresholds, ThemePreference, VadConfig,
 };
 use crate::scoring::fsrs_bridge::FsrsScheduler;
-use crate::scoring::mora::{HeuristicAcousticMoraScorer, MoraScorer};
+use crate::scoring::mora::MoraScorer;
 use crate::scoring::pitch;
 use crate::storage::{self, db::KotodamaDb, export};
 use crate::ui::dashboard::DashboardState;
@@ -2450,6 +2450,7 @@ impl KotodamaApp {
                             ref_path,
                             &thresholds,
                             duration_ms,
+                            None,
                         )
                     }),
                     move |result| Message::PracticeTakeEvaluated {
@@ -3878,6 +3879,7 @@ fn evaluate_practice_take(
     reference_path: Option<PathBuf>,
     thresholds: &ScoreThresholds,
     duration_ms: u64,
+    mora_scorer: Option<&dyn MoraScorer>,
 ) -> anyhow::Result<PracticeEvaluationResult> {
     let now = Utc::now();
     let reference = match reference_audio {
@@ -3890,7 +3892,12 @@ fn evaluate_practice_take(
 
     let mora_evaluation = match mode {
         PracticeMode::MoraPurity | PracticeMode::CombinedShadowing => {
-            Some(HeuristicAcousticMoraScorer.score_morae(&crate::models::MoraScoreRequest {
+            let scorer = mora_scorer.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Japanese phoneme model is not ready yet. Download it in Settings or wait for the first-run download to finish."
+                )
+            })?;
+            Some(scorer.score_morae(&crate::models::MoraScoreRequest {
                 card_id: card.card_id,
                 target_kana_sequence: card.kana.clone(),
                 user_audio: scored_audio.clone(),
@@ -4692,6 +4699,32 @@ mod tests {
 
     #[test]
     fn practice_take_scoring_evaluates_synthetic_audio_across_all_modes() -> anyhow::Result<()> {
+        struct TestUiCtcBackend;
+        impl crate::scoring::mora::PhonemeCtcBackend for TestUiCtcBackend {
+            fn name(&self) -> &'static str {
+                "test-ui-ctc-backend"
+            }
+
+            fn infer_logits(
+                &self,
+                _mono_16khz: &[f32],
+            ) -> anyhow::Result<crate::models::CtcLogitsMatrix> {
+                let vocab = vec![
+                    "PAD".to_string(),
+                    "i".to_string(),
+                    "u".to_string(),
+                    "m".to_string(),
+                    "z".to_string(),
+                ];
+                let seq = [0_usize, 3, 3, 0, 1, 1, 0, 4, 4, 0, 2, 2, 0];
+                let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+                for (t, &tok) in seq.iter().enumerate() {
+                    logits[t * vocab.len() + tok] = 6.0;
+                }
+                crate::models::CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+            }
+        }
+
         let rate = 16_000_u32;
         let len = (rate / 2) as usize;
         let make_tone = |freq: f32| DecodedAudio {
@@ -4705,6 +4738,7 @@ mod tests {
         let user_audio = make_tone(210.0);
         let card = sample_practice_card(3, "水", "みず");
         let thresholds = ScoreThresholds::default();
+        let scorer = crate::scoring::mora::PhonemeCtcMoraScorer::new(TestUiCtcBackend);
 
         for mode in PracticeMode::ALL {
             let eval = evaluate_practice_take(
@@ -4715,6 +4749,7 @@ mod tests {
                 None,
                 &thresholds,
                 500,
+                Some(&scorer),
             )?;
             assert_eq!(eval.card_id, 3);
             assert_eq!(eval.mode, mode);

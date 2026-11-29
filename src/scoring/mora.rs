@@ -1,14 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 
-use crate::audio::capture::compute_rms_and_peak;
+use crate::audio::dsp;
 use crate::models::{
     CtcLogitsMatrix, KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule,
     MoraEvaluation, MoraScoreRequest, PhoneticRealization,
 };
+
+const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+const EDGE_SILENCE_PAD_MS: u64 = 150;
+
+const MIN_UNIT_TARGET_PROB: f32 = 0.15;
+const MIN_UNIT_POSTERIOR_RATIO: f32 = 0.25;
+const MIN_UNIT_GOP_SCORE: f32 = 0.30;
+const MIN_DEVOICED_CONSONANT_PROB: f32 = 0.25;
+const MIN_DEVOICED_CONSONANT_GOP: f32 = 0.45;
+const MAX_CONFLICTING_VOWEL_PROB: f32 = 0.45;
+const MIN_CHOONPU_DURATION_RATIO: f32 = 1.35;
+const MIN_UTTERANCE_MATCH_RATIO_FOR_ISOLATED_MORA: f32 = 0.35;
+
+/// Pluggable boundary for Japanese mora pronunciation classifiers (CTC ONNX or test backends).
+pub trait MoraScorer: Send + Sync {
+    /// Returns a human-readable identifier for this scorer backend.
+    fn name(&self) -> &'static str;
+
+    /// Evaluates a user audio recording against the target kana sequence.
+    fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation>;
+}
 
 /// Acoustic phoneme recognition backend producing frame-level CTC logits for Japanese speech.
 pub trait PhonemeCtcBackend: Send + Sync {
@@ -19,24 +42,35 @@ pub trait PhonemeCtcBackend: Send + Sync {
     fn infer_logits(&self, mono_16khz: &[f32]) -> Result<CtcLogitsMatrix>;
 }
 
-/// Pluggable boundary for Japanese mora pronunciation classifiers (heuristic or ONNX).
-#[allow(dead_code)]
-pub trait MoraScorer: Send + Sync {
-    /// Returns a human-readable identifier for this scorer backend.
-    fn name(&self) -> &'static str;
-
-    /// Evaluates a user audio recording against the target kana sequence.
-    fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation>;
+/// Japanese phoneme CTC-GOP mora pronunciation scorer backed by a [`PhonemeCtcBackend`].
+pub struct PhonemeCtcMoraScorer<B: PhonemeCtcBackend> {
+    backend: B,
 }
 
-/// Built-in pure-Rust acoustic mora scorer honoring Japanese allophone and devoicing rules.
-#[allow(dead_code)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HeuristicAcousticMoraScorer;
+impl<B: PhonemeCtcBackend> fmt::Debug for PhonemeCtcMoraScorer<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhonemeCtcMoraScorer")
+            .field("backend", &self.backend.name())
+            .finish()
+    }
+}
 
-impl MoraScorer for HeuristicAcousticMoraScorer {
+impl<B: PhonemeCtcBackend> PhonemeCtcMoraScorer<B> {
+    /// Wraps `backend` into a [`MoraScorer`] that resamples, silence-pads, and scores CTC logits.
+    pub fn new(backend: B) -> Self {
+        Self { backend }
+    }
+
+    /// Returns a reference to the underlying [`PhonemeCtcBackend`].
+    #[allow(dead_code)]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+}
+
+impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
     fn name(&self) -> &'static str {
-        "heuristic-acoustic-v1"
+        self.backend.name()
     }
 
     fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation> {
@@ -49,77 +83,242 @@ impl MoraScorer for HeuristicAcousticMoraScorer {
             bail!("Target kana sequence contains no scorable morae");
         }
 
-        let user_mono = request.user_audio.to_mono();
-        if user_mono.is_empty() {
+        let mono = request.user_audio.to_mono();
+        if mono.is_empty() {
             bail!("User recording contains no audio samples for mora scoring");
         }
 
-        let ref_mono = request
-            .reference_audio
-            .as_ref()
-            .filter(|audio| audio.sample_rate > 0 && audio.channels > 0)
-            .map(|audio| audio.to_mono())
-            .filter(|samples| !samples.is_empty());
+        let mono_16k =
+            dsp::resample_mono(&mono, request.user_audio.sample_rate, TARGET_SAMPLE_RATE_HZ)?;
+        let padded = dsp::pad_silence(&mono_16k, TARGET_SAMPLE_RATE_HZ, EDGE_SILENCE_PAD_MS);
+        let logits = self.backend.infer_logits(&padded)?;
 
-        let sample_rate = request.user_audio.sample_rate as f32;
-        let expected_mora_duration_ms =
-            (user_mono.len() as f32 / morae.len() as f32 / sample_rate) * 1000.0;
+        score_ctc_logits_for_morae(
+            request.card_id,
+            &request.target_kana_sequence,
+            &logits,
+            request.recorded_at,
+            self.backend.name(),
+        )
+    }
+}
 
-        let mut attempts = Vec::with_capacity(morae.len());
-        let mut accepted_allophone_notes = Vec::new();
-        let mut correct_count = 0_usize;
+#[derive(Debug, Clone)]
+struct TargetPhonemeUnit {
+    canonical_symbol: String,
+    allowed_symbols: Vec<String>,
+    allowed_ids: Vec<usize>,
+    is_vowel: bool,
+    is_devoicable_vowel: bool,
+    is_choonpu: bool,
+    is_assimilated_n: bool,
+}
 
-        for (idx, expected) in morae.iter().enumerate() {
-            let start = idx * user_mono.len() / morae.len();
-            let end = ((idx + 1) * user_mono.len() / morae.len()).max(start);
-            let segment = &user_mono[start..end];
-            let seg_duration_ms = (segment.len() as f32 / sample_rate) * 1000.0;
+#[derive(Debug, Clone)]
+struct MoraPlan {
+    kana: String,
+    unit_range: std::ops::Range<usize>,
+    is_ga_row: bool,
+    is_devoicing_env: bool,
+}
 
-            let (rms, _) = compute_rms_and_peak(segment);
-            let zcr = zero_crossing_rate(segment);
-            let periodicity = estimate_voicing_periodicity(segment, request.user_audio.sample_rate);
+#[derive(Debug, Clone)]
+struct UnitAlignmentStats {
+    start_frame: usize,
+    end_frame: usize,
+    peak_frame: usize,
+    active_frames: usize,
+    peak_target_prob: f32,
+    gop_score: f32,
+    best_symbol: Option<String>,
+    passed: bool,
+}
 
-            let ref_rms = ref_mono.as_ref().map(|samples| {
-                let r_start = idx * samples.len() / morae.len();
-                let r_end = ((idx + 1) * samples.len() / morae.len()).max(r_start);
-                compute_rms_and_peak(&samples[r_start..r_end]).0
-            });
+/// Evaluates precomputed CTC logits against `target_kana_sequence` with allophone and GOP scoring.
+pub fn score_ctc_logits_for_morae(
+    card_id: i64,
+    target_kana_sequence: &str,
+    matrix: &CtcLogitsMatrix,
+    recorded_at: DateTime<Utc>,
+    scorer_name: &str,
+) -> Result<MoraEvaluation> {
+    let morae = segment_kana_into_morae(target_kana_sequence);
+    if morae.is_empty() {
+        bail!("Target kana sequence contains no scorable morae");
+    }
 
-            let (heard_kana, confidence) = classify_mora_segment(
-                &morae,
-                idx,
-                expected,
-                rms,
-                zcr,
-                periodicity,
-                seg_duration_ms,
-                expected_mora_duration_ms,
-                ref_rms,
-                &mut accepted_allophone_notes,
-            );
+    let token_index = build_token_index(&matrix.vocab);
+    let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index)?;
+    let (log_probs, probs) = compute_frame_log_softmax(matrix);
+    let recognized_phonemes = greedy_ctc_decode(matrix, &probs);
 
-            let attempt = normalize_mora_attempt(MoraAttempt {
-                card_id: request.card_id,
-                expected_kana: expected.clone(),
-                heard_kana,
-                confidence,
-                recorded_at: request.recorded_at,
-            });
-            if attempt.is_correct() {
-                correct_count = correct_count.saturating_add(1);
+    if recognized_phonemes.is_empty() || matrix.frames == 0 {
+        let attempts = morae
+            .iter()
+            .map(|expected| {
+                normalize_mora_attempt(MoraAttempt {
+                    card_id,
+                    expected_kana: expected.clone(),
+                    heard_kana: None,
+                    confidence: 0.0,
+                    recorded_at,
+                })
+            })
+            .collect();
+        return Ok(MoraEvaluation {
+            attempts,
+            mora_accuracy_percent: 0.0,
+            scorer_name: scorer_name.to_string(),
+            accepted_allophone_notes: Vec::new(),
+            recognized_phonemes,
+        });
+    }
+
+    let unit_spans = viterbi_forced_align_units(
+        matrix.frames,
+        matrix.vocab_size,
+        matrix.blank_id,
+        &log_probs,
+        &units,
+    );
+
+    let mut unit_stats = Vec::with_capacity(units.len());
+    for (unit, span) in units.iter().zip(unit_spans.iter()) {
+        unit_stats.push(evaluate_unit_span(
+            unit,
+            *span,
+            matrix.vocab_size,
+            matrix.blank_id,
+            &matrix.vocab,
+            &probs,
+        ));
+    }
+
+    let avg_regular_vowel_frames = average_regular_vowel_frames(&units, &unit_stats);
+    let global_match_ratio = compute_utterance_match_ratio(&recognized_phonemes, &units);
+
+    let mut mora_prelim_pass = Vec::with_capacity(mora_plans.len());
+    let mut mora_devoiced_used = vec![false; mora_plans.len()];
+    let mut accepted_allophone_notes = Vec::new();
+
+    for (mora_idx, plan) in mora_plans.iter().enumerate() {
+        let slice_units = &units[plan.unit_range.clone()];
+        let slice_stats = &unit_stats[plan.unit_range.clone()];
+        let prev_unit_stat = plan
+            .unit_range
+            .start
+            .checked_sub(1)
+            .and_then(|idx| unit_stats.get(idx));
+        let (passed, used_devoiced) = evaluate_mora_preliminary(
+            plan,
+            slice_units,
+            slice_stats,
+            prev_unit_stat,
+            avg_regular_vowel_frames,
+            &probs,
+            matrix.vocab_size,
+            matrix.blank_id,
+            &matrix.vocab,
+            &token_index,
+        );
+        mora_prelim_pass.push(passed);
+        mora_devoiced_used[mora_idx] = used_devoiced;
+    }
+
+    let mut attempts = Vec::with_capacity(mora_plans.len());
+    let mut correct_count = 0_usize;
+
+    for (mora_idx, plan) in mora_plans.iter().enumerate() {
+        let slice_units = &units[plan.unit_range.clone()];
+        let slice_stats = &unit_stats[plan.unit_range.clone()];
+        let mut passed = mora_prelim_pass[mora_idx];
+
+        // Reject isolated single-phoneme coincidences (e.g. stray 'N' in English) on globally mismatched speech.
+        if passed && slice_units.len() == 1 && global_match_ratio < MIN_UTTERANCE_MATCH_RATIO_FOR_ISOLATED_MORA {
+            let left_passed = mora_idx > 0 && mora_prelim_pass[mora_idx - 1];
+            let right_passed = mora_idx + 1 < mora_prelim_pass.len() && mora_prelim_pass[mora_idx + 1];
+            if !left_passed && !right_passed {
+                passed = false;
             }
-            attempts.push(attempt);
         }
 
-        let mora_accuracy_percent = (correct_count as f32 / morae.len() as f32) * 100.0;
-        Ok(MoraEvaluation {
-            attempts,
-            mora_accuracy_percent,
-            scorer_name: self.name().to_string(),
-            accepted_allophone_notes,
-            recognized_phonemes: Vec::new(),
-        })
+        let avg_gop = if slice_stats.is_empty() {
+            0.0
+        } else {
+            slice_stats.iter().map(|s| s.gop_score).sum::<f32>() / slice_stats.len() as f32
+        };
+
+        let (heard_kana, confidence) = if passed {
+            if mora_devoiced_used[mora_idx] {
+                accepted_allophone_notes.push(format!(
+                    "Accepted devoiced '{}' in voiceless context",
+                    plan.kana
+                ));
+            }
+            if plan.is_ga_row {
+                accepted_allophone_notes.push(format!(
+                    "Accepted standard [g]/[ŋ] realization for '{}'",
+                    plan.kana
+                ));
+            }
+            if slice_units.iter().any(|u| u.is_assimilated_n) {
+                let matched_assimilated = slice_stats
+                    .iter()
+                    .filter_map(|s| s.best_symbol.as_deref())
+                    .any(|sym| sym == "m" || sym == "n");
+                if matched_assimilated {
+                    accepted_allophone_notes
+                        .push("Accepted assimilated syllabic nasal for 'ん'".to_string());
+                } else {
+                    accepted_allophone_notes
+                        .push("Accepted standard syllabic nasal realization for 'ん'".to_string());
+                }
+            }
+            let conf = if mora_devoiced_used[mora_idx] {
+                slice_stats
+                    .first()
+                    .map_or(avg_gop, |s| s.gop_score)
+                    .clamp(0.55, 0.98)
+            } else {
+                avg_gop.clamp(0.0, 0.99)
+            };
+            (Some(plan.kana.clone()), conf)
+        } else {
+            let inferred_kana = infer_competing_kana_for_mora(
+                &plan.kana,
+                slice_stats,
+                matrix,
+                &probs,
+            );
+            let conf = if global_match_ratio < MIN_UTTERANCE_MATCH_RATIO_FOR_ISOLATED_MORA {
+                (avg_gop * 0.2).clamp(0.0, 0.25)
+            } else {
+                avg_gop.clamp(0.0, 0.49)
+            };
+            (inferred_kana, conf)
+        };
+
+        let attempt = normalize_mora_attempt(MoraAttempt {
+            card_id,
+            expected_kana: plan.kana.clone(),
+            heard_kana,
+            confidence,
+            recorded_at,
+        });
+        if attempt.is_correct() {
+            correct_count = correct_count.saturating_add(1);
+        }
+        attempts.push(attempt);
     }
+
+    let mora_accuracy_percent = (correct_count as f32 / mora_plans.len() as f32) * 100.0;
+    Ok(MoraEvaluation {
+        attempts,
+        mora_accuracy_percent,
+        scorer_name: scorer_name.to_string(),
+        accepted_allophone_notes,
+        recognized_phonemes,
+    })
 }
 
 /// Converts katakana characters (`ァ..ヶ`) into hiragana while preserving other characters.
@@ -396,85 +595,975 @@ pub fn format_kana_breakdown(stats: &KanaStats) -> String {
     stats.format_breakdown()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn classify_mora_segment(
+/// Maps a single normalized Japanese kana mora to its primary OpenJTalk phoneme sequence.
+pub fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]> {
+    let slice: &'static [&'static str] = match kana {
+        "あ" => &["a"],
+        "い" => &["i"],
+        "う" => &["u"],
+        "え" => &["e"],
+        "お" => &["o"],
+        "ぁ" => &["a"],
+        "ぃ" => &["i"],
+        "ぅ" => &["u"],
+        "ぇ" => &["e"],
+        "ぉ" => &["o"],
+        "か" => &["k", "a"],
+        "き" => &["k", "i"],
+        "く" => &["k", "u"],
+        "け" => &["k", "e"],
+        "こ" => &["k", "o"],
+        "が" => &["g", "a"],
+        "ぎ" => &["g", "i"],
+        "ぐ" => &["g", "u"],
+        "げ" => &["g", "e"],
+        "ご" => &["g", "o"],
+        "さ" => &["s", "a"],
+        "し" => &["sh", "i"],
+        "す" => &["s", "u"],
+        "せ" => &["s", "e"],
+        "そ" => &["s", "o"],
+        "ざ" => &["z", "a"],
+        "じ" | "ぢ" => &["j", "i"],
+        "ず" | "づ" => &["z", "u"],
+        "ぜ" => &["z", "e"],
+        "ぞ" => &["z", "o"],
+        "た" => &["t", "a"],
+        "ち" => &["ch", "i"],
+        "つ" => &["ts", "u"],
+        "て" => &["t", "e"],
+        "と" => &["t", "o"],
+        "だ" => &["d", "a"],
+        "で" => &["d", "e"],
+        "ど" => &["d", "o"],
+        "な" => &["n", "a"],
+        "に" => &["n", "i"],
+        "ぬ" => &["n", "u"],
+        "ね" => &["n", "e"],
+        "の" => &["n", "o"],
+        "は" => &["h", "a"],
+        "ひ" => &["h", "i"],
+        "ふ" => &["f", "u"],
+        "へ" => &["h", "e"],
+        "ほ" => &["h", "o"],
+        "ば" => &["b", "a"],
+        "び" => &["b", "i"],
+        "ぶ" => &["b", "u"],
+        "べ" => &["b", "e"],
+        "ぼ" => &["b", "o"],
+        "ぱ" => &["p", "a"],
+        "ぴ" => &["p", "i"],
+        "ぷ" => &["p", "u"],
+        "ぺ" => &["p", "e"],
+        "ぽ" => &["p", "o"],
+        "ま" => &["m", "a"],
+        "み" => &["m", "i"],
+        "む" => &["m", "u"],
+        "め" => &["m", "e"],
+        "も" => &["m", "o"],
+        "や" | "ゃ" => &["y", "a"],
+        "ゆ" | "ゅ" => &["y", "u"],
+        "よ" | "ょ" => &["y", "o"],
+        "ら" => &["r", "a"],
+        "り" => &["r", "i"],
+        "る" => &["r", "u"],
+        "れ" => &["r", "e"],
+        "ろ" => &["r", "o"],
+        "わ" | "ゎ" => &["w", "a"],
+        "ゐ" => &["i"],
+        "ゑ" => &["e"],
+        "を" => &["o"],
+        "ん" => &["N"],
+        "っ" => &["cl"],
+        "ゔ" => &["v", "u"],
+        "きゃ" => &["ky", "a"],
+        "きゅ" => &["ky", "u"],
+        "きょ" => &["ky", "o"],
+        "ぎゃ" => &["gy", "a"],
+        "ぎゅ" => &["gy", "u"],
+        "ぎょ" => &["gy", "o"],
+        "しゃ" => &["sh", "a"],
+        "しゅ" => &["sh", "u"],
+        "しぇ" => &["sh", "e"],
+        "しょ" => &["sh", "o"],
+        "じゃ" | "ぢゃ" => &["j", "a"],
+        "じゅ" | "ぢゅ" => &["j", "u"],
+        "じぇ" | "ぢぇ" => &["j", "e"],
+        "じょ" | "ぢょ" => &["j", "o"],
+        "ちゃ" => &["ch", "a"],
+        "ちゅ" => &["ch", "u"],
+        "ちぇ" => &["ch", "e"],
+        "ちょ" => &["ch", "o"],
+        "にゃ" => &["ny", "a"],
+        "にゅ" => &["ny", "u"],
+        "にょ" => &["ny", "o"],
+        "ひゃ" => &["hy", "a"],
+        "ひゅ" => &["hy", "u"],
+        "ひょ" => &["hy", "o"],
+        "びゃ" => &["by", "a"],
+        "びゅ" => &["by", "u"],
+        "びょ" => &["by", "o"],
+        "ぴゃ" => &["py", "a"],
+        "ぴゅ" => &["py", "u"],
+        "ぴょ" => &["py", "o"],
+        "みゃ" => &["my", "a"],
+        "みゅ" => &["my", "u"],
+        "みょ" => &["my", "o"],
+        "りゃ" => &["ry", "a"],
+        "りゅ" => &["ry", "u"],
+        "りょ" => &["ry", "o"],
+        "ふぁ" => &["f", "a"],
+        "ふぃ" => &["f", "i"],
+        "ふぇ" => &["f", "e"],
+        "ふぉ" => &["f", "o"],
+        "てぃ" => &["ty", "i"],
+        "でぃ" => &["dy", "i"],
+        "とぅ" => &["t", "u"],
+        "どぅ" => &["d", "u"],
+        "うぃ" => &["w", "i"],
+        "うぇ" => &["w", "e"],
+        "うぉ" => &["w", "o"],
+        "つぁ" => &["ts", "a"],
+        "つぃ" => &["ts", "i"],
+        "つぇ" => &["ts", "e"],
+        "つぉ" => &["ts", "o"],
+        "くぁ" => &["kw", "a"],
+        "ぐぁ" => &["gw", "a"],
+        "ゔぁ" => &["v", "a"],
+        "ゔぃ" => &["v", "i"],
+        "ゔぇ" => &["v", "e"],
+        "ゔぉ" => &["v", "o"],
+        _ => return None,
+    };
+    Some(slice)
+}
+
+/// Maps an observed OpenJTalk phoneme sequence back to a representative hiragana mora, if valid.
+pub fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
+    match phonemes {
+        ["a"] => Some("あ"),
+        ["i"] | ["I"] => Some("い"),
+        ["u"] | ["U"] => Some("う"),
+        ["e"] => Some("え"),
+        ["o"] => Some("お"),
+        ["N"] | ["m"] | ["n"] => Some("ん"),
+        ["cl"] => Some("っ"),
+        ["k", "a"] => Some("か"),
+        ["k", "i"] | ["k", "I"] | ["ky", "i"] | ["ky", "I"] => Some("き"),
+        ["k", "u"] | ["k", "U"] => Some("く"),
+        ["k", "e"] => Some("け"),
+        ["k", "o"] => Some("こ"),
+        ["g", "a"] => Some("が"),
+        ["g", "i"] | ["gy", "i"] => Some("ぎ"),
+        ["g", "u"] => Some("ぐ"),
+        ["g", "e"] => Some("げ"),
+        ["g", "o"] => Some("ご"),
+        ["s", "a"] => Some("さ"),
+        ["sh", "i"] | ["sh", "I"] => Some("し"),
+        ["s", "u"] | ["s", "U"] => Some("す"),
+        ["s", "e"] => Some("せ"),
+        ["s", "o"] => Some("そ"),
+        ["z", "a"] => Some("ざ"),
+        ["j", "i"] => Some("じ"),
+        ["z", "u"] => Some("ず"),
+        ["z", "e"] => Some("ぜ"),
+        ["z", "o"] => Some("ぞ"),
+        ["t", "a"] => Some("た"),
+        ["ch", "i"] | ["ch", "I"] => Some("ち"),
+        ["ts", "u"] | ["ts", "U"] => Some("つ"),
+        ["t", "e"] => Some("て"),
+        ["t", "o"] => Some("と"),
+        ["d", "a"] => Some("だ"),
+        ["d", "e"] => Some("で"),
+        ["d", "o"] => Some("ど"),
+        ["n", "a"] => Some("な"),
+        ["n", "i"] | ["ny", "i"] => Some("に"),
+        ["n", "u"] => Some("ぬ"),
+        ["n", "e"] => Some("ね"),
+        ["n", "o"] => Some("の"),
+        ["h", "a"] => Some("は"),
+        ["h", "i"] | ["h", "I"] | ["hy", "i"] | ["hy", "I"] => Some("ひ"),
+        ["f", "u"] | ["f", "U"] => Some("ふ"),
+        ["h", "e"] => Some("へ"),
+        ["h", "o"] => Some("ほ"),
+        ["b", "a"] => Some("ば"),
+        ["b", "i"] | ["by", "i"] => Some("び"),
+        ["b", "u"] => Some("ぶ"),
+        ["b", "e"] => Some("べ"),
+        ["b", "o"] => Some("ぼ"),
+        ["p", "a"] => Some("ぱ"),
+        ["p", "i"] | ["p", "I"] | ["py", "i"] | ["py", "I"] => Some("ぴ"),
+        ["p", "u"] | ["p", "U"] => Some("ぷ"),
+        ["p", "e"] => Some("ぺ"),
+        ["p", "o"] => Some("ぽ"),
+        ["m", "a"] => Some("ま"),
+        ["m", "i"] | ["my", "i"] => Some("み"),
+        ["m", "u"] => Some("む"),
+        ["m", "e"] => Some("め"),
+        ["m", "o"] => Some("も"),
+        ["y", "a"] => Some("や"),
+        ["y", "u"] => Some("ゆ"),
+        ["y", "o"] => Some("よ"),
+        ["r", "a"] => Some("ら"),
+        ["r", "i"] | ["ry", "i"] => Some("り"),
+        ["r", "u"] => Some("る"),
+        ["r", "e"] => Some("れ"),
+        ["r", "o"] => Some("ろ"),
+        ["w", "a"] => Some("わ"),
+        ["v", "u"] => Some("ゔ"),
+        ["ky", "a"] => Some("きゃ"),
+        ["ky", "u"] => Some("きゅ"),
+        ["ky", "o"] => Some("きょ"),
+        ["gy", "a"] => Some("ぎゃ"),
+        ["gy", "u"] => Some("ぎゅ"),
+        ["gy", "o"] => Some("ぎょ"),
+        ["sh", "a"] => Some("しゃ"),
+        ["sh", "u"] => Some("しゅ"),
+        ["sh", "e"] => Some("しぇ"),
+        ["sh", "o"] => Some("しょ"),
+        ["j", "a"] => Some("じゃ"),
+        ["j", "u"] => Some("じゅ"),
+        ["j", "e"] => Some("じぇ"),
+        ["j", "o"] => Some("じょ"),
+        ["ch", "a"] => Some("ちゃ"),
+        ["ch", "u"] => Some("ちゅ"),
+        ["ch", "e"] => Some("ちぇ"),
+        ["ch", "o"] => Some("ちょ"),
+        ["ny", "a"] => Some("にゃ"),
+        ["ny", "u"] => Some("にゅ"),
+        ["ny", "o"] => Some("にょ"),
+        ["hy", "a"] => Some("ひゃ"),
+        ["hy", "u"] => Some("ひゅ"),
+        ["hy", "o"] => Some("ひょ"),
+        ["by", "a"] => Some("びゃ"),
+        ["by", "u"] => Some("びゅ"),
+        ["by", "o"] => Some("びょ"),
+        ["py", "a"] => Some("ぴゃ"),
+        ["py", "u"] => Some("ぴゅ"),
+        ["py", "o"] => Some("ぴょ"),
+        ["my", "a"] => Some("みゃ"),
+        ["my", "u"] => Some("みゅ"),
+        ["my", "o"] => Some("みょ"),
+        ["ry", "a"] => Some("りゃ"),
+        ["ry", "u"] => Some("りゅ"),
+        ["ry", "o"] => Some("りょ"),
+        ["f", "a"] => Some("ふぁ"),
+        ["f", "i"] | ["fy", "i"] => Some("ふぃ"),
+        ["f", "e"] => Some("ふぇ"),
+        ["f", "o"] => Some("ふぉ"),
+        ["ty", "i"] => Some("てぃ"),
+        ["dy", "i"] => Some("でぃ"),
+        _ => None,
+    }
+}
+
+fn build_token_index(vocab: &[String]) -> HashMap<String, usize> {
+    vocab
+        .iter()
+        .enumerate()
+        .map(|(idx, sym)| (sym.clone(), idx))
+        .collect()
+}
+
+fn build_target_phoneme_plan(
     morae: &[String],
-    index: usize,
-    expected: &str,
-    rms: f32,
-    zcr: f32,
-    periodicity: f32,
-    seg_duration_ms: f32,
-    expected_mora_duration_ms: f32,
-    ref_rms: Option<f32>,
-    notes: &mut Vec<String>,
-) -> (Option<String>, f32) {
-    if rms < 0.005 {
-        return (None, 0.15);
-    }
+    token_index: &HashMap<String, usize>,
+) -> Result<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
+    let mut units = Vec::new();
+    let mut plans = Vec::with_capacity(morae.len());
+    let mut last_vowel: Option<&'static str> = None;
 
-    if let Some(ref_energy) = ref_rms
-        && ref_energy >= 0.02
-        && rms < ref_energy * 0.12
-    {
-        return (None, 0.25);
-    }
+    for (mora_idx, mora) in morae.iter().enumerate() {
+        let start_unit = units.len();
+        let devoicing_env = is_devoicing_environment(morae, mora_idx);
+        let ga_row = is_ga_row(mora);
 
-    if is_devoicing_environment(morae, index)
-        && periodicity < 0.45
-        && accepts_devoiced_realization(
-            morae,
-            index,
-            seg_duration_ms,
-            expected_mora_duration_ms,
-            rms,
-        )
-    {
-        notes.push(format!(
-            "Accepted devoiced '{expected}' holding full mora beat ({seg_duration_ms:.0} ms)"
-        ));
-        let confidence = (0.78 + rms.min(0.20)).clamp(0.0, 0.96);
-        return (Some(expected.to_string()), confidence);
-    }
-
-    if is_ga_row(expected) && rms >= 0.008 && periodicity >= 0.30 {
-        if periodicity >= 0.65 {
-            notes.push(format!(
-                "Accepted nasal allophone [ŋ] for '{expected}'"
-            ));
-        } else {
-            notes.push(format!(
-                "Accepted oral stop [g] realization for '{expected}'"
-            ));
+        if mora == "ー" {
+            let vowel = last_vowel.unwrap_or("a");
+            let allowed_symbols = vec![vowel.to_string()];
+            let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
+            units.push(TargetPhonemeUnit {
+                canonical_symbol: vowel.to_string(),
+                allowed_symbols,
+                allowed_ids,
+                is_vowel: true,
+                is_devoicable_vowel: false,
+                is_choonpu: true,
+                is_assimilated_n: false,
+            });
+            plans.push(MoraPlan {
+                kana: mora.clone(),
+                unit_range: start_unit..units.len(),
+                is_ga_row: false,
+                is_devoicing_env: false,
+            });
+            continue;
         }
-        let confidence = (0.65 + periodicity * 0.30).clamp(0.0, 0.96);
-        return (Some(expected.to_string()), confidence);
-    }
 
-    if expected == "ん" && rms >= 0.008 && periodicity >= 0.30 {
-        notes.push("Accepted assimilated syllabic nasal for 'ん'".to_string());
-        let confidence = (0.68 + periodicity * 0.28).clamp(0.0, 0.96);
-        return (Some("ん".to_string()), confidence);
-    }
+        let Some(phonemes) = kana_to_openjtalk_phonemes(mora) else {
+            bail!("Unsupported Japanese mora '{mora}' in phoneme target mapping");
+        };
 
-    if expected == "っ" {
-        if periodicity < 0.35 && rms < 0.06 && seg_duration_ms >= expected_mora_duration_ms * 0.55
-        {
-            return (Some("っ".to_string()), 0.85);
+        for (pos, &sym) in phonemes.iter().enumerate() {
+            let is_vowel = is_vowel_symbol(sym);
+            if is_vowel {
+                last_vowel = Some(sym);
+            }
+
+            let mut allowed_symbols = vec![sym.to_string()];
+            let mut is_devoicable_vowel = false;
+            let mut is_assimilated_n = false;
+
+            if sym == "N" {
+                is_assimilated_n = true;
+                if let Some(next_mora) = morae.get(mora_idx + 1)
+                    && let Some(next_phonemes) = kana_to_openjtalk_phonemes(next_mora)
+                    && let Some(&next_onset) = next_phonemes.first()
+                {
+                    if matches!(next_onset, "p" | "b" | "m" | "py" | "by" | "my") {
+                        allowed_symbols.push("m".to_string());
+                    } else if matches!(
+                        next_onset,
+                        "t" | "d" | "n" | "r" | "ts" | "ty" | "dy" | "ny" | "ry" | "ch"
+                    ) {
+                        allowed_symbols.push("n".to_string());
+                    }
+                }
+            } else if is_vowel && devoicing_env && pos + 1 == phonemes.len() {
+                if sym == "i" {
+                    allowed_symbols.push("I".to_string());
+                    is_devoicable_vowel = true;
+                } else if sym == "u" {
+                    allowed_symbols.push("U".to_string());
+                    is_devoicable_vowel = true;
+                }
+            } else if !is_vowel {
+                if let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
+                {
+                    allowed_symbols.push(alt_consonant.to_string());
+                }
+            }
+
+            let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
+            units.push(TargetPhonemeUnit {
+                canonical_symbol: sym.to_string(),
+                allowed_symbols,
+                allowed_ids,
+                is_vowel,
+                is_devoicable_vowel,
+                is_choonpu: false,
+                is_assimilated_n,
+            });
         }
-        return (None, 0.35);
+
+        plans.push(MoraPlan {
+            kana: mora.clone(),
+            unit_range: start_unit..units.len(),
+            is_ga_row: ga_row,
+            is_devoicing_env: devoicing_env,
+        });
     }
 
-    if expected == "つ" && zcr > 0.28 && periodicity < 0.28 {
-        return (Some("す".to_string()), 0.55);
+    Ok((units, plans))
+}
+
+fn resolve_token_ids(
+    symbols: &[String],
+    token_index: &HashMap<String, usize>,
+) -> Result<Vec<usize>> {
+    let mut ids = Vec::new();
+    for sym in symbols {
+        if let Some(&id) = token_index.get(sym) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        bail!(
+            "Phoneme model vocabulary does not contain any required symbols from {symbols:?}"
+        );
+    }
+    Ok(ids)
+}
+
+fn consonant_allophone(consonant: &str, next_vowel: Option<&str>) -> Option<&'static str> {
+    if next_vowel == Some("i") {
+        return match consonant {
+            "k" => Some("ky"),
+            "g" => Some("gy"),
+            "h" => Some("hy"),
+            "b" => Some("by"),
+            "p" => Some("py"),
+            "m" => Some("my"),
+            "n" => Some("ny"),
+            "r" => Some("ry"),
+            "f" => Some("fy"),
+            _ => None,
+        };
+    }
+    match consonant {
+        "v" => Some("b"),
+        _ => None,
+    }
+}
+
+fn is_vowel_symbol(sym: &str) -> bool {
+    matches!(sym, "a" | "i" | "u" | "e" | "o" | "I" | "U")
+}
+
+fn is_non_speech_symbol(sym: &str) -> bool {
+    matches!(sym, "PAD" | "UNK" | "SOS" | "EOS" | "pau" | "sil")
+}
+
+fn compute_frame_log_softmax(matrix: &CtcLogitsMatrix) -> (Vec<f32>, Vec<f32>) {
+    let total = matrix.frames * matrix.vocab_size;
+    let mut log_probs = vec![f32::NEG_INFINITY; total];
+    let mut probs = vec![0.0_f32; total];
+
+    for t in 0..matrix.frames {
+        let row_start = t * matrix.vocab_size;
+        let row = &matrix.logits[row_start..row_start + matrix.vocab_size];
+        let max_logit = row
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max_logit.is_finite() {
+            probs[row_start + matrix.blank_id] = 1.0;
+            log_probs[row_start + matrix.blank_id] = 0.0;
+            continue;
+        }
+
+        let mut exp_sum = 0.0_f64;
+        for &val in row {
+            if val.is_finite() {
+                exp_sum += f64::from(val - max_logit).exp();
+            }
+        }
+        let log_norm = max_logit + (exp_sum.max(1e-30).ln() as f32);
+
+        for c in 0..matrix.vocab_size {
+            let val = row[c];
+            if val.is_finite() {
+                let lp = val - log_norm;
+                log_probs[row_start + c] = lp;
+                probs[row_start + c] = lp.exp();
+            }
+        }
     }
 
-    if periodicity >= 0.30 && rms >= 0.008 {
-        let confidence = (0.60 + periodicity * 0.35).clamp(0.0, 0.97);
-        (Some(expected.to_string()), confidence)
+    (log_probs, probs)
+}
+
+fn greedy_ctc_decode(matrix: &CtcLogitsMatrix, probs: &[f32]) -> Vec<String> {
+    let mut decoded = Vec::new();
+    let mut prev_id: Option<usize> = None;
+
+    for t in 0..matrix.frames {
+        let row = &probs[t * matrix.vocab_size..(t + 1) * matrix.vocab_size];
+        let mut best_id = matrix.blank_id;
+        let mut best_prob = -1.0_f32;
+        for (id, &p) in row.iter().enumerate() {
+            if p > best_prob {
+                best_prob = p;
+                best_id = id;
+            }
+        }
+
+        if best_id != matrix.blank_id && Some(best_id) != prev_id {
+            let sym = matrix.vocab[best_id].as_str();
+            if !is_non_speech_symbol(sym) {
+                decoded.push(sym.to_string());
+            }
+        }
+        prev_id = Some(best_id);
+    }
+
+    decoded
+}
+
+fn log_sum_exp_slice(values: &[f32]) -> f32 {
+    let max_v = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_v.is_finite() {
+        return -60.0;
+    }
+    let sum: f64 = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| f64::from(v - max_v).exp())
+        .sum();
+    (max_v + (sum.max(1e-30).ln() as f32)).max(-60.0)
+}
+
+fn viterbi_forced_align_units(
+    frames: usize,
+    vocab_size: usize,
+    blank_id: usize,
+    log_probs: &[f32],
+    units: &[TargetPhonemeUnit],
+) -> Vec<(usize, usize)> {
+    if units.is_empty() || frames == 0 {
+        return vec![(0, 0); units.len()];
+    }
+
+    let num_states = 2 * units.len() + 1;
+    let mut emission = vec![-60.0_f32; frames * num_states];
+    let mut allowed_scratch = Vec::with_capacity(4);
+
+    for t in 0..frames {
+        let row = &log_probs[t * vocab_size..(t + 1) * vocab_size];
+        let blank_lp = row[blank_id].max(-60.0);
+        for k in 0..=units.len() {
+            emission[t * num_states + 2 * k] = blank_lp;
+        }
+        for (k, unit) in units.iter().enumerate() {
+            allowed_scratch.clear();
+            for &id in &unit.allowed_ids {
+                allowed_scratch.push(row[id]);
+            }
+            emission[t * num_states + (2 * k + 1)] = log_sum_exp_slice(&allowed_scratch);
+        }
+    }
+
+    let mut dp = vec![f32::NEG_INFINITY; frames * num_states];
+    let mut back = vec![0_usize; frames * num_states];
+    dp[0] = emission[0];
+    if num_states > 1 {
+        dp[1] = emission[1];
+    }
+
+    for t in 1..frames {
+        let prev_row = (t - 1) * num_states;
+        let curr_row = t * num_states;
+
+        for s in 0..num_states {
+            let mut best_prev = dp[prev_row + s];
+            let mut best_idx = s;
+
+            if s >= 1 && dp[prev_row + s - 1] > best_prev {
+                best_prev = dp[prev_row + s - 1];
+                best_idx = s - 1;
+            }
+
+            if s >= 2 && s % 2 == 1 {
+                let unit_idx = (s - 1) / 2;
+                let prev_unit_idx = unit_idx - 1;
+                let prev_distinct = units[unit_idx].canonical_symbol
+                    != units[prev_unit_idx].canonical_symbol;
+                let allow_choonpu_merge = units[unit_idx].is_choonpu;
+                if (prev_distinct || allow_choonpu_merge) && dp[prev_row + s - 2] > best_prev {
+                    best_prev = dp[prev_row + s - 2];
+                    best_idx = s - 2;
+                }
+            }
+
+            if best_prev.is_finite() {
+                dp[curr_row + s] = best_prev + emission[curr_row + s];
+                back[curr_row + s] = best_idx;
+            }
+        }
+    }
+
+    let last_row = (frames - 1) * num_states;
+    let mut state = if num_states >= 2 && dp[last_row + num_states - 2] > dp[last_row + num_states - 1] {
+        num_states - 2
     } else {
-        (None, (0.25 + rms).clamp(0.0, 0.49))
+        num_states - 1
+    };
+
+    if !dp[last_row + state].is_finite() {
+        return proportional_fallback_spans(frames, units.len());
     }
+
+    let mut path = vec![0_usize; frames];
+    for t in (0..frames).rev() {
+        path[t] = state;
+        if t > 0 {
+            state = back[t * num_states + state];
+        }
+    }
+
+    let mut spans = vec![(usize::MAX, 0_usize); units.len()];
+    for (t, &s) in path.iter().enumerate() {
+        if s % 2 == 1 {
+            let unit_idx = (s - 1) / 2;
+            let entry = &mut spans[unit_idx];
+            entry.0 = entry.0.min(t);
+            entry.1 = entry.1.max(t);
+        }
+    }
+
+    for (k, span) in spans.iter_mut().enumerate() {
+        if span.0 == usize::MAX {
+            let fallback = (k * frames) / units.len().max(1);
+            *span = (fallback, fallback);
+        }
+    }
+
+    spans
+}
+
+fn proportional_fallback_spans(frames: usize, unit_count: usize) -> Vec<(usize, usize)> {
+    (0..unit_count)
+        .map(|idx| {
+            let start = (idx * frames) / unit_count.max(1);
+            let end = (((idx + 1) * frames) / unit_count.max(1))
+                .saturating_sub(1)
+                .max(start)
+                .min(frames - 1);
+            (start, end)
+        })
+        .collect()
+}
+
+fn evaluate_unit_span(
+    unit: &TargetPhonemeUnit,
+    span: (usize, usize),
+    vocab_size: usize,
+    blank_id: usize,
+    vocab: &[String],
+    probs: &[f32],
+) -> UnitAlignmentStats {
+    let (start_frame, end_frame) = span;
+    let mut peak_target_prob = 0.0_f32;
+    let mut peak_ratio = 0.0_f32;
+    let mut peak_gop = 0.0_f32;
+    let mut peak_frame = start_frame;
+    let mut active_frames = 0_usize;
+    let mut best_symbol: Option<String> = None;
+
+    for t in start_frame..=end_frame {
+        let row = &probs[t * vocab_size..(t + 1) * vocab_size];
+        let mut target_prob = 0.0_f32;
+        let mut best_target_sym_prob = 0.0_f32;
+        let mut best_target_sym: Option<&str> = None;
+
+        for &id in &unit.allowed_ids {
+            let p = row[id];
+            target_prob += p;
+            if p > best_target_sym_prob {
+                best_target_sym_prob = p;
+                best_target_sym = Some(vocab[id].as_str());
+            }
+        }
+        target_prob = target_prob.clamp(0.0, 1.0);
+
+        let max_phoneme_prob = row
+            .iter()
+            .enumerate()
+            .filter(|&(id, _)| id != blank_id && !is_non_speech_symbol(&vocab[id]))
+            .map(|(_, &p)| p)
+            .fold(0.0_f32, f32::max);
+
+        if target_prob >= 0.15 {
+            active_frames = active_frames.saturating_add(1);
+        }
+
+        let ratio = if max_phoneme_prob > 1e-6 {
+            (target_prob / max_phoneme_prob).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let gop = (target_prob * ratio).sqrt().clamp(0.0, 1.0);
+
+        if gop >= peak_gop {
+            peak_gop = gop;
+            peak_frame = t;
+            best_symbol = best_target_sym.map(str::to_string);
+        }
+        if target_prob > peak_target_prob {
+            peak_target_prob = target_prob;
+        }
+        if ratio > peak_ratio {
+            peak_ratio = ratio;
+        }
+    }
+
+    let passed = peak_target_prob >= MIN_UNIT_TARGET_PROB
+        && peak_ratio >= MIN_UNIT_POSTERIOR_RATIO
+        && peak_gop >= MIN_UNIT_GOP_SCORE;
+
+    UnitAlignmentStats {
+        start_frame,
+        end_frame,
+        peak_frame,
+        active_frames,
+        peak_target_prob,
+        gop_score: peak_gop,
+        best_symbol,
+        passed,
+    }
+}
+
+fn average_regular_vowel_frames(
+    units: &[TargetPhonemeUnit],
+    stats: &[UnitAlignmentStats],
+) -> Option<f32> {
+    let mut sum = 0_usize;
+    let mut count = 0_usize;
+    for (unit, stat) in units.iter().zip(stats.iter()) {
+        if unit.is_vowel && !unit.is_choonpu && !unit.is_devoicable_vowel && stat.passed {
+            sum = sum.saturating_add(stat.active_frames.max(1));
+            count = count.saturating_add(1);
+        }
+    }
+    if count > 0 {
+        return Some(sum as f32 / count as f32);
+    }
+
+    for (unit, stat) in units.iter().zip(stats.iter()) {
+        if unit.is_vowel && !unit.is_choonpu && stat.passed {
+            sum = sum.saturating_add(stat.active_frames.max(1));
+            count = count.saturating_add(1);
+        }
+    }
+    (count > 0).then(|| sum as f32 / count as f32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_mora_preliminary(
+    plan: &MoraPlan,
+    slice_units: &[TargetPhonemeUnit],
+    slice_stats: &[UnitAlignmentStats],
+    prev_unit_stat: Option<&UnitAlignmentStats>,
+    avg_regular_vowel_frames: Option<f32>,
+    probs: &[f32],
+    vocab_size: usize,
+    blank_id: usize,
+    vocab: &[String],
+    token_index: &HashMap<String, usize>,
+) -> (bool, bool) {
+    if slice_units.is_empty() || slice_units.len() != slice_stats.len() {
+        return (false, false);
+    }
+
+    if slice_units.len() == 1 && slice_units[0].is_choonpu {
+        let stat = &slice_stats[0];
+        if !stat.passed {
+            return (false, false);
+        }
+        let combined_vowel_frames = prev_unit_stat
+            .map_or(0, |prev| prev.active_frames)
+            .saturating_add(stat.active_frames) as f32;
+        if let Some(avg_frames) = avg_regular_vowel_frames {
+            return (
+                combined_vowel_frames >= avg_frames * MIN_CHOONPU_DURATION_RATIO,
+                false,
+            );
+        }
+        return (combined_vowel_frames >= 3.0, false);
+    }
+
+    if slice_units.len() == 1 {
+        let stat = &slice_stats[0];
+        let devoiced = slice_units[0].is_devoicable_vowel
+            && stat.passed
+            && stat
+                .best_symbol
+                .as_deref()
+                .is_some_and(|s| s == "I" || s == "U");
+        return (stat.passed, devoiced);
+    }
+
+    // Standard CV / CGV mora: require consonant and vowel (with no intervening foreign phoneme), or valid devoiced voiceless consonant.
+    let consonant_unit = &slice_units[0];
+    let consonant_stat = &slice_stats[0];
+    let vowel_unit = &slice_units[slice_units.len() - 1];
+    let vowel_stat = &slice_stats[slice_stats.len() - 1];
+
+    if !consonant_stat.passed {
+        return (false, false);
+    }
+
+    if vowel_stat.passed {
+        if has_intervening_foreign_phoneme(
+            consonant_stat.peak_frame,
+            vowel_stat.peak_frame,
+            &consonant_unit.allowed_ids,
+            &vowel_unit.allowed_ids,
+            vocab_size,
+            blank_id,
+            vocab,
+            probs,
+        ) {
+            return (false, false);
+        }
+        let devoiced = vowel_unit.is_devoicable_vowel
+            && vowel_stat
+                .best_symbol
+                .as_deref()
+                .is_some_and(|s| s == "I" || s == "U");
+        return (true, devoiced);
+    }
+
+    if plan.is_devoicing_env
+        && vowel_unit.is_devoicable_vowel
+        && consonant_stat.peak_target_prob >= MIN_DEVOICED_CONSONANT_PROB
+        && consonant_stat.gop_score >= MIN_DEVOICED_CONSONANT_GOP
+    {
+        let window_end = vowel_stat.end_frame.max(consonant_stat.end_frame);
+        let max_conflicting_vowel = max_conflicting_vowel_prob(
+            consonant_stat.start_frame,
+            window_end,
+            &vowel_unit.allowed_ids,
+            vocab_size,
+            probs,
+            token_index,
+        );
+        if max_conflicting_vowel < MAX_CONFLICTING_VOWEL_PROB {
+            return (true, true);
+        }
+    }
+
+    (false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn has_intervening_foreign_phoneme(
+    consonant_peak_frame: usize,
+    vowel_peak_frame: usize,
+    consonant_ids: &[usize],
+    vowel_ids: &[usize],
+    vocab_size: usize,
+    blank_id: usize,
+    vocab: &[String],
+    probs: &[f32],
+) -> bool {
+    if vowel_peak_frame <= consonant_peak_frame + 1 {
+        return false;
+    }
+
+    for t in (consonant_peak_frame + 1)..vowel_peak_frame {
+        let row = &probs[t * vocab_size..(t + 1) * vocab_size];
+        let mut best_id = blank_id;
+        let mut best_prob = 0.0_f32;
+        for (id, &p) in row.iter().enumerate() {
+            if p > best_prob {
+                best_prob = p;
+                best_id = id;
+            }
+        }
+        if best_id != blank_id
+            && !is_non_speech_symbol(&vocab[best_id])
+            && !consonant_ids.contains(&best_id)
+            && !vowel_ids.contains(&best_id)
+            && best_prob >= 0.35
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn max_conflicting_vowel_prob(
+    start_frame: usize,
+    end_frame: usize,
+    allowed_vowel_ids: &[usize],
+    vocab_size: usize,
+    probs: &[f32],
+    token_index: &HashMap<String, usize>,
+) -> f32 {
+    let all_vowels = ["a", "i", "u", "e", "o", "I", "U"];
+    let conflicting_ids: Vec<usize> = all_vowels
+        .iter()
+        .filter_map(|sym| token_index.get(*sym).copied())
+        .filter(|id| !allowed_vowel_ids.contains(id))
+        .collect();
+
+    let mut max_prob = 0.0_f32;
+    for t in start_frame..=end_frame {
+        let row = &probs[t * vocab_size..(t + 1) * vocab_size];
+        for &id in &conflicting_ids {
+            if row[id] > max_prob {
+                max_prob = row[id];
+            }
+        }
+    }
+    max_prob
+}
+
+fn compute_utterance_match_ratio(
+    decoded: &[String],
+    units: &[TargetPhonemeUnit],
+) -> f32 {
+    if decoded.is_empty() || units.is_empty() {
+        return 0.0;
+    }
+
+    let n = decoded.len();
+    let m = units.len();
+    let mut dp = vec![0_usize; (n + 1) * (m + 1)];
+    let width = m + 1;
+
+    for i in 1..=n {
+        for j in 1..=m {
+            let is_match = units[j - 1]
+                .allowed_symbols
+                .iter()
+                .any(|sym| sym == &decoded[i - 1]);
+            let diag = dp[(i - 1) * width + (j - 1)] + usize::from(is_match);
+            let up = dp[(i - 1) * width + j];
+            let left = dp[i * width + (j - 1)];
+            dp[i * width + j] = diag.max(up).max(left);
+        }
+    }
+
+    let lcs_matches = dp[n * width + m] as f32;
+    lcs_matches / (n.max(m) as f32)
+}
+
+fn infer_competing_kana_for_mora(
+    expected_kana: &str,
+    slice_stats: &[UnitAlignmentStats],
+    matrix: &CtcLogitsMatrix,
+    probs: &[f32],
+) -> Option<String> {
+    let start_frame = slice_stats.iter().map(|s| s.start_frame).min()?;
+    let end_frame = slice_stats.iter().map(|s| s.end_frame).max()?;
+
+    let mut collapsed = Vec::new();
+    let mut prev_sym: Option<&str> = None;
+
+    for t in start_frame..=end_frame.min(matrix.frames.saturating_sub(1)) {
+        let row = &probs[t * matrix.vocab_size..(t + 1) * matrix.vocab_size];
+        let mut best_id = matrix.blank_id;
+        let mut best_prob = 0.0_f32;
+        for (id, &p) in row.iter().enumerate() {
+            if id != matrix.blank_id && !is_non_speech_symbol(&matrix.vocab[id]) && p > best_prob {
+                best_prob = p;
+                best_id = id;
+            }
+        }
+        if best_id != matrix.blank_id && best_prob >= 0.25 {
+            let sym = matrix.vocab[best_id].as_str();
+            if prev_sym != Some(sym) {
+                collapsed.push(sym);
+                prev_sym = Some(sym);
+            }
+        }
+    }
+
+    if collapsed.is_empty() {
+        return None;
+    }
+
+    let mapped = if collapsed.len() <= 2 {
+        phonemes_to_kana(&collapsed)
+    } else {
+        collapsed.windows(2).find_map(phonemes_to_kana)
+    };
+
+    mapped.and_then(|heard| {
+        if are_kana_equivalent(expected_kana, heard) {
+            None
+        } else {
+            Some(heard.to_string())
+        }
+    })
 }
 
 fn realization(ipa: &str, label: &str, is_devoiced: bool) -> PhoneticRealization {
@@ -555,86 +1644,82 @@ fn is_combining_small_kana(ch: char) -> bool {
     )
 }
 
-fn zero_crossing_rate(samples: &[f32]) -> f32 {
-    if samples.len() < 2 {
-        return 0.0;
-    }
-    let crossings = samples
-        .windows(2)
-        .filter(|pair| (pair[0] >= 0.0) != (pair[1] >= 0.0))
-        .count();
-    crossings as f32 / (samples.len() - 1) as f32
-}
-
-fn estimate_voicing_periodicity(samples: &[f32], sample_rate: u32) -> f32 {
-    if samples.len() < 32 || sample_rate == 0 {
-        return 0.0;
-    }
-
-    let min_lag = ((sample_rate as f32 / 500.0).floor() as usize).max(2);
-    let max_lag = ((sample_rate as f32 / 65.0).ceil() as usize).min(samples.len() / 2);
-    if max_lag <= min_lag {
-        return 0.0;
-    }
-
-    let mut best_corr = 0.0_f32;
-    for lag in min_lag..=max_lag {
-        let len = samples.len() - lag;
-        let mut num = 0.0_f64;
-        let mut energy_a = 0.0_f64;
-        let mut energy_b = 0.0_f64;
-        for i in 0..len {
-            let a = f64::from(samples[i]);
-            let b = f64::from(samples[i + lag]);
-            num += a * b;
-            energy_a += a * a;
-            energy_b += b * b;
-        }
-        let denom = (energy_a * energy_b).sqrt();
-        if denom > 1e-12 {
-            let corr = (num / denom) as f32;
-            if corr > best_corr {
-                best_corr = corr;
-            }
-        }
-    }
-
-    best_corr.clamp(0.0, 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::*;
     use crate::models::DecodedAudio;
+    use crate::scoring::model_manager::{
+        OrtPhonemeCtcBackend, download_default_model, inspect_cached_model,
+    };
+
+    const FULL_OPENJTALK_VOCAB: [&str; 48] = [
+        "PAD", "UNK", "SOS", "EOS", "a", "i", "u", "e", "o", "I", "U", "k", "g", "s", "z", "t",
+        "d", "n", "h", "b", "p", "m", "y", "r", "w", "f", "j", "v", "N", "cl", "sh", "ch", "ts",
+        "ky", "gy", "hy", "by", "py", "my", "ny", "ry", "fy", "ty", "dy", "kw", "gw", "pau",
+        "sil",
+    ];
 
     fn now_ts() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 26, 18, 0, 0)
+        Utc.with_ymd_and_hms(2026, 11, 29, 8, 0, 0)
             .single()
             .unwrap_or_else(Utc::now)
     }
 
-    fn sine_wave(sample_rate: u32, duration_ms: u64, freq_hz: f32, amp: f32) -> Vec<f32> {
-        let len = (u64::from(sample_rate) * duration_ms / 1000) as usize;
-        (0..len)
-            .map(|i| (TAU * freq_hz * i as f32 / sample_rate as f32).sin() * amp)
-            .collect()
+    fn full_vocab() -> Vec<String> {
+        FULL_OPENJTALK_VOCAB.iter().map(|s| (*s).to_string()).collect()
     }
 
-    fn deterministic_frication(len: usize, amp: f32) -> Vec<f32> {
-        let mut state = 0xCAFE_BABE_u32;
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let norm = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            out.push(norm * amp);
+    fn synthesize_ctc_logits(sequence: &[(&str, usize)]) -> CtcLogitsMatrix {
+        let vocab = full_vocab();
+        let vocab_size = vocab.len();
+        let blank_id = 0_usize;
+
+        let mut frame_tokens = vec![blank_id; 4];
+        for &(sym, repeat) in sequence {
+            let id = vocab
+                .iter()
+                .position(|tok| tok == sym)
+                .expect("test phoneme token should exist in OpenJTalk vocab");
+            for _ in 0..repeat {
+                frame_tokens.push(id);
+            }
+            frame_tokens.extend([blank_id, blank_id]);
         }
-        out
+        frame_tokens.extend([blank_id; 4]);
+
+        let frames = frame_tokens.len();
+        let mut logits = vec![-6.0_f32; frames * vocab_size];
+        for (t, &tok_id) in frame_tokens.iter().enumerate() {
+            logits[t * vocab_size + tok_id] = 6.0;
+        }
+
+        CtcLogitsMatrix::new(frames, vocab_size, logits, vocab, blank_id)
+            .expect("synthetic logits matrix should be valid")
+    }
+
+    struct RecordingMockCtcBackend {
+        response_logits: CtcLogitsMatrix,
+        observed_inputs: Mutex<Vec<Vec<f32>>>,
+    }
+
+    impl PhonemeCtcBackend for RecordingMockCtcBackend {
+        fn name(&self) -> &'static str {
+            "mock-ctc-backend"
+        }
+
+        fn infer_logits(&self, mono_16khz: &[f32]) -> Result<CtcLogitsMatrix> {
+            self.observed_inputs
+                .lock()
+                .expect("lock test inputs")
+                .push(mono_16khz.to_vec());
+            Ok(self.response_logits.clone())
+        }
     }
 
     #[test]
@@ -652,6 +1737,19 @@ mod tests {
             segment_kana_into_morae("ファックス"),
             vec!["ふぁ", "っ", "く", "す"]
         );
+    }
+
+    #[test]
+    fn kana_to_openjtalk_mapping_covers_standard_digraphs_and_special_morae() {
+        assert_eq!(kana_to_openjtalk_phonemes("つ"), Some(&["ts", "u"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("しゃ"), Some(&["sh", "a"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("じ"), Some(&["j", "i"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("ぢ"), Some(&["j", "i"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("ず"), Some(&["z", "u"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("づ"), Some(&["z", "u"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("ん"), Some(&["N"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("っ"), Some(&["cl"][..]));
+        assert_eq!(kana_to_openjtalk_phonemes("を"), Some(&["o"][..]));
     }
 
     #[test]
@@ -754,45 +1852,244 @@ mod tests {
     }
 
     #[test]
-    fn heuristic_mora_scorer_accepts_devoiced_desu_and_flags_silence() -> Result<()> {
-        let scorer = HeuristicAcousticMoraScorer;
-        let sample_rate = 16_000_u32;
+    fn ctc_scorer_resamples_pads_and_passes_accurate_japanese_words() -> Result<()> {
+        let nihongo_logits = synthesize_ctc_logits(&[
+            ("n", 2),
+            ("i", 3),
+            ("h", 2),
+            ("o", 3),
+            ("N", 3),
+            ("g", 2),
+            ("o", 3),
+        ]);
+        let backend = RecordingMockCtcBackend {
+            response_logits: nihongo_logits,
+            observed_inputs: Mutex::new(Vec::new()),
+        };
+        let scorer = PhonemeCtcMoraScorer::new(backend);
 
-        // "です": voiced first mora (180 ms sine) + unvoiced frication second mora (180 ms noise).
-        let mut desu_samples = sine_wave(sample_rate, 180, 180.0, 0.35);
-        desu_samples.extend(deterministic_frication((sample_rate * 180 / 1000) as usize, 0.08));
-
+        // 48 kHz 200ms audio -> resampled to 3200 samples + 2400*2 padding = 8000 samples.
+        let samples_48k: Vec<f32> = (0..(48_000 * 200 / 1000))
+            .map(|i| (TAU * 200.0 * i as f32 / 48_000.0).sin() * 0.3)
+            .collect();
         let eval = scorer.score_morae(&MoraScoreRequest {
-            card_id: 11,
-            target_kana_sequence: "です".to_string(),
+            card_id: 1,
+            target_kana_sequence: "にほんご".to_string(),
             user_audio: DecodedAudio {
-                samples: desu_samples,
-                sample_rate,
+                samples: samples_48k,
+                sample_rate: 48_000,
                 channels: 1,
             },
             reference_audio: None,
             recorded_at: now_ts(),
         })?;
+
         assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert_eq!(
+            eval.recognized_phonemes,
+            vec!["n", "i", "h", "o", "N", "g", "o"]
+        );
         assert!(
             eval.accepted_allophone_notes
                 .iter()
-                .any(|note| note.contains("devoiced 'す'"))
+                .any(|note| note.contains("[g]/[ŋ]"))
         );
 
-        let silent_eval = scorer.score_morae(&MoraScoreRequest {
-            card_id: 12,
-            target_kana_sequence: "みず".to_string(),
+        let recorded = scorer
+            .backend()
+            .observed_inputs
+            .lock()
+            .expect("read recorded inputs");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].len(), 3_200 + 2_400 * 2);
+        assert!(recorded[0][..2_400].iter().all(|&s| s == 0.0));
+        assert!(recorded[0][5_600..].iter().all(|&s| s == 0.0));
+
+        // Additional accurate Japanese words: くつ, がっこう, しゃしん, コーヒー.
+        for (word, seq) in [
+            ("くつ", vec![("k", 2), ("u", 3), ("ts", 2), ("u", 3)]),
+            (
+                "がっこう",
+                vec![("g", 2), ("a", 3), ("cl", 3), ("k", 2), ("o", 3), ("u", 3)],
+            ),
+            ("しゃしん", vec![("sh", 2), ("a", 3), ("sh", 2), ("i", 3), ("N", 3)]),
+            ("コーヒー", vec![("k", 2), ("o", 8), ("h", 2), ("i", 8)]),
+        ] {
+            let matrix = synthesize_ctc_logits(&seq);
+            let res = score_ctc_logits_for_morae(2, word, &matrix, now_ts(), "test")?;
+            assert!(
+                (res.mora_accuracy_percent - 100.0).abs() < 1e-4,
+                "expected 100% for '{word}', got {}% ({:?})",
+                res.mora_accuracy_percent,
+                res.attempts
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ctc_scorer_detects_single_mora_confusion_and_populates_confusion_matrix() -> Result<()> {
+        // User pronounces くす instead of くつ.
+        let kusu_logits = synthesize_ctc_logits(&[("k", 2), ("u", 3), ("s", 2), ("u", 3)]);
+        let eval = score_ctc_logits_for_morae(9, "くつ", &kusu_logits, now_ts(), "test")?;
+
+        assert!((eval.mora_accuracy_percent - 50.0).abs() < 1e-4);
+        assert!(eval.attempts[0].is_correct());
+        assert!(!eval.attempts[1].is_correct());
+        assert_eq!(eval.attempts[1].expected_kana, "つ");
+        assert_eq!(eval.attempts[1].heard_kana.as_deref(), Some("す"));
+
+        let stats = aggregate_kana_stats(&eval.attempts);
+        assert_eq!(format_kana_breakdown(&stats["つ"]), "つ: 0% correct — 100% す");
+        Ok(())
+    }
+
+    #[test]
+    fn ctc_scorer_honors_devoicing_assimilated_n_and_yotsugana_allophones() -> Result<()> {
+        // Explicit devoiced vowel token 'U' in です.
+        let desu_devoiced = synthesize_ctc_logits(&[("d", 2), ("e", 3), ("s", 3), ("U", 2)]);
+        let desu_eval = score_ctc_logits_for_morae(10, "です", &desu_devoiced, now_ts(), "test")?;
+        assert!((desu_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert!(
+            desu_eval
+                .accepted_allophone_notes
+                .iter()
+                .any(|n| n.contains("devoiced 'す'"))
+        );
+
+        // Sustained voiceless consonant without explicit vowel in すき.
+        let suki_dropped_u = synthesize_ctc_logits(&[("s", 4), ("k", 2), ("i", 3)]);
+        let suki_eval = score_ctc_logits_for_morae(11, "すき", &suki_dropped_u, now_ts(), "test")?;
+        assert!((suki_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        // Voiced context (すず) MUST reject devoiced 'U'.
+        let suzu_devoiced = synthesize_ctc_logits(&[("s", 2), ("U", 2), ("z", 2), ("u", 3)]);
+        let suzu_eval = score_ctc_logits_for_morae(12, "すず", &suzu_devoiced, now_ts(), "test")?;
+        assert!((suzu_eval.mora_accuracy_percent - 50.0).abs() < 1e-4);
+        assert!(!suzu_eval.attempts[0].is_correct());
+
+        // Assimilated nasal ん before ぱ ([m]) and た ([n]).
+        let sanpo = synthesize_ctc_logits(&[("s", 2), ("a", 3), ("m", 3), ("p", 2), ("o", 3)]);
+        let sanpo_eval = score_ctc_logits_for_morae(13, "さんぽ", &sanpo, now_ts(), "test")?;
+        assert!((sanpo_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert!(
+            sanpo_eval
+                .accepted_allophone_notes
+                .iter()
+                .any(|n| n.contains("assimilated"))
+        );
+
+        let hontou =
+            synthesize_ctc_logits(&[("h", 2), ("o", 3), ("n", 3), ("t", 2), ("o", 3), ("u", 3)]);
+        let hontou_eval =
+            score_ctc_logits_for_morae(14, "ほんとう", &hontou, now_ts(), "test")?;
+        assert!((hontou_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        // Yotsugana equivalence: ぢ/じ and づ/ず.
+        let chijimu =
+            synthesize_ctc_logits(&[("ch", 2), ("i", 3), ("j", 2), ("i", 3), ("m", 2), ("u", 3)]);
+        let chijimu_eval =
+            score_ctc_logits_for_morae(15, "ちぢむ", &chijimu, now_ts(), "test")?;
+        assert!((chijimu_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        let tsuzuku =
+            synthesize_ctc_logits(&[("ts", 2), ("u", 3), ("z", 2), ("u", 3), ("k", 2), ("u", 3)]);
+        let tsuzuku_eval =
+            score_ctc_logits_for_morae(16, "つづく", &tsuzuku, now_ts(), "test")?;
+        assert!((tsuzuku_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_english_wrong_japanese_and_silence_fail_near_zero_percent() -> Result<()> {
+        // English "something else" spoken against target にほんご (日本語).
+        let english_something_else = synthesize_ctc_logits(&[
+            ("s", 2),
+            ("a", 2),
+            ("m", 2),
+            ("s", 2),
+            ("i", 2),
+            ("N", 2),
+            ("e", 2),
+            ("r", 2),
+            ("s", 2),
+        ]);
+        let english_eval = score_ctc_logits_for_morae(
+            101,
+            "にほんご",
+            &english_something_else,
+            now_ts(),
+            "test",
+        )?;
+        assert!(
+            english_eval.mora_accuracy_percent <= 1.0,
+            "English 'something else' against 'にほんご' must fail near 0%, got {}% ({:?})",
+            english_eval.mora_accuracy_percent,
+            english_eval.attempts
+        );
+        assert!(english_eval.attempts.iter().all(|a| !a.is_correct()));
+
+        // Wrong Japanese word ありがとう spoken against にほんご.
+        let wrong_japanese = synthesize_ctc_logits(&[
+            ("a", 2),
+            ("r", 2),
+            ("i", 2),
+            ("g", 2),
+            ("a", 2),
+            ("t", 2),
+            ("o", 2),
+            ("u", 2),
+        ]);
+        let wrong_jp_eval =
+            score_ctc_logits_for_morae(102, "にほんご", &wrong_japanese, now_ts(), "test")?;
+        assert!(
+            wrong_jp_eval.mora_accuracy_percent <= 1.0,
+            "Wrong Japanese word against 'にほんご' must fail near 0%, got {}% ({:?})",
+            wrong_jp_eval.mora_accuracy_percent,
+            wrong_jp_eval.attempts
+        );
+
+        // Pure blank / silence logits.
+        let silent = synthesize_ctc_logits(&[]);
+        let silent_eval = score_ctc_logits_for_morae(103, "みず", &silent, now_ts(), "test")?;
+        assert!((silent_eval.mora_accuracy_percent - 0.0).abs() < 1e-4);
+        assert!(silent_eval.attempts.iter().all(|a| a.heard_kana.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires network on first run to download the ~63 MB Hugging Face ONNX model"]
+    fn real_onnx_japanese_hubert_scores_japanese_and_rejects_mismatched_speech() -> Result<()> {
+        let cache_dir: PathBuf = std::env::temp_dir().join("kotodama_live_onnx_test_cache");
+        if !inspect_cached_model(&cache_dir).is_ready() {
+            download_default_model(&cache_dir, None)
+                .map_err(|err| anyhow::anyhow!("Live model download failed: {}", err.message))?;
+        }
+
+        let backend = OrtPhonemeCtcBackend::load_from_dir(&cache_dir)?;
+        let scorer = PhonemeCtcMoraScorer::new(backend);
+
+        // Pure non-speech 440 Hz sine wave must fail at 0% against にほんご.
+        let sample_rate = 16_000_u32;
+        let tone_samples: Vec<f32> = (0..(sample_rate / 2))
+            .map(|i| (TAU * 440.0 * i as f32 / sample_rate as f32).sin() * 0.25)
+            .collect();
+        let tone_eval = scorer.score_morae(&MoraScoreRequest {
+            card_id: 999,
+            target_kana_sequence: "にほんご".to_string(),
             user_audio: DecodedAudio {
-                samples: vec![0.0; 4_800],
+                samples: tone_samples,
                 sample_rate,
                 channels: 1,
             },
             reference_audio: None,
             recorded_at: now_ts(),
         })?;
-        assert!((silent_eval.mora_accuracy_percent - 0.0).abs() < 1e-4);
-        assert!(silent_eval.attempts.iter().all(|a| a.heard_kana.is_none()));
+        assert!(
+            tone_eval.mora_accuracy_percent <= 1.0,
+            "440 Hz tone should fail near 0%, got {}%",
+            tone_eval.mora_accuracy_percent
+        );
         Ok(())
     }
 }

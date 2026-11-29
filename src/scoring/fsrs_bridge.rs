@@ -310,9 +310,35 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::models::{DecodedAudio, PitchExtractionConfig, PracticeMode};
-    use crate::scoring::mora::{HeuristicAcousticMoraScorer, MoraScorer};
+    use crate::models::{CtcLogitsMatrix, DecodedAudio, PitchExtractionConfig, PracticeMode};
+    use crate::scoring::mora::{MoraScorer, PhonemeCtcBackend, PhonemeCtcMoraScorer};
     use crate::scoring::pitch::{combine_practice_score, score_pitch};
+
+    struct TestMizuCtcBackend;
+
+    impl PhonemeCtcBackend for TestMizuCtcBackend {
+        fn name(&self) -> &'static str {
+            "test-mizu-ctc-backend"
+        }
+
+        fn infer_logits(&self, _mono_16khz: &[f32]) -> Result<CtcLogitsMatrix> {
+            let vocab = vec![
+                "PAD".to_string(),
+                "a".to_string(),
+                "i".to_string(),
+                "u".to_string(),
+                "m".to_string(),
+                "z".to_string(),
+            ];
+            let vocab_size = vocab.len();
+            let seq = [0_usize, 4, 4, 0, 2, 2, 0, 5, 5, 0, 3, 3, 0];
+            let mut logits = vec![-6.0_f32; seq.len() * vocab_size];
+            for (t, &tok) in seq.iter().enumerate() {
+                logits[t * vocab_size + tok] = 6.0;
+            }
+            CtcLogitsMatrix::new(seq.len(), vocab_size, logits, vocab, 0)
+        }
+    }
 
     fn ts(year: i32, month: u32, day: u32, hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(year, month, day, hour, 0, 0)
@@ -426,7 +452,8 @@ mod tests {
         let ref_audio = sine_audio(180.0, 500);
         let user_audio = sine_audio(220.0, 500);
 
-        let mora_eval = HeuristicAcousticMoraScorer.score_morae(&crate::models::MoraScoreRequest {
+        let mora_eval =
+            PhonemeCtcMoraScorer::new(TestMizuCtcBackend).score_morae(&crate::models::MoraScoreRequest {
             card_id: card.card_id,
             target_kana_sequence: card.kana.clone(),
             user_audio: user_audio.clone(),
