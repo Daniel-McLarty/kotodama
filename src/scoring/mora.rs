@@ -6,10 +6,12 @@ use std::fmt;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 
+use crate::anki::reader::{contains_kanji, extract_kana_reading_from_anki_text};
 use crate::audio::dsp;
 use crate::models::{
-    CtcLogitsMatrix, KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule,
-    MoraEvaluation, MoraScoreRequest, PhoneticRealization,
+    AnkiCard, CtcLogitsMatrix, KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule,
+    MoraEvaluation, MoraScoreRequest, MoraTargetResolution, PhoneticRealization,
+    PracticeTargetClip,
 };
 
 const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -135,6 +137,61 @@ struct UnitAlignmentStats {
     passed: bool,
 }
 
+/// Resolves the scorable Japanese kana sequence for `card` under the selected `clip` (`Word` or `Sentence`).
+pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> MoraTargetResolution {
+    let word_kana = {
+        let extracted = extract_kana_reading_from_anki_text(&card.kana);
+        if extracted.trim().is_empty() {
+            card.kana.trim().to_string()
+        } else {
+            extracted
+        }
+    };
+
+    if clip == PracticeTargetClip::Word {
+        return MoraTargetResolution::Ready {
+            kana: word_kana,
+            is_sentence: false,
+        };
+    }
+
+    if let Some(sk) = card.sentence_kana.as_deref() {
+        let extracted = extract_kana_reading_from_anki_text(sk);
+        if !segment_kana_into_morae(&extracted).is_empty() && !contains_kanji(&extracted) {
+            return MoraTargetResolution::Ready {
+                kana: extracted,
+                is_sentence: true,
+            };
+        }
+    }
+
+    if let Some(sentence) = card
+        .sentence
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut candidate = extract_kana_reading_from_anki_text(sentence);
+        if contains_kanji(&candidate) && !card.word.trim().is_empty() && !word_kana.is_empty() {
+            candidate = candidate.replace(card.word.trim(), &word_kana);
+        }
+        if !contains_kanji(&candidate) && !segment_kana_into_morae(&candidate).is_empty() {
+            return MoraTargetResolution::Ready {
+                kana: candidate,
+                is_sentence: true,
+            };
+        }
+        return MoraTargetResolution::MissingSentenceKana {
+            sentence_text: sentence.to_string(),
+        };
+    }
+
+    MoraTargetResolution::Ready {
+        kana: word_kana,
+        is_sentence: false,
+    }
+}
+
 /// Evaluates precomputed CTC logits against `target_kana_sequence` with allophone and GOP scoring.
 pub fn score_ctc_logits_for_morae(
     card_id: i64,
@@ -143,6 +200,33 @@ pub fn score_ctc_logits_for_morae(
     recorded_at: DateTime<Utc>,
     scorer_name: &str,
 ) -> Result<MoraEvaluation> {
+    if matrix.vocab_size == 0 || matrix.vocab.len() != matrix.vocab_size {
+        bail!(
+            "Invalid CTC logits vocabulary: size {} with {} entries",
+            matrix.vocab_size,
+            matrix.vocab.len()
+        );
+    }
+    if matrix.blank_id >= matrix.vocab_size {
+        bail!(
+            "Invalid CTC blank token ID {} for vocabulary size {}",
+            matrix.blank_id,
+            matrix.vocab_size
+        );
+    }
+    let expected_logits_len = matrix
+        .frames
+        .checked_mul(matrix.vocab_size)
+        .ok_or_else(|| anyhow::anyhow!("CTC logits dimensions overflowed usize"))?;
+    if matrix.logits.len() != expected_logits_len {
+        bail!(
+            "CTC logits length {} does not match {} frames x {} vocab",
+            matrix.logits.len(),
+            matrix.frames,
+            matrix.vocab_size
+        );
+    }
+
     let morae = segment_kana_into_morae(target_kana_sequence);
     if morae.is_empty() {
         bail!("Target kana sequence contains no scorable morae");
@@ -352,8 +436,13 @@ pub fn segment_kana_into_morae(reading: &str) -> Vec<String> {
             && prev != "ん"
             && prev != "ー"
         {
-            prev.push(ch);
-            continue;
+            let mut combined = String::with_capacity(prev.len() + ch.len_utf8());
+            combined.push_str(prev);
+            combined.push(ch);
+            if kana_to_openjtalk_phonemes(&combined).is_some() {
+                *prev = combined;
+                continue;
+            }
         }
         morae.push(ch.to_string());
     }
@@ -719,22 +808,36 @@ pub fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]>
         "ふぇ" => &["f", "e"],
         "ふぉ" => &["f", "o"],
         "てぃ" => &["ty", "i"],
+        "てゅ" => &["ty", "u"],
         "でぃ" => &["dy", "i"],
+        "でゅ" => &["dy", "u"],
+        "すぃ" => &["s", "i"],
+        "ずぃ" => &["z", "i"],
         "とぅ" => &["t", "u"],
         "どぅ" => &["d", "u"],
+        "うぁ" => &["w", "a"],
         "うぃ" => &["w", "i"],
         "うぇ" => &["w", "e"],
         "うぉ" => &["w", "o"],
+        "いぇ" => &["y", "e"],
         "つぁ" => &["ts", "a"],
         "つぃ" => &["ts", "i"],
         "つぇ" => &["ts", "e"],
         "つぉ" => &["ts", "o"],
         "くぁ" => &["kw", "a"],
+        "くぃ" => &["kw", "i"],
+        "くぇ" => &["kw", "e"],
+        "くぉ" => &["kw", "o"],
         "ぐぁ" => &["gw", "a"],
+        "ぐぃ" => &["gw", "i"],
+        "ぐぇ" => &["gw", "e"],
+        "ぐぉ" => &["gw", "o"],
+        "ふゅ" => &["fy", "u"],
         "ゔぁ" => &["v", "a"],
         "ゔぃ" => &["v", "i"],
         "ゔぇ" => &["v", "e"],
         "ゔぉ" => &["v", "o"],
+        "ゔゅ" => &["by", "u"],
         _ => return None,
     };
     Some(slice)
@@ -2091,6 +2194,114 @@ mod tests {
             "440 Hz tone should fail near 0%, got {}%",
             tone_eval.mora_accuracy_percent
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_card_mora_target_handles_word_sentence_kana_furigana_and_missing_kana() {
+        let with_sentence_kana = AnkiCard {
+            card_id: 1,
+            note_id: 10,
+            deck_name: "Core 2k".to_string(),
+            word: "靴".to_string(),
+            kana: "くつ".to_string(),
+            sentence: Some("新しい靴を買った。".to_string()),
+            sentence_kana: Some("あたらしいくつをかった。".to_string()),
+            word_audio: "kutsu.mp3".to_string(),
+            sentence_audio: Some("kutsu_ex.mp3".to_string()),
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+        };
+        assert_eq!(
+            resolve_card_mora_target(&with_sentence_kana, PracticeTargetClip::Word),
+            MoraTargetResolution::Ready {
+                kana: "くつ".to_string(),
+                is_sentence: false,
+            }
+        );
+        assert_eq!(
+            resolve_card_mora_target(&with_sentence_kana, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "あたらしいくつをかった。".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        let ruby_sentence = AnkiCard {
+            sentence: Some("<ruby>新<rt>あたら</rt></ruby>しい<ruby>靴<rt>くつ</rt></ruby>".to_string()),
+            sentence_kana: None,
+            ..with_sentence_kana.clone()
+        };
+        assert_eq!(
+            resolve_card_mora_target(&ruby_sentence, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "あたらしいくつ".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        let word_sub_sentence = AnkiCard {
+            sentence: Some("これは靴です。".to_string()),
+            sentence_kana: None,
+            ..with_sentence_kana.clone()
+        };
+        assert_eq!(
+            resolve_card_mora_target(&word_sub_sentence, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "これはくつです。".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        let unannotated_kanji = AnkiCard {
+            sentence: Some("昨日新しい靴を買いました。".to_string()),
+            sentence_kana: None,
+            ..with_sentence_kana
+        };
+        assert_eq!(
+            resolve_card_mora_target(&unannotated_kanji, PracticeTargetClip::Sentence),
+            MoraTargetResolution::MissingSentenceKana {
+                sentence_text: "昨日新しい靴を買いました。".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn sentence_mora_scoring_evaluates_full_sentence_and_colloquial_kana() -> Result<()> {
+        let morae = segment_kana_into_morae("ねぇ、はぁ、くぉーてゅ！");
+        assert_eq!(morae, vec!["ね", "ぇ", "は", "ぁ", "くぉ", "ー", "てゅ"]);
+
+        // Full sentence: みずを のむ (6 morae, not just 2-mora word みず).
+        let sentence_logits = synthesize_ctc_logits(&[
+            ("m", 2),
+            ("i", 3),
+            ("z", 2),
+            ("u", 3),
+            ("o", 3),
+            ("n", 2),
+            ("o", 3),
+            ("m", 2),
+            ("u", 3),
+        ]);
+        let eval = score_ctc_logits_for_morae(
+            77,
+            "みずをのむ",
+            &sentence_logits,
+            now_ts(),
+            "test-sentence",
+        )?;
+        assert_eq!(eval.attempts.len(), 5);
+        assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        let malformed = CtcLogitsMatrix {
+            frames: 4,
+            vocab_size: 2,
+            logits: vec![0.0; 3],
+            vocab: vec!["PAD".to_string(), "a".to_string()],
+            blank_id: 0,
+        };
+        assert!(score_ctc_logits_for_morae(1, "あ", &malformed, now_ts(), "bad").is_err());
         Ok(())
     }
 }

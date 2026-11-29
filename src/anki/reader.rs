@@ -89,6 +89,23 @@ pub fn clean_anki_field_text(raw_field: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Returns `true` when `text` contains any CJK kanji character (including iteration mark `々`).
+pub fn contains_kanji(text: &str) -> bool {
+    text.chars().any(is_kanji_char)
+}
+
+/// Extracts a clean kana reading from an Anki field that may contain `<ruby>` tags, `[furigana]`, or `（ふりがな）`.
+pub fn extract_kana_reading_from_anki_text(raw: &str) -> String {
+    let without_sound = strip_sound_tags(raw);
+    let with_breaks = replace_html_line_breaks(&without_sound);
+    let with_ruby = strip_ruby_tags_keeping_rt(&with_breaks);
+    let without_tags = strip_html_tags(&with_ruby);
+    let decoded = decode_common_html_entities(&without_tags);
+    let without_brackets = replace_bracket_furigana(&decoded);
+    let without_parens = replace_parenthesized_furigana(&without_brackets);
+    without_parens.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Suggests default field mappings from note field names and sample note contents.
 pub fn suggest_field_mapping(field_names: &[String], sample_notes: &[AnkiRawNote]) -> FieldMapping {
     let sound_fields = detect_sound_fields(field_names, sample_notes);
@@ -157,8 +174,17 @@ pub fn suggest_field_mapping(field_names: &[String], sample_notes: &[AnkiRawNote
     .or_else(|| text_candidates.first().cloned())
     .unwrap_or_default();
 
+    let non_sentence_text_candidates: Vec<String> = text_candidates
+        .iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            !lower.contains("sentence") && !lower.contains("example")
+        })
+        .cloned()
+        .collect();
+
     let kana_field = find_matching_field(
-        text_candidates,
+        &non_sentence_text_candidates,
         &[
             "reading",
             "kana",
@@ -170,6 +196,20 @@ pub fn suggest_field_mapping(field_names: &[String], sample_notes: &[AnkiRawNote
         None,
     )
     .or_else(|| {
+        find_matching_field(
+            text_candidates,
+            &[
+                "reading",
+                "kana",
+                "furigana",
+                "hiragana",
+                "katakana",
+                "yomi",
+            ],
+            None,
+        )
+    })
+    .or_else(|| {
         text_candidates
             .iter()
             .find(|name| *name != &word_field)
@@ -177,16 +217,54 @@ pub fn suggest_field_mapping(field_names: &[String], sample_notes: &[AnkiRawNote
     })
     .unwrap_or_else(|| word_field.clone());
 
-    let sentence_field = find_matching_field(
+    let sentence_kana_field = find_matching_field(
         text_candidates,
+        &[
+            "sentencekana",
+            "sentence_kana",
+            "sentence-kana",
+            "sentence kana",
+            "sentencereading",
+            "sentence_reading",
+            "sentence-reading",
+            "sentence reading",
+            "sentencefurigana",
+            "sentence_furigana",
+            "sentence-furigana",
+            "sentence furigana",
+            "examplereading",
+            "example_reading",
+            "examplekana",
+            "example_kana",
+            "examplefurigana",
+        ],
+        Some(kana_field.as_str()),
+    );
+
+    let sentence_candidates: Vec<String> = text_candidates
+        .iter()
+        .filter(|name| sentence_kana_field.as_deref() != Some(name.as_str()))
+        .cloned()
+        .collect();
+
+    let sentence_field = find_matching_field(
+        &sentence_candidates,
         &["sentence", "example", "context", "phrase"],
         Some(word_field.as_str()),
-    );
+    )
+    .or_else(|| {
+        find_matching_field(
+            text_candidates,
+            &["sentence", "example", "context", "phrase"],
+            Some(word_field.as_str()),
+        )
+    });
 
     FieldMapping {
         word_field,
         kana_field,
         sentence_field,
+        sentence_kana_field,
         word_audio_field,
         sentence_audio_field,
     }
@@ -210,6 +288,12 @@ pub fn build_anki_card(note: &AnkiRawNote, mapping: &FieldMapping) -> AnkiCard {
         .and_then(|field| note.fields.get(field))
         .map(String::as_str)
         .unwrap_or_default();
+    let raw_sentence_kana = mapping
+        .sentence_kana_field
+        .as_ref()
+        .and_then(|field| note.fields.get(field))
+        .map(String::as_str)
+        .unwrap_or_default();
     let raw_word_audio = note
         .fields
         .get(&mapping.word_audio_field)
@@ -222,6 +306,22 @@ pub fn build_anki_card(note: &AnkiRawNote, mapping: &FieldMapping) -> AnkiCard {
         .map(String::as_str)
         .unwrap_or_default();
 
+    let word = clean_anki_field_text(raw_word);
+    let kana = if raw_kana.contains('<')
+        || raw_kana.contains('[')
+        || raw_kana.contains('(')
+        || raw_kana.contains('（')
+    {
+        let extracted = extract_kana_reading_from_anki_text(raw_kana);
+        if extracted.is_empty() {
+            clean_anki_field_text(raw_kana)
+        } else {
+            extracted
+        }
+    } else {
+        clean_anki_field_text(raw_kana)
+    };
+
     let cleaned_sentence = clean_anki_field_text(raw_sentence);
     let sentence = if cleaned_sentence.is_empty() {
         None
@@ -229,13 +329,33 @@ pub fn build_anki_card(note: &AnkiRawNote, mapping: &FieldMapping) -> AnkiCard {
         Some(cleaned_sentence)
     };
 
+    let sentence_kana = {
+        let mapped_sk = extract_kana_reading_from_anki_text(raw_sentence_kana);
+        if !mapped_sk.is_empty() {
+            Some(mapped_sk)
+        } else if !raw_sentence.trim().is_empty() {
+            let mut candidate = extract_kana_reading_from_anki_text(raw_sentence);
+            if contains_kanji(&candidate) && !word.is_empty() && !kana.is_empty() {
+                candidate = candidate.replace(&word, &kana);
+            }
+            if !candidate.is_empty() && !contains_kanji(&candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     AnkiCard {
         card_id: note.card_id,
         note_id: note.note_id,
         deck_name: note.deck_name.clone(),
-        word: clean_anki_field_text(raw_word),
-        kana: clean_anki_field_text(raw_kana),
+        word,
+        kana,
         sentence,
+        sentence_kana,
         word_audio: extract_sound_filename(raw_word_audio).unwrap_or_default(),
         sentence_audio: extract_sound_filename(raw_sentence_audio),
         anki_queue: note.anki_queue,
@@ -419,6 +539,28 @@ pub fn import_local_learned_cards(
         .collect())
 }
 
+/// Fetches Anki's `collection.media` directory path from a running AnkiConnect endpoint.
+pub fn fetch_ankiconnect_media_dir(endpoint_url: &str) -> Result<Option<PathBuf>> {
+    let normalized_url = normalize_endpoint_url(endpoint_url)?;
+    let agent = build_ankiconnect_agent();
+    let version: u8 = post_ankiconnect(&agent, &normalized_url, "version", Value::Null)
+        .context("Could not reach AnkiConnect; verify Anki is open with AnkiConnect installed")?;
+    if version < ANKICONNECT_API_VERSION {
+        bail!("AnkiConnect API version {version} is too old (version 6 or newer is required)");
+    }
+    let media_dir = post_ankiconnect::<Value, String>(
+        &agent,
+        &normalized_url,
+        "getMediaDirPath",
+        Value::Null,
+    )
+    .ok()
+    .map(|raw| raw.trim().to_string())
+    .filter(|raw| !raw.is_empty())
+    .map(PathBuf::from);
+    Ok(media_dir)
+}
+
 /// Inspects a running AnkiConnect HTTP endpoint and discovers decks and media folder location.
 pub fn inspect_ankiconnect(endpoint_url: &str) -> Result<(AnkiCollectionSummary, Option<PathBuf>)> {
     let normalized_url = normalize_endpoint_url(endpoint_url)?;
@@ -462,6 +604,7 @@ pub fn inspect_ankiconnect(endpoint_url: &str) -> Result<(AnkiCollectionSummary,
         AnkiCollectionSummary {
             source: DeckSource::AnkiConnect {
                 endpoint_url: normalized_url,
+                media_dir: media_dir.clone(),
             },
             decks,
             note_types,
@@ -540,7 +683,7 @@ pub fn inspect_collection(source: &DeckSource) -> Result<(AnkiCollectionSummary,
             let summary = inspect_local_collection(collection_path, media_dir)?;
             Ok((summary, Some(media_dir.clone())))
         }
-        DeckSource::AnkiConnect { endpoint_url } => inspect_ankiconnect(endpoint_url),
+        DeckSource::AnkiConnect { endpoint_url, .. } => inspect_ankiconnect(endpoint_url),
     }
 }
 
@@ -554,7 +697,7 @@ pub fn load_learned_notes(
         DeckSource::LocalCollection {
             collection_path, ..
         } => load_local_learned_notes(collection_path, deck_name, limit),
-        DeckSource::AnkiConnect { endpoint_url } => {
+        DeckSource::AnkiConnect { endpoint_url, .. } => {
             load_ankiconnect_learned_notes(endpoint_url, deck_name, limit)
         }
     }
@@ -570,7 +713,7 @@ pub fn import_learned_cards(
         DeckSource::LocalCollection {
             collection_path, ..
         } => import_local_learned_cards(collection_path, deck_name, mapping),
-        DeckSource::AnkiConnect { endpoint_url } => {
+        DeckSource::AnkiConnect { endpoint_url, .. } => {
             import_ankiconnect_learned_cards(endpoint_url, deck_name, mapping)
         }
     }
@@ -1003,6 +1146,161 @@ fn decode_common_html_entities(input: &str) -> String {
         .replace("&apos;", "'")
 }
 
+fn is_kanji_char(ch: char) -> bool {
+    let code = ch as u32;
+    (0x4E00..=0x9FFF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || ch == '々'
+}
+
+fn is_kana_or_annotation_char(ch: char) -> bool {
+    let code = ch as u32;
+    (0x3041..=0x309F).contains(&code)
+        || (0x30A0..=0x30FF).contains(&code)
+        || ch == 'ー'
+        || ch == '・'
+        || ch.is_whitespace()
+}
+
+fn is_kana_annotation(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().any(|ch| !ch.is_whitespace())
+        && trimmed.chars().all(is_kana_or_annotation_char)
+}
+
+fn pop_trailing_kanji_run(out: &mut String) -> bool {
+    let trimmed_len = out.trim_end_matches(' ').len();
+    let tail = &out[..trimmed_len];
+    let mut kanji_start = trimmed_len;
+    for (idx, ch) in tail.char_indices().rev() {
+        if is_kanji_char(ch) {
+            kanji_start = idx;
+        } else {
+            break;
+        }
+    }
+    if kanji_start < trimmed_len {
+        out.truncate(kanji_start);
+        true
+    } else {
+        false
+    }
+}
+
+fn strip_ruby_tags_keeping_rt(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+
+    while let Some(rel_start) = lower[cursor..].find("<ruby") {
+        let ruby_start = cursor + rel_start;
+        out.push_str(&input[cursor..ruby_start]);
+
+        let Some(rel_open_end) = input[ruby_start..].find('>') else {
+            out.push_str(&input[ruby_start..]);
+            return out;
+        };
+        let content_start = ruby_start + rel_open_end + 1;
+        let Some(rel_close) = lower[content_start..].find("</ruby>") else {
+            out.push_str(&input[ruby_start..]);
+            return out;
+        };
+        let content_end = content_start + rel_close;
+        let inner = &input[content_start..content_end];
+        let inner_lower = &lower[content_start..content_end];
+
+        let mut rt_collected = String::new();
+        let mut rt_cursor = 0_usize;
+        while let Some(rel_rt) = inner_lower[rt_cursor..].find("<rt") {
+            let rt_start = rt_cursor + rel_rt;
+            let Some(rel_rt_open_end) = inner[rt_start..].find('>') else {
+                break;
+            };
+            let rt_body_start = rt_start + rel_rt_open_end + 1;
+            let Some(rel_rt_close) = inner_lower[rt_body_start..].find("</rt>") else {
+                break;
+            };
+            let rt_body_end = rt_body_start + rel_rt_close;
+            rt_collected.push_str(&strip_html_tags(&inner[rt_body_start..rt_body_end]));
+            rt_cursor = rt_body_end + "</rt>".len();
+        }
+
+        if rt_collected.trim().is_empty() {
+            out.push_str(inner);
+        } else {
+            out.push_str(rt_collected.trim());
+        }
+        cursor = content_end + "</ruby>".len();
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn replace_bracket_furigana(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+
+    while let Some(rel_open) = input[cursor..].find('[') {
+        let open_idx = cursor + rel_open;
+        out.push_str(&input[cursor..open_idx]);
+        let Some(rel_close) = input[open_idx + 1..].find(']') else {
+            out.push_str(&input[open_idx..]);
+            return out;
+        };
+        let close_idx = open_idx + 1 + rel_close;
+        let inner = &input[open_idx + 1..close_idx];
+        if is_kana_annotation(inner) && pop_trailing_kanji_run(&mut out) {
+            out.push_str(inner.trim());
+        } else {
+            out.push_str(&input[open_idx..=close_idx]);
+        }
+        cursor = close_idx + 1;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn replace_parenthesized_furigana(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let next_paren = rest
+            .char_indices()
+            .find(|&(_, ch)| ch == '(' || ch == '（');
+        let Some((rel_open, open_ch)) = next_paren else {
+            out.push_str(rest);
+            break;
+        };
+
+        let open_idx = cursor + rel_open;
+        out.push_str(&input[cursor..open_idx]);
+        let close_ch = if open_ch == '（' { '）' } else { ')' };
+        let body_start = open_idx + open_ch.len_utf8();
+
+        if let Some(rel_close) = input[body_start..].find(close_ch) {
+            let close_idx = body_start + rel_close;
+            let inner = &input[body_start..close_idx];
+            if is_kana_annotation(inner) && pop_trailing_kanji_run(&mut out) {
+                out.push_str(inner.trim());
+            } else {
+                out.push_str(&input[open_idx..close_idx + close_ch.len_utf8()]);
+            }
+            cursor = close_idx + close_ch.len_utf8();
+        } else {
+            out.push_str(&input[open_idx..]);
+            break;
+        }
+    }
+
+    out
+}
+
 fn detect_sound_fields(field_names: &[String], sample_notes: &[AnkiRawNote]) -> Vec<String> {
     field_names
         .iter()
@@ -1289,6 +1587,121 @@ mod tests {
         assert_eq!(parsed[0].deck_name, "Immersion");
         assert_eq!(parsed[0].fields.get("Expression").map(String::as_str), Some("水"));
         assert_eq!(parsed[0].fields.get("Audio").map(String::as_str), Some("[sound:mizu.mp3]"));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_kana_reading_handles_ruby_brackets_parens_and_word_substitution() {
+        assert!(contains_kanji("日本語"));
+        assert!(!contains_kanji("にほんご カタカナ。"));
+
+        assert_eq!(
+            extract_kana_reading_from_anki_text("<ruby>新<rt>あたら</rt></ruby>しい<ruby>靴<rt>くつ</rt></ruby>"),
+            "あたらしいくつ"
+        );
+        assert_eq!(
+            extract_kana_reading_from_anki_text("私[わたし]は 日本語[にほんご]を 勉強[べんきょう]します。"),
+            "わたしは にほんごを べんきょうします。"
+        );
+        assert_eq!(
+            extract_kana_reading_from_anki_text("新（あたら）しい靴（くつ）を買（か）った。"),
+            "あたらしいくつをかった。"
+        );
+        assert_eq!(
+            extract_kana_reading_from_anki_text("これは(テスト)です"),
+            "これは(テスト)です"
+        );
+
+        let mapping = suggest_field_mapping(
+            &[
+                "Expression".to_string(),
+                "Reading".to_string(),
+                "Sentence".to_string(),
+                "SentenceReading".to_string(),
+                "WordAudio".to_string(),
+                "SentenceAudio".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(mapping.kana_field, "Reading");
+        assert_eq!(mapping.sentence_field.as_deref(), Some("Sentence"));
+        assert_eq!(
+            mapping.sentence_kana_field.as_deref(),
+            Some("SentenceReading")
+        );
+
+        let note = AnkiRawNote {
+            card_id: 10,
+            note_id: 20,
+            deck_name: "Core 2k".to_string(),
+            note_type_id: 1,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            fields: BTreeMap::from([
+                ("Expression".to_string(), "靴".to_string()),
+                ("Reading".to_string(), "くつ".to_string()),
+                ("Sentence".to_string(), "新しい靴を買った。".to_string()),
+                (
+                    "SentenceReading".to_string(),
+                    "あたらしいくつをかった。".to_string(),
+                ),
+                ("WordAudio".to_string(), "[sound:kutsu.mp3]".to_string()),
+                (
+                    "SentenceAudio".to_string(),
+                    "[sound:kutsu_ex.mp3]".to_string(),
+                ),
+            ]),
+        };
+        let card = build_anki_card(&note, &mapping);
+        assert_eq!(card.sentence_kana.as_deref(), Some("あたらしいくつをかった。"));
+
+        let fallback_mapping = FieldMapping {
+            sentence_kana_field: None,
+            ..mapping
+        };
+        let word_sub_note = AnkiRawNote {
+            fields: BTreeMap::from([
+                ("Expression".to_string(), "靴".to_string()),
+                ("Reading".to_string(), "くつ".to_string()),
+                ("Sentence".to_string(), "これは靴です。".to_string()),
+                ("WordAudio".to_string(), "[sound:kutsu.mp3]".to_string()),
+            ]),
+            ..note
+        };
+        let word_sub_card = build_anki_card(&word_sub_note, &fallback_mapping);
+        assert_eq!(word_sub_card.sentence_kana.as_deref(), Some("これはくつです。"));
+    }
+
+    #[test]
+    fn changed_or_malformed_anki_schemas_return_clean_errors() -> Result<()> {
+        let dir = TempDir::new()?;
+
+        let empty_db = dir.path().join("empty.anki2");
+        Connection::open(&empty_db)?;
+        assert!(inspect_local_collection(&empty_db, dir.path()).is_err());
+
+        let missing_queue_db = dir.path().join("missing_queue.anki2");
+        {
+            let conn = Connection::open(&missing_queue_db)?;
+            conn.execute_batch(
+                "CREATE TABLE col (id INTEGER PRIMARY KEY, models TEXT NOT NULL, decks TEXT NOT NULL);
+                 CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER NOT NULL, flds TEXT NOT NULL);
+                 CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL);
+                 INSERT INTO col (id, models, decks) VALUES (1, '{}', '{}');",
+            )?;
+        }
+        assert!(inspect_local_collection(&missing_queue_db, dir.path()).is_err());
+
+        let bad_json_db = dir.path().join("bad_json.anki2");
+        {
+            let conn = Connection::open(&bad_json_db)?;
+            conn.execute_batch(
+                "CREATE TABLE col (id INTEGER PRIMARY KEY, models TEXT NOT NULL, decks TEXT NOT NULL);
+                 CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER NOT NULL, flds TEXT NOT NULL);
+                 CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, queue INTEGER NOT NULL);
+                 INSERT INTO col (id, models, decks) VALUES (1, '{not-json', '{not-json');",
+            )?;
+        }
+        assert!(inspect_local_collection(&bad_json_db, dir.path()).is_err());
         Ok(())
     }
 }
