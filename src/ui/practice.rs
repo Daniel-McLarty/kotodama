@@ -2004,6 +2004,7 @@ mod tests {
                 mora_accuracy_percent: 60.0,
                 scorer_name: "test".to_string(),
                 accepted_allophone_notes: Vec::new(),
+                recognized_phonemes: Vec::new(),
             }),
             pitch_analysis: None,
             breakdown: CombinedScoreBreakdown {

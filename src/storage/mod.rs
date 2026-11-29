@@ -34,6 +34,14 @@ pub fn default_database_path() -> Result<PathBuf> {
     Ok(data_root.join("kotodama").join("kotodama.db"))
 }
 
+/// Resolves the platform-specific directory used to cache local ONNX phoneme models.
+pub fn default_models_dir() -> Result<PathBuf> {
+    let data_root = dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .context("Could not determine the system data directory for Kotodama models")?;
+    Ok(data_root.join("kotodama").join("models"))
+}
+
 /// Loads persisted [`AppSettings`] from `path`, returning defaults when no file exists yet.
 pub fn load_settings(path: &Path) -> Result<AppSettings> {
     load_json_or_default(path, "settings")
@@ -229,6 +237,19 @@ mod tests {
         assert!(load_deck_workspace(&path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn default_models_dir_targets_kotodama_models_directory() -> Result<()> {
+        let dir = default_models_dir()?;
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("models"));
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("kotodama")
+        );
         Ok(())
     }
 }

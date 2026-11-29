@@ -1653,6 +1653,9 @@ pub struct MoraEvaluation {
     pub scorer_name: String,
     /// Informational notes describing accepted allophones or devoiced morae.
     pub accepted_allophone_notes: Vec<String>,
+    /// Free CTC-decoded Japanese phoneme tokens observed across the utterance.
+    #[serde(default)]
+    pub recognized_phonemes: Vec<String>,
 }
 
 /// Combined pronunciation score breakdown and recommended FSRS rating for a review.
@@ -2122,6 +2125,164 @@ impl DashboardSnapshot {
             }
             None => self.daily_series.iter().collect(),
         }
+    }
+}
+
+/// Metadata describing a local ONNX Japanese phoneme CTC recognition model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhonemeModelSpec {
+    /// Hugging Face repository or canonical identifier for the model.
+    pub model_id: String,
+    /// User-facing display name for Settings and status banners.
+    pub display_name: String,
+    /// Upstream open-source license identifier (e.g., `Apache-2.0`).
+    pub license: String,
+    /// Approximate download size in megabytes.
+    pub expected_size_mb: u32,
+}
+
+/// Live progress snapshot reported while downloading local ONNX phoneme model assets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhonemeModelDownloadProgress {
+    /// Cumulative bytes written so far across all downloaded files.
+    pub bytes_downloaded: u64,
+    /// Expected total bytes for the active download when reported by `Content-Length`.
+    pub total_bytes: Option<u64>,
+    /// Name of the file currently being fetched.
+    pub current_file: String,
+    /// Number of files finished so far.
+    pub completed_files: usize,
+    /// Total number of model files required for local inference.
+    pub total_files: usize,
+}
+
+impl PhonemeModelDownloadProgress {
+    /// Returns normalized download progress clamped to `0.0..=1.0`.
+    pub fn progress_ratio(&self) -> f32 {
+        match self.total_bytes {
+            Some(total) if total > 0 => (self.bytes_downloaded as f32 / total as f32).clamp(0.0, 1.0),
+            _ if self.total_files > 0 => {
+                (self.completed_files as f32 / self.total_files as f32).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Availability state of the local Japanese phoneme CTC ONNX model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhonemeModelStatus {
+    /// Model files have not been downloaded to the local cache yet.
+    #[default]
+    NotDownloaded,
+    /// Model files are currently downloading into the local cache.
+    Downloading(PhonemeModelDownloadProgress),
+    /// Model files are cached locally and ready for offline ONNX inference.
+    Ready {
+        /// Identifier of the cached phoneme model.
+        model_id: String,
+        /// Directory containing `model_q4.onnx`, `vocab.json`, and `preprocessor_config.json`.
+        cache_dir: PathBuf,
+        /// Combined size on disk in bytes across cached model files.
+        size_bytes: u64,
+    },
+    /// Model download or loading failed with a recoverable explanation.
+    Error {
+        /// Human-readable description of what failed.
+        message: String,
+        /// Whether the failure indicates an offline or unreachable network condition.
+        is_offline: bool,
+    },
+}
+
+impl PhonemeModelStatus {
+    /// Returns `true` when the phoneme model is cached and ready for inference.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// Returns `true` while a model download is actively running.
+    pub const fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading(_))
+    }
+
+    /// Returns normalized progress in `0.0..=1.0` (`1.0` when `Ready`, `0.0` when idle/errored).
+    pub fn progress_ratio(&self) -> f32 {
+        match self {
+            Self::Ready { .. } => 1.0,
+            Self::Downloading(progress) => progress.progress_ratio(),
+            Self::NotDownloaded | Self::Error { .. } => 0.0,
+        }
+    }
+
+    /// Returns a concise status badge string suitable for UI pills.
+    pub const fn status_badge(&self) -> &'static str {
+        match self {
+            Self::NotDownloaded => "Not Downloaded",
+            Self::Downloading(_) => "Downloading",
+            Self::Ready { .. } => "Ready (Offline)",
+            Self::Error {
+                is_offline: true, ..
+            } => "Offline",
+            Self::Error {
+                is_offline: false, ..
+            } => "Error",
+        }
+    }
+}
+
+/// Frame-major CTC output logit matrix returned by a phoneme recognition backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtcLogitsMatrix {
+    /// Number of acoustic time frames (`T`).
+    pub frames: usize,
+    /// Vocabulary size (`V`).
+    pub vocab_size: usize,
+    /// Row-major logits of length `frames * vocab_size`.
+    pub logits: Vec<f32>,
+    /// Ordered vocabulary symbols indexed by token ID (`0..vocab_size`).
+    pub vocab: Vec<String>,
+    /// Index of the CTC blank/pad token inside `vocab`.
+    pub blank_id: usize,
+}
+
+impl CtcLogitsMatrix {
+    /// Constructs a validated [`CtcLogitsMatrix`] checking dimensions and blank token bounds.
+    pub fn new(
+        frames: usize,
+        vocab_size: usize,
+        logits: Vec<f32>,
+        vocab: Vec<String>,
+        blank_id: usize,
+    ) -> Result<Self> {
+        if vocab_size == 0 {
+            bail!("CTC vocabulary size must be greater than zero");
+        }
+        if vocab.len() != vocab_size {
+            bail!(
+                "CTC vocabulary length ({}) does not match vocab_size ({vocab_size})",
+                vocab.len()
+            );
+        }
+        if blank_id >= vocab_size {
+            bail!("CTC blank token index ({blank_id}) is out of bounds for vocab_size ({vocab_size})");
+        }
+        let expected_len = frames
+            .checked_mul(vocab_size)
+            .ok_or_else(|| anyhow::anyhow!("CTC logit buffer dimensions overflowed usize"))?;
+        if logits.len() != expected_len {
+            bail!(
+                "CTC logit buffer length ({}) does not match frames * vocab_size ({expected_len})",
+                logits.len()
+            );
+        }
+        Ok(Self {
+            frames,
+            vocab_size,
+            logits,
+            vocab,
+            blank_id,
+        })
     }
 }
 
@@ -2900,5 +3061,66 @@ mod tests {
         assert_eq!(snap.filtered_series(DashboardTimeRange::Last7Days, today).len(), 1);
         assert_eq!(snap.filtered_series(DashboardTimeRange::Last30Days, today).len(), 2);
         assert_eq!(snap.filtered_series(DashboardTimeRange::AllTime, today).len(), 3);
+    }
+
+    #[test]
+    fn phase_8_phoneme_model_status_and_ctc_logits_validate() -> Result<()> {
+        let progress = PhonemeModelDownloadProgress {
+            bytes_downloaded: 31_500_000,
+            total_bytes: Some(63_000_000),
+            current_file: "model_q4.onnx".to_string(),
+            completed_files: 2,
+            total_files: 3,
+        };
+        assert!((progress.progress_ratio() - 0.5).abs() < 1e-4);
+
+        let fallback_progress = PhonemeModelDownloadProgress {
+            bytes_downloaded: 500,
+            total_bytes: None,
+            current_file: "vocab.json".to_string(),
+            completed_files: 1,
+            total_files: 3,
+        };
+        assert!((fallback_progress.progress_ratio() - (1.0 / 3.0)).abs() < 1e-4);
+
+        let idle = PhonemeModelStatus::default();
+        assert!(!idle.is_ready());
+        assert!(!idle.is_downloading());
+        assert_eq!(idle.status_badge(), "Not Downloaded");
+
+        let downloading = PhonemeModelStatus::Downloading(progress);
+        assert!(downloading.is_downloading());
+        assert_eq!(downloading.status_badge(), "Downloading");
+        assert!((downloading.progress_ratio() - 0.5).abs() < 1e-4);
+
+        let ready = PhonemeModelStatus::Ready {
+            model_id: "air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX".to_string(),
+            cache_dir: PathBuf::from("/tmp/models"),
+            size_bytes: 63_000_000,
+        };
+        assert!(ready.is_ready());
+        assert_eq!(ready.status_badge(), "Ready (Offline)");
+        assert!((ready.progress_ratio() - 1.0).abs() < 1e-6);
+
+        let offline = PhonemeModelStatus::Error {
+            message: "No network".to_string(),
+            is_offline: true,
+        };
+        assert_eq!(offline.status_badge(), "Offline");
+
+        let matrix = CtcLogitsMatrix::new(
+            2,
+            3,
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            vec!["PAD".to_string(), "a".to_string(), "i".to_string()],
+            0,
+        )?;
+        assert_eq!(matrix.frames, 2);
+        assert_eq!(matrix.vocab_size, 3);
+
+        assert!(CtcLogitsMatrix::new(2, 3, vec![0.1], vec!["PAD".into(), "a".into(), "i".into()], 0).is_err());
+        assert!(CtcLogitsMatrix::new(1, 2, vec![0.1, 0.2], vec!["PAD".into()], 0).is_err());
+        assert!(CtcLogitsMatrix::new(1, 2, vec![0.1, 0.2], vec!["PAD".into(), "a".into()], 2).is_err());
+        Ok(())
     }
 }

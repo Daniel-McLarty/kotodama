@@ -108,6 +108,7 @@ impl MoraScorer for HeuristicAcousticMoraScorer {
             mora_accuracy_percent,
             scorer_name: self.name().to_string(),
             accepted_allophone_notes,
+            recognized_phonemes: Vec::new(),
         })
     }
 }
@@ -710,6 +711,7 @@ mod tests {
                 attempts,
                 scorer_name: self.name().to_string(),
                 accepted_allophone_notes: Vec::new(),
+                recognized_phonemes: Vec::new(),
             })
         }
     }
