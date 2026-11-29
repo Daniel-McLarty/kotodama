@@ -27,6 +27,7 @@ const MIN_UTTERANCE_MATCH_RATIO_FOR_ISOLATED_MORA: f32 = 0.35;
 /// Pluggable boundary for Japanese mora pronunciation classifiers (CTC ONNX or test backends).
 pub trait MoraScorer: Send + Sync {
     /// Returns a human-readable identifier for this scorer backend.
+    #[allow(dead_code)]
     fn name(&self) -> &'static str;
 
     /// Evaluates a user audio recording against the target kana sequence.
@@ -504,6 +505,7 @@ pub fn is_devoicing_environment(morae: &[String], index: usize) -> bool {
 }
 
 /// Returns `true` when a devoiced mora realization holds a full mora beat with audible voiceless energy.
+#[allow(dead_code)]
 pub fn accepts_devoiced_realization(
     morae: &[String],
     index: usize,
@@ -937,11 +939,10 @@ fn build_target_phoneme_plan(
                     allowed_symbols.push("U".to_string());
                     is_devoicable_vowel = true;
                 }
-            } else if !is_vowel {
-                if let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
-                {
-                    allowed_symbols.push(alt_consonant.to_string());
-                }
+            } else if !is_vowel
+                && let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
+            {
+                allowed_symbols.push(alt_consonant.to_string());
             }
 
             let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;

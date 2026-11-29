@@ -11,14 +11,15 @@ pub mod theme;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Error;
 use chrono::{Local, NaiveDate, Utc};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, canvas, column, container, opaque, pick_list, row, scrollable, slider, space, stack,
-    text, toggler,
+    button, canvas, column, container, opaque, pick_list, progress_bar, row, scrollable, slider,
+    space, stack, text, toggler,
 };
 use iced::{
     Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
@@ -33,13 +34,14 @@ use crate::models::{
     DEFAULT_MIC_INPUT_GAIN, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
     DecodedAudio, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport, DeckWorkspaceConfig,
     FsrsCardState, FsrsRating, FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder,
-    MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, MicLevelSnapshot, NavTab, PitchExtractionConfig,
-    PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult, PracticeMicViewState,
-    PracticeMode, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
+    MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, MicLevelSnapshot, NavTab, PhonemeModelStatus,
+    PitchExtractionConfig, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
+    PracticeMicViewState, PracticeMode, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
     ReferenceContourPreview, ResolvedTheme, ScoreThresholds, ThemePreference, VadConfig,
 };
 use crate::scoring::fsrs_bridge::FsrsScheduler;
-use crate::scoring::mora::MoraScorer;
+use crate::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
+use crate::scoring::mora::{MoraScorer, PhonemeCtcMoraScorer};
 use crate::scoring::pitch;
 use crate::storage::{self, db::KotodamaDb, export};
 use crate::ui::dashboard::DashboardState;
@@ -294,6 +296,18 @@ pub enum Message {
     DashboardPitchCardFilterChanged(String),
     /// Expands or collapses a specific card's pitch error history panel on the Dashboard.
     DashboardSelectPitchCard(Option<i64>),
+    /// Starts downloading the local Japanese ONNX phoneme CTC model.
+    DownloadPhonemeModel,
+    /// Cancels an in-flight phoneme model download.
+    CancelPhonemeModelDownload,
+    /// Deletes any cached phoneme model files and triggers a fresh download.
+    RedownloadPhonemeModel,
+    /// Polls live download progress from the background model download handle.
+    PhonemeModelDownloadTick,
+    /// Receives the completion result of downloading the phoneme model.
+    PhonemeModelDownloadFinished(Result<PhonemeModelStatus, (String, bool)>),
+    /// Receives the initialized ONNX Runtime phoneme scorer session.
+    PhonemeModelSessionLoaded(Result<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>, String>),
     /// Dismisses a single toast notification by ID.
     DismissToast(u64),
     /// Clears all currently visible toast notifications.
@@ -327,6 +341,11 @@ pub struct KotodamaApp {
     settings_path: Option<PathBuf>,
     deck_config_path: Option<PathBuf>,
     db_path: Option<PathBuf>,
+    models_dir: Option<PathBuf>,
+    phoneme_model_status: PhonemeModelStatus,
+    phoneme_download_handle: Option<Arc<ModelDownloadHandle>>,
+    phoneme_scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
+    is_loading_phoneme_session: bool,
     last_export_status: Option<String>,
     toasts: Vec<AppErrorToast>,
     next_toast_id: u64,
@@ -365,6 +384,11 @@ impl Default for KotodamaApp {
             settings_path: None,
             deck_config_path: None,
             db_path: None,
+            models_dir: None,
+            phoneme_model_status: PhonemeModelStatus::NotDownloaded,
+            phoneme_download_handle: None,
+            phoneme_scorer: None,
+            is_loading_phoneme_session: false,
             last_export_status: None,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -378,8 +402,14 @@ impl KotodamaApp {
         let settings_path = storage::default_settings_path().ok();
         let deck_config_path = storage::default_deck_config_path().ok();
         let db_path = storage::default_database_path().ok();
+        let models_dir = storage::default_models_dir().ok();
 
-        let mut app = Self::boot_from_paths(settings_path, deck_config_path, db_path);
+        let mut app = Self::boot_from_paths_with_models(
+            settings_path,
+            deck_config_path,
+            db_path,
+            models_dir,
+        );
 
         if app.settings_path.is_none()
             && let Err(err) = storage::default_settings_path()
@@ -408,6 +438,16 @@ impl KotodamaApp {
             ),
         ];
 
+        match app.phoneme_model_status.clone() {
+            PhonemeModelStatus::Ready { cache_dir, .. } => {
+                startup_tasks.push(app.launch_load_phoneme_session(cache_dir));
+            }
+            PhonemeModelStatus::NotDownloaded if app.models_dir.is_some() => {
+                startup_tasks.push(app.start_phoneme_model_download());
+            }
+            _ => {}
+        }
+
         if app.settings.auto_sync_deck_on_launch && app.deck_workspace.active_deck.is_some() {
             startup_tasks.push(app.launch_sync_active_deck());
         }
@@ -415,14 +455,29 @@ impl KotodamaApp {
         (app, Task::batch(startup_tasks))
     }
 
+    #[cfg(test)]
     fn boot_from_paths(
         settings_path: Option<PathBuf>,
         deck_config_path: Option<PathBuf>,
         db_path: Option<PathBuf>,
     ) -> Self {
+        Self::boot_from_paths_with_models(settings_path, deck_config_path, db_path, None)
+    }
+
+    fn boot_from_paths_with_models(
+        settings_path: Option<PathBuf>,
+        deck_config_path: Option<PathBuf>,
+        db_path: Option<PathBuf>,
+        models_dir: Option<PathBuf>,
+    ) -> Self {
         let mut app = Self::default();
         let today = Local::now().date_naive();
         app.last_checked_local_date = today;
+        if let Some(root) = models_dir {
+            let cache_dir = model_manager::default_model_cache_dir(&root);
+            app.phoneme_model_status = model_manager::inspect_cached_model(&cache_dir);
+            app.models_dir = Some(root);
+        }
 
         if let Some(path) = settings_path {
             match storage::load_settings(&path) {
@@ -598,6 +653,13 @@ impl KotodamaApp {
         if self.practice_state.phase == PracticePhase::ActiveCard {
             subs.push(
                 iced::time::every(Duration::from_secs(1)).map(|_| Message::PracticeSessionTick),
+            );
+        }
+
+        if self.phoneme_model_status.is_downloading() {
+            subs.push(
+                iced::time::every(Duration::from_millis(100))
+                    .map(|_| Message::PhonemeModelDownloadTick),
             );
         }
 
@@ -1793,6 +1855,94 @@ impl KotodamaApp {
             Message::DashboardSelectPitchCard(card_id) => {
                 self.dashboard_state.selected_pitch_card_id = card_id;
             }
+            Message::DownloadPhonemeModel => {
+                return self.start_phoneme_model_download();
+            }
+            Message::CancelPhonemeModelDownload => {
+                if let Some(handle) = self.phoneme_download_handle.take() {
+                    handle.cancel();
+                }
+                self.phoneme_model_status = PhonemeModelStatus::NotDownloaded;
+            }
+            Message::RedownloadPhonemeModel => {
+                if let Some(handle) = self.phoneme_download_handle.take() {
+                    handle.cancel();
+                }
+                self.phoneme_scorer = None;
+                self.is_loading_phoneme_session = false;
+                if let Some(cache_dir) = self.resolve_phoneme_cache_dir() {
+                    let _ = model_manager::delete_cached_model(&cache_dir);
+                }
+                return self.start_phoneme_model_download();
+            }
+            Message::PhonemeModelDownloadTick => {
+                if self.phoneme_model_status.is_downloading()
+                    && let Some(handle) = &self.phoneme_download_handle
+                {
+                    self.phoneme_model_status = PhonemeModelStatus::Downloading(handle.snapshot());
+                }
+            }
+            Message::PhonemeModelDownloadFinished(result) => {
+                self.phoneme_download_handle = None;
+                match result {
+                    Ok(status) => {
+                        self.phoneme_model_status = status.clone();
+                        if let PhonemeModelStatus::Ready { cache_dir, .. } = status {
+                            return self.launch_load_phoneme_session(cache_dir);
+                        }
+                    }
+                    Err((msg, is_offline)) => {
+                        if msg.contains("cancelled") {
+                            if let Some(cache_dir) = self.resolve_phoneme_cache_dir() {
+                                self.phoneme_model_status =
+                                    model_manager::inspect_cached_model(&cache_dir);
+                            } else {
+                                self.phoneme_model_status = PhonemeModelStatus::NotDownloaded;
+                            }
+                            return Task::none();
+                        }
+                        self.phoneme_model_status = PhonemeModelStatus::Error {
+                            message: msg.clone(),
+                            is_offline,
+                        };
+                        if is_offline {
+                            self.report_warning(
+                                "Offline: Phoneme Model Unavailable",
+                                msg,
+                                Some("Pitch Accent mode still works offline. Connect to the internet and click Retry in Practice or Settings to download the ~63 MB Japanese phoneme model.".to_string()),
+                            );
+                        } else {
+                            let err = anyhow::anyhow!(msg);
+                            self.report_error(
+                                "Phoneme Model Download Failed",
+                                &err,
+                                Some("Click Retry in Practice or Settings to download the Japanese phoneme model again.".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+            Message::PhonemeModelSessionLoaded(result) => {
+                self.is_loading_phoneme_session = false;
+                match result {
+                    Ok(scorer) => {
+                        self.phoneme_scorer = Some(scorer);
+                    }
+                    Err(err_msg) => {
+                        self.phoneme_scorer = None;
+                        self.phoneme_model_status = PhonemeModelStatus::Error {
+                            message: err_msg.clone(),
+                            is_offline: false,
+                        };
+                        let err = anyhow::anyhow!(err_msg);
+                        self.report_error(
+                            "Could Not Load Phoneme Model",
+                            &err,
+                            Some("Click Re-download Model in Settings if the cached ONNX file is corrupted.".to_string()),
+                        );
+                    }
+                }
+            }
             Message::DismissToast(id) => {
                 self.toasts.retain(|toast| toast.id != id);
             }
@@ -1830,6 +1980,7 @@ impl KotodamaApp {
                         .as_ref()
                         .map_or(0, RecordingSession::elapsed_ms),
                 },
+                &self.phoneme_model_status,
                 resolved_theme,
             ),
             NavTab::Dashboard => dashboard::view(
@@ -2427,6 +2578,37 @@ impl KotodamaApp {
                     return Task::none();
                 };
                 let mode = self.active_mode;
+                let needs_mora_scorer = mode != PracticeMode::PitchAccent;
+                let ready_cache_dir = match &self.phoneme_model_status {
+                    PhonemeModelStatus::Ready { cache_dir, .. } => Some(cache_dir.clone()),
+                    _ => None,
+                };
+                if needs_mora_scorer && self.phoneme_scorer.is_none() && ready_cache_dir.is_none()
+                {
+                    let (msg, hint) = match &self.phoneme_model_status {
+                        PhonemeModelStatus::Downloading(_) => (
+                            "The Japanese phoneme model is still downloading. Wait for it to finish or switch to Pitch Accent mode.",
+                            "Watch the progress bar in Practice or Settings.",
+                        ),
+                        PhonemeModelStatus::Error {
+                            is_offline: true, ..
+                        } => (
+                            "The Japanese phoneme model could not be downloaded while offline.",
+                            "Pitch Accent mode works offline, or connect to the internet and click Retry Download.",
+                        ),
+                        _ => (
+                            "The local Japanese phoneme model (~63 MB) has not been downloaded yet.",
+                            "Click Download Model in Practice or Settings to enable Mora Purity and Combined Shadowing.",
+                        ),
+                    };
+                    self.report_warning(
+                        "Japanese Phoneme Model Not Ready",
+                        msg,
+                        Some(hint.to_string()),
+                    );
+                    return Task::none();
+                }
+
                 let thresholds = self.settings.score_thresholds.clone();
                 let ref_audio = self.practice_state.reference_audio.clone();
                 let ref_path = self
@@ -2438,10 +2620,25 @@ impl KotodamaApp {
                     .map_or(scored_audio.duration_ms(), |started| {
                         started.elapsed().as_millis().max(1) as u64
                     });
+                let scorer_arc = self.phoneme_scorer.clone();
 
                 self.practice_state.is_scoring = true;
                 Task::perform(
                     run_blocking(move || {
+                        let fallback_scorer = if needs_mora_scorer && scorer_arc.is_none() {
+                            match ready_cache_dir {
+                                Some(dir) => Some(PhonemeCtcMoraScorer::new(
+                                    OrtPhonemeCtcBackend::load_from_dir(&dir)?,
+                                )),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let scorer_ref: Option<&dyn MoraScorer> = scorer_arc
+                            .as_deref()
+                            .map(|s| s as &dyn MoraScorer)
+                            .or_else(|| fallback_scorer.as_ref().map(|s| s as &dyn MoraScorer));
                         evaluate_practice_take(
                             &card,
                             mode,
@@ -2450,7 +2647,7 @@ impl KotodamaApp {
                             ref_path,
                             &thresholds,
                             duration_ms,
-                            None,
+                            scorer_ref,
                         )
                     }),
                     move |result| Message::PracticeTakeEvaluated {
@@ -2995,6 +3192,7 @@ impl KotodamaApp {
         };
 
         let deck_sync_card = self.render_deck_sync_card(colors);
+        let phoneme_model_card = self.render_phoneme_model_card(colors);
 
         let appearance_card = container(
             column![
@@ -3175,6 +3373,7 @@ impl KotodamaApp {
 
         column![
             deck_sync_card,
+            phoneme_model_card,
             appearance_card,
             mic_calibration_card,
             ergonomics_card,
@@ -3183,6 +3382,224 @@ impl KotodamaApp {
         ]
         .spacing(18)
             .width(Length::Fill)
+            .into()
+    }
+
+    fn resolve_phoneme_cache_dir(&mut self) -> Option<PathBuf> {
+        if self.models_dir.is_none() {
+            self.models_dir = storage::default_models_dir().ok();
+        }
+        self.models_dir
+            .as_deref()
+            .map(model_manager::default_model_cache_dir)
+    }
+
+    fn start_phoneme_model_download(&mut self) -> Task<Message> {
+        if self.phoneme_model_status.is_downloading() {
+            return Task::none();
+        }
+        let Some(cache_dir) = self.resolve_phoneme_cache_dir() else {
+            let msg = "Could not locate a writable local data directory for phoneme models.".to_string();
+            self.phoneme_model_status = PhonemeModelStatus::Error {
+                message: msg.clone(),
+                is_offline: false,
+            };
+            let err = anyhow::anyhow!(msg);
+            self.report_error("Model Cache Unavailable", &err, None);
+            return Task::none();
+        };
+
+        let handle = Arc::new(ModelDownloadHandle::new());
+        self.phoneme_model_status = PhonemeModelStatus::Downloading(handle.snapshot());
+        self.phoneme_download_handle = Some(handle.clone());
+
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    model_manager::download_default_model(&cache_dir, Some(&handle))
+                })
+                .await
+                .map_err(|err| (format!("Background download worker panicked: {err}"), false))
+                .and_then(|res| res.map_err(|err| (err.message, err.is_offline)))
+            },
+            Message::PhonemeModelDownloadFinished,
+        )
+    }
+
+    fn launch_load_phoneme_session(&mut self, cache_dir: PathBuf) -> Task<Message> {
+        if self.is_loading_phoneme_session || self.phoneme_scorer.is_some() {
+            return Task::none();
+        }
+        self.is_loading_phoneme_session = true;
+        Task::perform(
+            run_blocking(move || {
+                let backend = OrtPhonemeCtcBackend::load_from_dir(&cache_dir)?;
+                Ok(Arc::new(PhonemeCtcMoraScorer::new(backend)))
+            }),
+            Message::PhonemeModelSessionLoaded,
+        )
+    }
+
+    fn render_phoneme_model_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let spec = model_manager::default_model_spec();
+        let (badge_color, badge_bg, badge_border) = match &self.phoneme_model_status {
+            PhonemeModelStatus::Ready { .. } => (colors.sage, colors.sage_soft, colors.sage),
+            PhonemeModelStatus::Downloading(_) => (colors.amber, colors.amber_soft, colors.amber),
+            PhonemeModelStatus::Error { .. } => (colors.danger, colors.danger_soft, colors.danger),
+            PhonemeModelStatus::NotDownloaded => {
+                (colors.text_muted, colors.card_muted, colors.border)
+            }
+        };
+
+        let header = row![
+            text("Japanese Phoneme Model (Local ONNX)")
+                .size(18)
+                .color(colors.text_primary),
+            space().width(Length::Fill),
+            container(
+                text(self.phoneme_model_status.status_badge())
+                    .size(12)
+                    .color(badge_color),
+            )
+            .padding([4, 10])
+            .style(theme::badge_style(badge_bg, badge_border)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut body = column![
+            header,
+            text(format!(
+                "{} · {} · ~{} MB · Runs 100% locally for Mora Purity and Combined Shadowing.",
+                spec.display_name, spec.license, spec.expected_size_mb
+            ))
+            .size(14)
+            .color(colors.text_muted),
+        ]
+        .spacing(12);
+
+        match &self.phoneme_model_status {
+            PhonemeModelStatus::NotDownloaded => {
+                body = body.push(
+                    button(
+                        text(format!(
+                            "Download Phoneme Model (~{} MB)",
+                            spec.expected_size_mb
+                        ))
+                        .size(14),
+                    )
+                    .padding([10, 16])
+                    .style(theme::primary_button_style)
+                    .on_press(Message::DownloadPhonemeModel),
+                );
+            }
+            PhonemeModelStatus::Downloading(progress) => {
+                let downloaded_mb = progress.bytes_downloaded as f64 / (1024.0 * 1024.0);
+                let total_label = progress
+                    .total_bytes
+                    .map(|t| format!("{:.1} MB", t as f64 / (1024.0 * 1024.0)))
+                    .unwrap_or_else(|| format!("~{} MB", spec.expected_size_mb));
+                let file_label = if progress.current_file.is_empty() {
+                    "Connecting...".to_string()
+                } else {
+                    progress.current_file.clone()
+                };
+
+                body = body
+                    .push(
+                        row![
+                            text(format!(
+                                "Downloading {file_label} ({downloaded_mb:.1} / {total_label})"
+                            ))
+                            .size(13)
+                            .color(colors.text_primary),
+                            space().width(Length::Fill),
+                            text(format!("{:.0}%", progress.progress_ratio() * 100.0))
+                                .size(13)
+                                .color(colors.amber),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .push(progress_bar(0.0..=1.0, progress.progress_ratio()))
+                    .push(
+                        button(text("Cancel Download").size(13))
+                            .padding([8, 14])
+                            .style(theme::secondary_button_style)
+                            .on_press(Message::CancelPhonemeModelDownload),
+                    );
+            }
+            PhonemeModelStatus::Ready {
+                cache_dir,
+                size_bytes,
+                ..
+            } => {
+                let size_mb = *size_bytes as f64 / (1024.0 * 1024.0);
+                let session_note = if self.phoneme_scorer.is_some() {
+                    "ONNX session loaded"
+                } else if self.is_loading_phoneme_session {
+                    "Loading ONNX session..."
+                } else {
+                    "Ready to load on first evaluation"
+                };
+
+                body = body
+                    .push(
+                        container(
+                            column![
+                                text(format!("{size_mb:.1} MB cached locally · {session_note}"))
+                                    .size(13)
+                                    .color(colors.sage),
+                                text(format!("Cache: {}", cache_dir.display()))
+                                    .size(12)
+                                    .color(colors.text_muted),
+                            ]
+                            .spacing(4),
+                        )
+                        .width(Length::Fill)
+                        .padding([10, 14])
+                        .style(theme::muted_card_style),
+                    )
+                    .push(
+                        button(text("Re-download Model").size(13))
+                            .padding([8, 14])
+                            .style(theme::secondary_button_style)
+                            .on_press(Message::RedownloadPhonemeModel),
+                    );
+            }
+            PhonemeModelStatus::Error {
+                message,
+                is_offline,
+            } => {
+                let guidance = if *is_offline {
+                    "Offline: Mora Purity and Combined Shadowing require the cached ~63 MB phoneme model, while Pitch Accent works offline."
+                } else {
+                    "Download or ONNX loading failed. Retry below to fetch a fresh copy."
+                };
+                body = body
+                    .push(
+                        container(
+                            column![
+                                text(guidance).size(13).color(colors.danger),
+                                text(message).size(12).color(colors.text_muted),
+                            ]
+                            .spacing(4),
+                        )
+                        .width(Length::Fill)
+                        .padding([10, 14])
+                        .style(theme::muted_card_style),
+                    )
+                    .push(
+                        button(text("Retry Download").size(14))
+                            .padding([10, 16])
+                            .style(theme::primary_button_style)
+                            .on_press(Message::DownloadPhonemeModel),
+                    );
+            }
+        }
+
+        container(body)
+            .width(Length::Fill)
+            .padding(20)
+            .style(theme::card_style)
             .into()
     }
 
@@ -3871,6 +4288,7 @@ fn load_card_fsrs_context(
     Ok((existing, previews))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_practice_take(
     card: &AnkiCard,
     mode: PracticeMode,
@@ -5041,6 +5459,90 @@ mod tests {
         assert_eq!(
             KotodamaDb::open(&db_path)?.load_daily_streak()?.current_streak_days,
             0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_only_mode()
+    -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("phoneme_ui");
+        let db_path = dir.join("kotodama.db");
+        let models_dir = dir.join("models");
+        let mut app = KotodamaApp::boot_from_paths_with_models(
+            Some(settings_path),
+            Some(deck_path),
+            Some(db_path),
+            Some(models_dir),
+        );
+        assert_eq!(app.phoneme_model_status, PhonemeModelStatus::NotDownloaded);
+
+        let handle = Arc::new(ModelDownloadHandle::new());
+        app.phoneme_download_handle = Some(handle.clone());
+        app.phoneme_model_status = PhonemeModelStatus::Downloading(handle.snapshot());
+
+        let _ = app.update(Message::PhonemeModelDownloadTick);
+        assert!(app.phoneme_model_status.is_downloading());
+
+        let _ = app.update(Message::CancelPhonemeModelDownload);
+        assert!(handle.is_cancelled());
+        assert_eq!(app.phoneme_model_status, PhonemeModelStatus::NotDownloaded);
+        assert!(app.toasts.is_empty());
+
+        let _ = app.update(Message::PhonemeModelDownloadFinished(Err((
+            "Hugging Face unreachable".to_string(),
+            true,
+        ))));
+        assert!(matches!(
+            app.phoneme_model_status,
+            PhonemeModelStatus::Error {
+                is_offline: true,
+                ..
+            }
+        ));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
+
+        let rate = 16_000_u32;
+        let len = (rate / 2) as usize;
+        let make_tone = |freq: f32| DecodedAudio {
+            samples: (0..len)
+                .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.4)
+                .collect(),
+            sample_rate: rate,
+            channels: 1,
+        };
+        let card = sample_practice_card(3, "水", "みず");
+        let thresholds = ScoreThresholds::default();
+
+        // PitchAccent remains functional offline without the phoneme model.
+        let pitch_only = evaluate_practice_take(
+            &card,
+            PracticeMode::PitchAccent,
+            make_tone(200.0),
+            Some(make_tone(180.0)),
+            None,
+            &thresholds,
+            500,
+            None,
+        )?;
+        assert!(pitch_only.pitch_analysis.is_some());
+
+        // MoraPurity surfaces an actionable error when the phoneme model is unavailable.
+        assert!(
+            evaluate_practice_take(
+                &card,
+                PracticeMode::MoraPurity,
+                make_tone(200.0),
+                None,
+                None,
+                &thresholds,
+                500,
+                None,
+            )
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(&dir);

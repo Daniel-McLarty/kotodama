@@ -14,10 +14,10 @@ use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer
 
 use crate::models::{
     AnkiCard, AppSettings, DailyGoal, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
-    MoraAttempt, MoraChipTone, NavTab, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
-    PracticeMicViewState, PracticeMode, PracticeSessionSummary, PracticeShortcutAction,
-    PracticeTargetClip, RecordedTake, ReferenceContourPreview, ResolvedTheme,
-    ShadowingCountdownState,
+    MoraAttempt, MoraChipTone, NavTab, PhonemeModelStatus, PlaybackSpeed, PracticeDeckStatus,
+    PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeSessionSummary,
+    PracticeShortcutAction, PracticeTargetClip, RecordedTake, ReferenceContourPreview,
+    ResolvedTheme, ShadowingCountdownState,
 };
 use crate::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
 use crate::ui::theme::{self, ThemeTokens};
@@ -622,6 +622,7 @@ fn draw_contour_segments(
 }
 
 /// Renders the pronunciation Practice screen across Lobby, Loading, Active Card, and Session Summary phases.
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     state: &'a PracticeState,
     active_mode: PracticeMode,
@@ -629,6 +630,7 @@ pub fn view<'a>(
     streak: &'a DailyStreak,
     deck_info: PracticeDeckStatus,
     mic_state: PracticeMicViewState,
+    phoneme_model_status: &'a PhonemeModelStatus,
     resolved_theme: ResolvedTheme,
 ) -> Element<'a, Message> {
     let colors = theme::tokens(resolved_theme);
@@ -639,6 +641,7 @@ pub fn view<'a>(
             settings,
             streak,
             deck_info,
+            phoneme_model_status,
             resolved_theme,
             colors,
         ),
@@ -649,6 +652,7 @@ pub fn view<'a>(
             settings,
             streak,
             mic_state,
+            phoneme_model_status,
             resolved_theme,
             colors,
         ),
@@ -666,6 +670,7 @@ fn render_lobby<'a>(
     settings: &'a AppSettings,
     streak: &'a DailyStreak,
     deck_info: PracticeDeckStatus,
+    phoneme_model_status: &'a PhonemeModelStatus,
     _resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -827,7 +832,12 @@ fn render_lobby<'a>(
     .padding(18)
     .style(theme::card_style);
 
-    column![mode_pills, mode_card, shortcuts_card]
+    let mut root = column![mode_pills];
+    if let Some(banner) = render_phoneme_model_banner(phoneme_model_status, colors) {
+        root = root.push(banner);
+    }
+    root.push(mode_card)
+        .push(shortcuts_card)
         .spacing(18)
         .width(Length::Fill)
         .into()
@@ -853,12 +863,14 @@ fn render_loading<'a>(label: &'a str, colors: &'static ThemeTokens) -> Element<'
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_active_card<'a>(
     state: &'a PracticeState,
     active_mode: PracticeMode,
     settings: &'a AppSettings,
     streak: &'a DailyStreak,
     mic_state: PracticeMicViewState,
+    phoneme_model_status: &'a PhonemeModelStatus,
     resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -886,17 +898,118 @@ fn render_active_card<'a>(
     .padding([8, 14])
     .style(theme::muted_card_style);
 
-    column![
-        header_bar,
-        prompt_card,
-        mode_panel,
-        capture_bar,
-        rating_bar,
-        shortcut_strip,
-    ]
-    .spacing(16)
-    .width(Length::Fill)
-    .into()
+    let mut col = column![header_bar];
+    if active_mode != PracticeMode::PitchAccent
+        && let Some(banner) = render_phoneme_model_banner(phoneme_model_status, colors)
+    {
+        col = col.push(banner);
+    }
+
+    col.push(prompt_card)
+        .push(mode_panel)
+        .push(capture_bar)
+        .push(rating_bar)
+        .push(shortcut_strip)
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
+}
+
+fn render_phoneme_model_banner<'a>(
+    status: &'a PhonemeModelStatus,
+    colors: &'static ThemeTokens,
+) -> Option<Element<'a, Message>> {
+    match status {
+        PhonemeModelStatus::Ready { .. } => None,
+        PhonemeModelStatus::Downloading(progress) => {
+            let downloaded_mb = progress.bytes_downloaded as f64 / (1024.0 * 1024.0);
+            let total_label = progress
+                .total_bytes
+                .map(|t| format!("{:.1} MB", t as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "~63 MB".to_string());
+            Some(
+                container(
+                    column![
+                        row![
+                            text(format!(
+                                "Downloading Japanese Phoneme Model ({downloaded_mb:.1} / {total_label})"
+                            ))
+                            .size(13)
+                            .color(colors.text_primary),
+                            space().width(Length::Fill),
+                            text(format!("{:.0}%", progress.progress_ratio() * 100.0))
+                                .size(12)
+                                .color(colors.amber),
+                            button(text("Cancel").size(12))
+                                .padding([4, 10])
+                                .style(theme::secondary_button_style)
+                                .on_press(Message::CancelPhonemeModelDownload),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        progress_bar(0.0..=1.0, progress.progress_ratio()),
+                    ]
+                    .spacing(8),
+                )
+                .width(Length::Fill)
+                .padding([12, 16])
+                .style(theme::card_style)
+                .into(),
+            )
+        }
+        PhonemeModelStatus::NotDownloaded => Some(
+            container(
+                row![
+                    text("Japanese phoneme model (~63 MB) not downloaded yet — required for Mora Purity and Combined Shadowing.")
+                        .size(13)
+                        .color(colors.text_primary)
+                        .width(Length::Fill),
+                    button(text("Download Model").size(13))
+                        .padding([6, 14])
+                        .style(theme::primary_button_style)
+                        .on_press(Message::DownloadPhonemeModel),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([12, 16])
+            .style(theme::gigo_banner_style)
+            .into(),
+        ),
+        PhonemeModelStatus::Error {
+            message,
+            is_offline,
+        } => {
+            let headline = if *is_offline {
+                "Offline: Phoneme model unavailable (Pitch Accent still works offline)."
+            } else {
+                "Phoneme model error:"
+            };
+            Some(
+                container(
+                    row![
+                        column![
+                            text(headline).size(13).color(colors.danger),
+                            text(message).size(12).color(colors.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Retry Download").size(13))
+                            .padding([6, 14])
+                            .style(theme::primary_button_style)
+                            .on_press(Message::DownloadPhonemeModel),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([12, 16])
+                .style(theme::gigo_banner_style)
+                .into(),
+            )
+        }
+    }
 }
 
 fn render_session_header<'a>(
@@ -1223,6 +1336,22 @@ fn render_mora_panel<'a>(
             .width(Length::Fill)
             .padding([8, 12])
             .style(theme::muted_card_style),
+        );
+    }
+
+    if let Some(mora_eval) = state
+        .last_evaluation
+        .as_ref()
+        .and_then(|eval| eval.mora_evaluation.as_ref())
+        && !mora_eval.recognized_phonemes.is_empty()
+    {
+        content = content.push(
+            text(format!(
+                "Heard phonemes: {}",
+                mora_eval.recognized_phonemes.join(" ")
+            ))
+            .size(12)
+            .color(colors.text_muted),
         );
     }
 

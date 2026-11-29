@@ -2207,6 +2207,7 @@ impl PhonemeModelStatus {
     }
 
     /// Returns normalized progress in `0.0..=1.0` (`1.0` when `Ready`, `0.0` when idle/errored).
+    #[allow(dead_code)]
     pub fn progress_ratio(&self) -> f32 {
         match self {
             Self::Ready { .. } => 1.0,
