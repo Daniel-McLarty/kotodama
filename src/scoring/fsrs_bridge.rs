@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use fsrs::{FSRS, MemoryState};
 
 use crate::models::{
@@ -174,7 +174,7 @@ impl FsrsScheduler {
         )
     }
 
-    /// Evaluates FSRS scheduling for `card`, recording exact `duration_ms` while adding `streak_minutes_to_add` to daily streak minutes.
+    /// Evaluates FSRS scheduling for `card`, recording exact `duration_ms` while adding `streak_minutes_to_add` to daily streak minutes for the local calendar date.
     #[allow(clippy::too_many_arguments)]
     pub fn record_review_with_streak_minutes(
         &self,
@@ -189,6 +189,40 @@ impl FsrsScheduler {
         streak_minutes_to_add: u32,
         daily_goal: DailyGoal,
         now: DateTime<Utc>,
+    ) -> Result<(i64, FsrsSchedulingOutcome, DailyStreak)> {
+        let local_date = now.with_timezone(&Local).date_naive();
+        self.record_review_with_streak_minutes_on_date(
+            db,
+            card,
+            breakdown,
+            mora_attempts,
+            thresholds,
+            manual_override,
+            dtw_distance,
+            duration_ms,
+            streak_minutes_to_add,
+            daily_goal,
+            now,
+            local_date,
+        )
+    }
+
+    /// Evaluates FSRS scheduling for `card` and commits the review against explicit calendar date `streak_date`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review_with_streak_minutes_on_date(
+        &self,
+        db: &mut KotodamaDb,
+        card: &AnkiCard,
+        breakdown: &CombinedScoreBreakdown,
+        mora_attempts: &[MoraAttempt],
+        thresholds: &ScoreThresholds,
+        manual_override: Option<FsrsRating>,
+        dtw_distance: Option<f32>,
+        duration_ms: u64,
+        streak_minutes_to_add: u32,
+        daily_goal: DailyGoal,
+        now: DateTime<Utc>,
+        streak_date: NaiveDate,
     ) -> Result<(i64, FsrsSchedulingOutcome, DailyStreak)> {
         let existing = db.get_fsrs_state(card.card_id)?;
         let outcome = self.schedule_card(
@@ -222,7 +256,7 @@ impl FsrsScheduler {
             &review,
             mora_attempts,
             &outcome.next_state,
-            now.date_naive(),
+            streak_date,
             streak_minutes_to_add,
             daily_goal,
         )?;
@@ -482,6 +516,92 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].id, Some(review_id));
         assert_eq!(logs[0].duration_ms, 12_500);
+        Ok(())
+    }
+
+    #[test]
+    fn record_review_on_explicit_local_date_handles_midnight_rollover_and_missed_day() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let scheduler = FsrsScheduler::default_scheduler()?;
+        let thresholds = ScoreThresholds::default();
+        let card = AnkiCard {
+            card_id: 801,
+            note_id: 901,
+            deck_name: "Core 2k".to_string(),
+            word: "空".to_string(),
+            kana: "そら".to_string(),
+            sentence: None,
+            word_audio: "sora.mp3".to_string(),
+            sentence_audio: None,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+        };
+        let breakdown = combine_practice_score(
+            PracticeMode::MoraPurity,
+            Some(90.0),
+            None,
+            &thresholds,
+        )?;
+
+        let day1 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
+        let day2 = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap_or(NaiveDate::MIN);
+        let day4 = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap_or(NaiveDate::MIN);
+
+        let (_id1, _out1, s1) = scheduler.record_review_with_streak_minutes_on_date(
+            &mut db,
+            &card,
+            &breakdown,
+            &[],
+            &thresholds,
+            None,
+            None,
+            4_000,
+            1,
+            DailyGoal::Cards(10),
+            ts(2026, 11, 26, 2),
+            day1,
+        )?;
+        assert_eq!(s1.current_streak_days, 1);
+        assert_eq!(s1.cards_practiced_today, 1);
+        assert_eq!(s1.last_practice_date, Some(day1));
+
+        let (_id2, _out2, s2) = scheduler.record_review_with_streak_minutes_on_date(
+            &mut db,
+            &card,
+            &breakdown,
+            &[],
+            &thresholds,
+            None,
+            None,
+            4_000,
+            1,
+            DailyGoal::Cards(10),
+            ts(2026, 11, 26, 15),
+            day2,
+        )?;
+        assert_eq!(s2.current_streak_days, 2);
+        assert_eq!(s2.cards_practiced_today, 1);
+        assert_eq!(s2.last_practice_date, Some(day2));
+
+        let (_id3, _out3, s4) = scheduler.record_review_with_streak_minutes_on_date(
+            &mut db,
+            &card,
+            &breakdown,
+            &[],
+            &thresholds,
+            None,
+            None,
+            4_000,
+            0,
+            DailyGoal::Cards(10),
+            ts(2026, 11, 28, 12),
+            day4,
+        )?;
+        assert_eq!(s4.current_streak_days, 1);
+        assert_eq!(s4.longest_streak_days, 2);
+        assert_eq!(s4.cards_practiced_today, 1);
+        assert_eq!(s4.last_practice_date, Some(day4));
         Ok(())
     }
 }
