@@ -25,6 +25,12 @@ pub fn extract_f0_contour(
     }
 
     let half_frame = max_tau;
+    if half_frame > 32_768 {
+        bail!(
+            "Pitch extraction frame window ({half_frame} samples) exceeds safe limit for sample rate {} Hz",
+            audio.sample_rate
+        );
+    }
     let frame_len = half_frame.saturating_mul(2);
     let hop = ((sample_rate * config.hop_ms / 1000.0).round() as usize).max(1);
     if mono.len() < frame_len {
@@ -178,10 +184,19 @@ pub fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Re
         bail!("User recording has no voiced pitch frames for DTW alignment");
     }
 
+    const MAX_DTW_CELLS: usize = 4_000_000;
     let n = ref_voiced.len();
     let m = user_voiced.len();
-    let mut cost = vec![f32::INFINITY; n * m];
-    let mut steps = vec![0_usize; n * m];
+    let total_cells = n
+        .checked_mul(m)
+        .filter(|&cells| cells <= MAX_DTW_CELLS)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pitch contour DTW grid ({n} x {m}) exceeds safe processing limit"
+            )
+        })?;
+    let mut cost = vec![f32::INFINITY; total_cells];
+    let mut steps = vec![0_usize; total_cells];
 
     cost[0] = (ref_voiced[0] - user_voiced[0]).abs();
     steps[0] = 1;

@@ -499,6 +499,9 @@ impl PhonemeCtcBackend for OrtPhonemeCtcBackend {
             .run(inputs)
             .map_err(|err| anyhow::anyhow!("ONNX phoneme model inference failed: {err}"))?;
 
+        if outputs.len() == 0 {
+            bail!("ONNX phoneme model returned zero output tensors");
+        }
         let (shape, raw_logits) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|err| anyhow::anyhow!("Failed to extract ONNX CTC output logits: {err}"))?;

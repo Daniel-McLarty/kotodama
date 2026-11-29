@@ -169,6 +169,7 @@ fn play_on_persistent_sink(
     }
 
     let Some(sink) = device_sink.as_ref() else {
+        *device_sink = None;
         bail!("Audio output device could not be initialized");
     };
 
@@ -176,7 +177,12 @@ fn play_on_persistent_sink(
     let buffer = SamplesBuffer::new(channels, sample_rate, decoded.samples);
     player.append(buffer);
     player.sleep_until_end();
-    Ok(())
+    if player.empty() {
+        Ok(())
+    } else {
+        *device_sink = None;
+        bail!("Audio output device disconnected during playback")
+    }
 }
 
 /// Time-stretches `audio` to the requested [`PlaybackSpeed`] while preserving vocal pitch via WSOLA.
@@ -184,9 +190,11 @@ pub fn time_stretch_preserve_pitch(
     audio: &DecodedAudio,
     speed: PlaybackSpeed,
 ) -> Result<DecodedAudio> {
-    let _ = validate_playback_params(audio)?;
-    if audio.samples.is_empty() {
-        bail!("Cannot time-stretch an empty audio buffer");
+    let (channels, _) = validate_playback_params(audio)?;
+    let ch = usize::from(channels.get());
+    let total_frames = audio.frame_count();
+    if audio.samples.is_empty() || audio.samples.len() < total_frames.saturating_mul(ch) {
+        bail!("Cannot time-stretch an empty or truncated audio buffer");
     }
 
     if speed == PlaybackSpeed::Normal {
@@ -194,7 +202,6 @@ pub fn time_stretch_preserve_pitch(
     }
 
     let rate = speed.multiplier();
-    let total_frames = audio.frame_count();
     let mut win_len = ((audio.sample_rate as f32 * 0.030).round() as usize).max(64);
     if !win_len.is_multiple_of(2) {
         win_len += 1;
@@ -209,7 +216,6 @@ pub fn time_stretch_preserve_pitch(
         .map(|i| 0.5 * (1.0 - (TAU * i as f32 / win_len as f32).cos()))
         .collect();
     let mono = audio.to_mono();
-    let ch = usize::from(audio.channels);
 
     let est_frames = ((total_frames as f32 / rate).ceil() as usize) + win_len * 2;
     let mut out_samples = vec![0.0_f32; est_frames * ch];

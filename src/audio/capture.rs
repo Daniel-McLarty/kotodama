@@ -302,6 +302,9 @@ impl MicMonitorHandle {
                         .default_input_config()
                         .with_context(|| format!("Microphone '{device_name}' has no supported input configuration"))?;
                     let sample_rate = supported.sample_rate();
+                    if sample_rate == 0 {
+                        bail!("Microphone '{device_name}' reported an invalid 0 Hz sample rate");
+                    }
 
                     let cb_state = Arc::clone(&thread_state);
                     let err_state = Arc::clone(&thread_state);
@@ -477,6 +480,9 @@ impl RecordingSession {
                         .default_input_config()
                         .with_context(|| format!("Microphone '{device_name}' has no supported input configuration"))?;
                     let sample_rate = supported.sample_rate();
+                    if sample_rate == 0 {
+                        bail!("Microphone '{device_name}' reported an invalid 0 Hz sample rate");
+                    }
 
                     let mut tracker = VadAutoStopTracker::new(sample_rate, worker_vad.clone());
                     let cb_state = Arc::clone(&thread_state);
@@ -926,5 +932,27 @@ mod tests {
         let (trimmed_boosted, detected_boosted) = trim_silence_vad(&boosted_audio, &vad);
         assert!(detected_boosted);
         assert!(!trimmed_boosted.samples.is_empty());
+    }
+
+    #[test]
+    fn missing_microphone_and_invalid_vad_config_return_clean_errors() {
+        let missing_monitor = MicMonitorHandle::start(
+            Some("__kotodama_nonexistent_device__"),
+            0.025,
+            1.0,
+        );
+        assert!(missing_monitor.is_err());
+
+        let missing_recording = RecordingSession::start(
+            Some("__kotodama_nonexistent_device__"),
+            VadConfig::default(),
+        );
+        assert!(missing_recording.is_err());
+
+        let bad_vad = VadConfig {
+            rms_threshold: 0.0,
+            ..VadConfig::default()
+        };
+        assert!(RecordingSession::start(None, bad_vad).is_err());
     }
 }
