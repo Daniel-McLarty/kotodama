@@ -65,6 +65,7 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
     - **Windows:** `.msi` / NSIS `.exe` installer and `.zip` archive (`x86_64-pc-windows-msvc`).
     - **macOS:** `.dmg` application bundle (`aarch64-apple-darwin` and `x86_64-apple-darwin`).
     - Auto-populate release notes from `CHANGELOG.md` and generate SHA256 checksums (`SHA256SUMS.txt`).
+    - Make sure to use an optimized release profile for all executible builds.
   - **App Icon & Cross-Platform Asset Pipeline:**
     - Design a clean vector master icon at `assets/icon.svg` matching Kotodama's warm palette (coral/sage/cream acoustic wave + pitch-accent motif) and render multi-resolution PNGs (`16x16` through `512x512`), `assets/icon.ico` (Windows), and `assets/icon.icns` (macOS).
     - Embed the window icon at runtime via `iced::window::icon` and configure `build.rs` (`winres`) plus `cargo-packager` / `.desktop` / `PKGBUILD` metadata so Windows `.exe`/`.msi`, macOS `.app`/`.dmg`, and Linux `.deb`/`.rpm`/`.AppImage`/`makepkg` builds all ship with the icon.
