@@ -10,8 +10,43 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, SupportedStreamConfig};
 
 use crate::models::{
-    CaptureStopReason, DecodedAudio, InputDeviceInfo, MicLevelSnapshot, RecordedTake, VadConfig,
+    CaptureStopReason, DecodedAudio, InputDeviceInfo, MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN,
+    MicLevelSnapshot, RecordedTake, VadConfig,
 };
+
+/// Converts a linear microphone gain multiplier (`0.25..=3.0`) into decibels.
+pub fn gain_to_db(gain: f32) -> f32 {
+    let clamped = if gain.is_finite() {
+        gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
+    } else {
+        1.0
+    };
+    20.0 * clamped.max(1e-6).log10()
+}
+
+/// Scales mono PCM `samples` in place by clamped `gain`, sanitizing non-finite values and clamping to `[-1.0, 1.0]`.
+pub fn apply_input_gain_in_place(samples: &mut [f32], gain: f32) {
+    let safe_gain = if gain.is_finite() {
+        gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
+    } else {
+        1.0
+    };
+    for sample in samples {
+        if sample.is_finite() {
+            *sample = (*sample * safe_gain).clamp(-1.0, 1.0);
+        } else {
+            *sample = 0.0;
+        }
+    }
+}
+
+/// Returns a copy of `samples` scaled by `gain` and clamped to `[-1.0, 1.0]`.
+#[allow(dead_code)]
+pub fn apply_input_gain(samples: &[f32], gain: f32) -> Vec<f32> {
+    let mut scaled = samples.to_vec();
+    apply_input_gain_in_place(&mut scaled, gain);
+    scaled
+}
 
 /// Computes root-mean-square amplitude and peak absolute sample level for `samples`.
 pub fn compute_rms_and_peak(samples: &[f32]) -> (f32, f32) {
@@ -220,6 +255,7 @@ impl VadAutoStopTracker {
 struct MonitorSharedState {
     latest_snapshot: MicLevelSnapshot,
     vad_threshold: f32,
+    input_gain: f32,
     stream_error: Option<String>,
 }
 
@@ -234,11 +270,21 @@ pub struct MicMonitorHandle {
 
 impl MicMonitorHandle {
     /// Opens the selected (or default) microphone input stream and begins monitoring RMS/peak levels.
-    pub fn start(preferred_device: Option<&str>, vad_threshold: f32) -> Result<Self> {
+    pub fn start(
+        preferred_device: Option<&str>,
+        vad_threshold: f32,
+        input_gain: f32,
+    ) -> Result<Self> {
         let preferred = preferred_device.map(str::to_string);
+        let safe_gain = if input_gain.is_finite() {
+            input_gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
+        } else {
+            1.0
+        };
         let state = Arc::new(Mutex::new(MonitorSharedState {
             latest_snapshot: MicLevelSnapshot::default(),
             vad_threshold,
+            input_gain: safe_gain,
             stream_error: None,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -259,14 +305,19 @@ impl MicMonitorHandle {
 
                     let cb_state = Arc::clone(&thread_state);
                     let err_state = Arc::clone(&thread_state);
+                    let mut gained_scratch = Vec::<f32>::with_capacity(2048);
                     let stream = build_mono_input_stream_with_err(
                         &device,
                         &supported,
                         move |mono_chunk| {
                             if let Ok(mut guard) = cb_state.lock() {
                                 let threshold = guard.vad_threshold;
+                                let gain = guard.input_gain;
+                                gained_scratch.clear();
+                                gained_scratch.extend_from_slice(mono_chunk);
+                                apply_input_gain_in_place(&mut gained_scratch, gain);
                                 guard.latest_snapshot =
-                                    MicLevelSnapshot::from_samples(mono_chunk, threshold);
+                                    MicLevelSnapshot::from_samples(&gained_scratch, threshold);
                             }
                         },
                         move |err_msg| {
@@ -332,6 +383,18 @@ impl MicMonitorHandle {
     pub fn set_vad_threshold(&self, threshold: f32) {
         if let Ok(mut guard) = self.state.lock() {
             guard.vad_threshold = threshold;
+        }
+    }
+
+    /// Updates the software microphone input gain multiplier applied during live monitoring.
+    pub fn set_input_gain(&self, gain: f32) {
+        let safe_gain = if gain.is_finite() {
+            gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
+        } else {
+            1.0
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.input_gain = safe_gain;
         }
     }
 
@@ -422,6 +485,8 @@ impl RecordingSession {
                     let err_state = Arc::clone(&thread_state);
                     let err_stop = Arc::clone(&thread_stop);
                     let err_finished = Arc::clone(&thread_finished);
+                    let input_gain = worker_vad.input_gain;
+                    let mut gained_scratch = Vec::<f32>::with_capacity(2048);
 
                     let stream = build_mono_input_stream_with_err(
                         &device,
@@ -430,11 +495,17 @@ impl RecordingSession {
                             if cb_stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            let snapshot =
-                                MicLevelSnapshot::from_samples(mono_chunk, worker_vad.rms_threshold);
-                            let maybe_stop = tracker.push_samples(mono_chunk);
+                            gained_scratch.clear();
+                            gained_scratch.extend_from_slice(mono_chunk);
+                            apply_input_gain_in_place(&mut gained_scratch, input_gain);
+
+                            let snapshot = MicLevelSnapshot::from_samples(
+                                &gained_scratch,
+                                worker_vad.rms_threshold,
+                            );
+                            let maybe_stop = tracker.push_samples(&gained_scratch);
                             if let Ok(mut guard) = cb_state.lock() {
-                                guard.samples.extend_from_slice(mono_chunk);
+                                guard.samples.extend_from_slice(&gained_scratch);
                                 guard.latest_snapshot = snapshot;
                                 if let Some(reason) = maybe_stop {
                                     guard.stop_reason = Some(reason);
@@ -772,6 +843,7 @@ mod tests {
             padding_ms: 20,
             auto_stop: true,
             max_duration_ms: 2000,
+            ..VadConfig::default()
         };
         let mut tracker = VadAutoStopTracker::new(sample_rate, config);
 
@@ -800,6 +872,7 @@ mod tests {
             padding_ms: 20,
             auto_stop: false,
             max_duration_ms: 500,
+            ..VadConfig::default()
         };
         let mut tracker = VadAutoStopTracker::new(sample_rate, config);
 
@@ -809,5 +882,49 @@ mod tests {
             tracker.push_samples(&[0.0; 140]),
             Some(CaptureStopReason::MaxDurationReached)
         );
+    }
+
+    #[test]
+    fn input_gain_scales_clamps_and_raises_quiet_signal_above_vad() {
+        assert!((gain_to_db(1.0) - 0.0).abs() < 1e-5);
+        assert!((gain_to_db(2.0) - 6.0206).abs() < 1e-3);
+        assert!((gain_to_db(0.5) - (-6.0206)).abs() < 1e-3);
+
+        let scaled = apply_input_gain(&[0.2, -0.5, 0.8, f32::NAN], 2.0);
+        assert!((scaled[0] - 0.4).abs() < 1e-6);
+        assert!((scaled[1] - (-1.0)).abs() < 1e-6);
+        assert!((scaled[2] - 1.0).abs() < 1e-6);
+        assert_eq!(scaled[3], 0.0);
+
+        let attenuated = apply_input_gain(&[0.8, -0.8], 0.1);
+        assert!((attenuated[0] - 0.2).abs() < 1e-6);
+        assert!((attenuated[1] - (-0.2)).abs() < 1e-6);
+
+        let quiet_sine = sine_samples(16_000, 120, 200.0, 0.02);
+        let vad = VadConfig {
+            rms_threshold: 0.03,
+            input_gain: 3.0,
+            ..VadConfig::default()
+        };
+        let raw_audio = DecodedAudio {
+            samples: quiet_sine.clone(),
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let (_, detected_unity) = trim_silence_vad(&raw_audio, &VadConfig {
+            rms_threshold: 0.03,
+            input_gain: 1.0,
+            ..VadConfig::default()
+        });
+        assert!(!detected_unity);
+
+        let boosted_audio = DecodedAudio {
+            samples: apply_input_gain(&quiet_sine, vad.input_gain),
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let (trimmed_boosted, detected_boosted) = trim_silence_vad(&boosted_audio, &vad);
+        assert!(detected_boosted);
+        assert!(!trimmed_boosted.samples.is_empty());
     }
 }

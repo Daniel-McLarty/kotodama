@@ -768,6 +768,7 @@ impl KotodamaApp {
                     match MicMonitorHandle::start(
                         self.settings.preferred_input_device.as_deref(),
                         self.settings.vad_rms_threshold,
+                        self.settings.mic_input_gain,
                     ) {
                         Ok(handle) => {
                             self.mic_monitor = Some(handle);
@@ -805,6 +806,7 @@ impl KotodamaApp {
                     match MicMonitorHandle::start(
                         self.settings.preferred_input_device.as_deref(),
                         self.settings.vad_rms_threshold,
+                        self.settings.mic_input_gain,
                     ) {
                         Ok(handle) => {
                             self.mic_level = handle.snapshot();

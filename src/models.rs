@@ -1259,6 +1259,9 @@ pub struct InputDeviceInfo {
 pub struct VadConfig {
     /// Minimum frame RMS amplitude required to classify a frame as speech.
     pub rms_threshold: f32,
+    /// Software microphone input gain multiplier applied before VAD and scoring (`0.25..=3.0`).
+    #[serde(default = "default_mic_input_gain")]
+    pub input_gain: f32,
     /// Duration of trailing silence in milliseconds before auto-stopping capture.
     pub trailing_silence_ms: u64,
     /// Analysis frame window duration in milliseconds.
@@ -1275,6 +1278,7 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             rms_threshold: 0.025,
+            input_gain: DEFAULT_MIC_INPUT_GAIN,
             trailing_silence_ms: 1000,
             frame_ms: 20,
             padding_ms: 60,
@@ -1290,6 +1294,13 @@ impl VadConfig {
         if !self.rms_threshold.is_finite() || self.rms_threshold <= 0.0 || self.rms_threshold > 1.0 {
             bail!("VAD RMS threshold must be finite and within (0.0, 1.0]");
         }
+        if !self.input_gain.is_finite()
+            || !(MIN_MIC_INPUT_GAIN..=MAX_MIC_INPUT_GAIN).contains(&self.input_gain)
+        {
+            bail!(
+                "Microphone input gain must be finite and within {MIN_MIC_INPUT_GAIN}..={MAX_MIC_INPUT_GAIN}"
+            );
+        }
         if self.frame_ms == 0 {
             bail!("VAD frame duration must be at least 1 ms");
         }
@@ -1303,6 +1314,9 @@ impl VadConfig {
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self {
             rms_threshold: settings.vad_rms_threshold.clamp(0.005, 0.25),
+            input_gain: settings
+                .mic_input_gain
+                .clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN),
             trailing_silence_ms: settings.vad_silence_ms.max(200),
             auto_stop: settings.auto_stop_vad,
             ..Self::default()
@@ -2482,17 +2496,30 @@ mod tests {
         vad.validate()?;
         vad.rms_threshold = 0.0;
         assert!(vad.validate().is_err());
+        vad.rms_threshold = 0.025;
+        vad.input_gain = 0.1;
+        assert!(vad.validate().is_err());
+        vad.input_gain = 4.0;
+        assert!(vad.validate().is_err());
 
         let settings = AppSettings {
             vad_rms_threshold: 0.06,
+            mic_input_gain: 2.5,
             vad_silence_ms: 800,
             auto_stop_vad: false,
             ..AppSettings::default()
         };
         let from_settings = VadConfig::from_settings(&settings);
         assert!((from_settings.rms_threshold - 0.06).abs() < 1e-6);
+        assert!((from_settings.input_gain - 2.5).abs() < 1e-6);
         assert_eq!(from_settings.trailing_silence_ms, 800);
         assert!(!from_settings.auto_stop);
+
+        let clamped_gain = VadConfig::from_settings(&AppSettings {
+            mic_input_gain: 12.0,
+            ..AppSettings::default()
+        });
+        assert!((clamped_gain.input_gain - MAX_MIC_INPUT_GAIN).abs() < 1e-6);
 
         let mut pitch_cfg = PitchExtractionConfig::default();
         pitch_cfg.validate()?;
