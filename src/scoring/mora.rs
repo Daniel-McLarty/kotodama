@@ -6,9 +6,18 @@ use anyhow::{Result, bail};
 
 use crate::audio::capture::compute_rms_and_peak;
 use crate::models::{
-    KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule, MoraEvaluation,
-    MoraScoreRequest, PhoneticRealization,
+    CtcLogitsMatrix, KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule,
+    MoraEvaluation, MoraScoreRequest, PhoneticRealization,
 };
+
+/// Acoustic phoneme recognition backend producing frame-level CTC logits for Japanese speech.
+pub trait PhonemeCtcBackend: Send + Sync {
+    /// Returns a human-readable identifier for this phoneme CTC backend.
+    fn name(&self) -> &'static str;
+
+    /// Runs CTC inference over 16 kHz mono audio samples (`[-1.0, 1.0]`) and returns frame logits.
+    fn infer_logits(&self, mono_16khz: &[f32]) -> Result<CtcLogitsMatrix>;
+}
 
 /// Pluggable boundary for Japanese mora pronunciation classifiers (heuristic or ONNX).
 #[allow(dead_code)]
