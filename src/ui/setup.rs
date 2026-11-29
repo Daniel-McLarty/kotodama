@@ -113,6 +113,7 @@ impl Default for SetupState {
                 word_field: String::new(),
                 kana_field: String::new(),
                 sentence_field: None,
+                sentence_kana_field: None,
                 word_audio_field: String::new(),
                 sentence_audio_field: None,
             },
@@ -142,11 +143,26 @@ impl SetupState {
             } => {
                 self.source_mode = SetupSourceMode::LocalCollection;
                 self.collection_path_input = collection_path.display().to_string();
-                self.media_dir_input = media_dir.display().to_string();
+                let resolved_media = if media_dir.as_os_str().is_empty()
+                    && !collection_path.as_os_str().is_empty()
+                {
+                    reader::infer_media_dir(collection_path)
+                } else {
+                    media_dir.clone()
+                };
+                self.media_dir_input = resolved_media.display().to_string();
             }
-            DeckSource::AnkiConnect { endpoint_url } => {
+            DeckSource::AnkiConnect {
+                endpoint_url,
+                media_dir,
+            } => {
                 self.source_mode = SetupSourceMode::AnkiConnect;
                 self.ankiconnect_url_input = endpoint_url.clone();
+                if let Some(dir) = media_dir
+                    && !dir.as_os_str().is_empty()
+                {
+                    self.media_dir_input = dir.display().to_string();
+                }
             }
         }
 
@@ -182,6 +198,7 @@ impl SetupState {
                 }
                 Ok(DeckSource::AnkiConnect {
                     endpoint_url: url.to_string(),
+                    media_dir: self.effective_media_dir(),
                 })
             }
         }
@@ -293,6 +310,7 @@ impl SetupState {
             Some(mapping.word_field.as_str()),
             Some(mapping.kana_field.as_str()),
             mapping.sentence_field.as_deref(),
+            mapping.sentence_kana_field.as_deref(),
             Some(mapping.word_audio_field.as_str()),
             mapping.sentence_audio_field.as_deref(),
         ]
@@ -686,11 +704,32 @@ fn render_source_card<'a>(
             .spacing(10)
             .align_y(Alignment::Center);
 
+            let media_row = row![
+                text_input(
+                    "Path to collection.media folder (auto-detected on connect)...",
+                    &state.media_dir_input,
+                )
+                .on_input(Message::MediaDirChanged)
+                .padding([10, 12])
+                .style(theme::text_input_style)
+                .width(Length::Fill),
+                button(text("Browse Folder...").size(13))
+                    .padding([10, 16])
+                    .style(theme::secondary_button_style)
+                    .on_press_maybe((!state.is_busy).then_some(Message::BrowseMediaDir)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
             column![
                 text("Ensure Anki is running locally with the AnkiConnect add-on enabled.")
                     .size(13)
                     .color(colors.text_muted),
                 url_row,
+                text("collection.media directory (auto-discovered via AnkiConnect or chosen manually)")
+                    .size(13)
+                    .color(colors.text_muted),
+                media_row,
             ]
             .spacing(10)
             .into()
@@ -790,6 +829,13 @@ fn render_field_mapper_card<'a>(
             .clone()
             .unwrap_or_else(|| NONE_FIELD_OPTION.to_string()),
     );
+    let selected_sentence_kana = Some(
+        state
+            .draft_mapping
+            .sentence_kana_field
+            .clone()
+            .unwrap_or_else(|| NONE_FIELD_OPTION.to_string()),
+    );
     let selected_word_audio = (!state.draft_mapping.word_audio_field.is_empty())
         .then_some(state.draft_mapping.word_audio_field.clone());
     let selected_sentence_audio = Some(
@@ -841,6 +887,14 @@ fn render_field_mapper_card<'a>(
                 selected_sentence,
                 NONE_FIELD_OPTION,
                 Message::MapSentenceField,
+                colors,
+            ),
+            field_picker_row(
+                "Sentence Kana / Furigana (Optional)",
+                optional_fields.clone(),
+                selected_sentence_kana,
+                NONE_FIELD_OPTION,
+                Message::MapSentenceKanaField,
                 colors,
             ),
             field_picker_row(
@@ -998,6 +1052,16 @@ fn render_preview_card<'a>(
             "Example Sentence",
             sentence.clone(),
             15,
+            colors,
+        ));
+    }
+    if let Some(sentence_kana) = &card.sentence_kana
+        && card.sentence.as_deref() != Some(sentence_kana.as_str())
+    {
+        preview_body = preview_body.push(preview_kv(
+            "Sentence Kana (Mora Target)",
+            sentence_kana.clone(),
+            14,
             colors,
         ));
     }

@@ -365,6 +365,63 @@ pub fn secondary_button_style(theme: &Theme, status: button::Status) -> button::
     }
 }
 
+/// Solid crimson danger button style for verified destructive actions such as progress reset.
+pub fn danger_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = tokens_for_theme(theme);
+    let background = match status {
+        button::Status::Active => colors.danger,
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgba(
+            colors.danger.r,
+            colors.danger.g,
+            colors.danger.b,
+            0.88,
+        ),
+        button::Status::Disabled => colors.border,
+    };
+    let text_color = match status {
+        button::Status::Disabled => colors.text_muted,
+        _ => colors.primary_button_text,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: Border {
+            color: if matches!(status, button::Status::Disabled) {
+                colors.border
+            } else {
+                colors.danger
+            },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Subtle borderless link-button style for version badges and external repository links.
+pub fn subtle_link_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = tokens_for_theme(theme);
+    let background = match status {
+        button::Status::Hovered => Some(colors.coral_soft.into()),
+        button::Status::Pressed => Some(colors.card_muted.into()),
+        _ => None,
+    };
+    let text_color = match status {
+        button::Status::Hovered | button::Status::Pressed => colors.coral_text,
+        _ => colors.text_muted,
+    };
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 /// Returns a rounded pill button style closure for mode and option selectors.
 pub fn pill_button_style(is_selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
@@ -789,6 +846,19 @@ mod tests {
             assert_eq!(dialog.background, Some(colors.canvas_bg.into()));
             assert_eq!(dialog.border.color, colors.border);
             assert!(modal_backdrop_style(&theme).background.is_some());
+
+            let danger_active = danger_button_style(&theme, button::Status::Active);
+            assert_eq!(danger_active.background, Some(colors.danger.into()));
+            assert_eq!(danger_active.text_color, colors.primary_button_text);
+            let danger_disabled = danger_button_style(&theme, button::Status::Disabled);
+            assert_eq!(danger_disabled.text_color, colors.text_muted);
+
+            let link_rest = subtle_link_button_style(&theme, button::Status::Active);
+            assert_eq!(link_rest.background, None);
+            assert_eq!(link_rest.text_color, colors.text_muted);
+            let link_hover = subtle_link_button_style(&theme, button::Status::Hovered);
+            assert_eq!(link_hover.background, Some(colors.coral_soft.into()));
+            assert_eq!(link_hover.text_color, colors.coral_text);
         }
     }
 }

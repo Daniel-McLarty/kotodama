@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use chrono::{Local, Utc};
 use iced::alignment::Vertical;
 use iced::widget::text::Alignment as TextAlignment;
@@ -176,6 +180,34 @@ pub fn select_x_tick_indices(count: usize) -> Vec<usize> {
     }
 }
 
+/// Cached GPU geometry state for [`TrendChartProgram`].
+#[derive(Default)]
+pub struct TrendCanvasState {
+    cache: canvas::Cache,
+    last_key: Cell<u64>,
+}
+
+fn trend_chart_cache_key(
+    resolved_theme: ResolvedTheme,
+    y_max: f32,
+    accent: Color,
+    points: &[(String, f32)],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    resolved_theme.hash(&mut hasher);
+    y_max.to_bits().hash(&mut hasher);
+    accent.r.to_bits().hash(&mut hasher);
+    accent.g.to_bits().hash(&mut hasher);
+    accent.b.to_bits().hash(&mut hasher);
+    accent.a.to_bits().hash(&mut hasher);
+    points.len().hash(&mut hasher);
+    for (label, value) in points {
+        label.hash(&mut hasher);
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Iced `Canvas` program rendering a smooth line/area trend chart with percentage gridlines.
 pub struct TrendChartProgram {
     /// Chronological `(label, percentage)` data points to plot.
@@ -191,193 +223,209 @@ pub struct TrendChartProgram {
 }
 
 impl canvas::Program<Message> for TrendChartProgram {
-    type State = ();
+    type State = TrendCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let colors = theme::tokens(self.resolved_theme);
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let width = bounds.width.max(1.0);
-        let height = bounds.height.max(1.0);
-
-        let bg = canvas::Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(width, height),
-            12.0.into(),
+        let key = trend_chart_cache_key(
+            self.resolved_theme,
+            self.y_max,
+            self.accent,
+            &self.points,
         );
-        frame.fill(&bg, colors.card_muted);
-        frame.stroke(
-            &bg,
-            canvas::Stroke::default()
-                .with_color(colors.border)
-                .with_width(1.0),
-        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
 
-        let left_pad = 44.0_f32;
-        let right_pad = 16.0_f32;
-        let top_pad = 14.0_f32;
-        let bottom_pad = 28.0_f32;
-        let plot = Rectangle {
-            x: left_pad,
-            y: top_pad,
-            width: (width - left_pad - right_pad).max(1.0),
-            height: (height - top_pad - bottom_pad).max(1.0),
-        };
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            let colors = theme::tokens(self.resolved_theme);
+            let width = bounds.width.max(1.0);
+            let height = bounds.height.max(1.0);
 
-        let y_max = self.y_max.max(1.0);
-        for i in 0..=4 {
-            let frac = i as f32 / 4.0;
-            let val = y_max * frac;
-            let y = plot.y + plot.height * (1.0 - frac);
-            let grid_line =
-                canvas::Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y));
-            let line_color = if i == 0 {
-                Color::from_rgba(
-                    colors.text_muted.r,
-                    colors.text_muted.g,
-                    colors.text_muted.b,
-                    0.45,
-                )
-            } else {
-                Color::from_rgba(colors.border.r, colors.border.g, colors.border.b, 0.85)
-            };
+            let bg = canvas::Path::rounded_rectangle(
+                Point::ORIGIN,
+                Size::new(width, height),
+                12.0.into(),
+            );
+            frame.fill(&bg, colors.card_muted);
             frame.stroke(
-                &grid_line,
+                &bg,
                 canvas::Stroke::default()
-                    .with_color(line_color)
+                    .with_color(colors.border)
                     .with_width(1.0),
             );
-            frame.fill_text(canvas::Text {
-                content: format!("{val:.0}%"),
-                position: Point::new(left_pad - 8.0, y),
-                color: colors.text_muted,
-                size: Pixels(11.0),
-                align_x: TextAlignment::Right,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-        }
 
-        if self.points.is_empty() {
-            frame.fill_text(canvas::Text {
-                content: self.empty_message.to_string(),
-                position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
-                color: colors.text_muted,
-                size: Pixels(13.0),
-                align_x: TextAlignment::Center,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            return vec![frame.into_geometry()];
-        }
-
-        let values: Vec<f32> = self.points.iter().map(|(_, v)| *v).collect();
-        let coords = map_trend_points(&values, plot, 0.0, y_max);
-
-        for idx in select_x_tick_indices(self.points.len()) {
-            let align_x = if coords.len() == 1 {
-                TextAlignment::Center
-            } else if idx == 0 {
-                TextAlignment::Left
-            } else if idx + 1 == coords.len() {
-                TextAlignment::Right
-            } else {
-                TextAlignment::Center
+            let left_pad = 44.0_f32;
+            let right_pad = 16.0_f32;
+            let top_pad = 14.0_f32;
+            let bottom_pad = 28.0_f32;
+            let plot = Rectangle {
+                x: left_pad,
+                y: top_pad,
+                width: (width - left_pad - right_pad).max(1.0),
+                height: (height - top_pad - bottom_pad).max(1.0),
             };
-            frame.fill_text(canvas::Text {
-                content: self.points[idx].0.clone(),
-                position: Point::new(coords[idx].x, plot.y + plot.height + 14.0),
-                color: colors.text_muted,
-                size: Pixels(11.0),
-                align_x,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-        }
 
-        if coords.len() == 1 {
-            let pt = coords[0];
-            let guide = canvas::Path::line(
-                Point::new(plot.x, pt.y),
-                Point::new(plot.x + plot.width, pt.y),
-            );
-            frame.stroke(
-                &guide,
-                canvas::Stroke::default()
-                    .with_color(Color::from_rgba(
-                        self.accent.r,
-                        self.accent.g,
-                        self.accent.b,
+            let y_max = self.y_max.max(1.0);
+            for i in 0..=4 {
+                let frac = i as f32 / 4.0;
+                let val = y_max * frac;
+                let y = plot.y + plot.height * (1.0 - frac);
+                let grid_line = canvas::Path::line(
+                    Point::new(plot.x, y),
+                    Point::new(plot.x + plot.width, y),
+                );
+                let line_color = if i == 0 {
+                    Color::from_rgba(
+                        colors.text_muted.r,
+                        colors.text_muted.g,
+                        colors.text_muted.b,
                         0.45,
-                    ))
-                    .with_width(1.5),
-            );
-            let dot = canvas::Path::circle(pt, 4.5);
-            frame.fill(&dot, self.accent);
-
-            let label_y = if pt.y > plot.y + 18.0 {
-                pt.y - 12.0
-            } else {
-                pt.y + 12.0
-            };
-            frame.fill_text(canvas::Text {
-                content: format!("{:.1}%", self.points[0].1),
-                position: Point::new(pt.x, label_y),
-                color: self.accent,
-                size: Pixels(12.0),
-                align_x: TextAlignment::Center,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            return vec![frame.into_geometry()];
-        }
-
-        let baseline_y = plot.y + plot.height;
-        let area = canvas::Path::new(|builder| {
-            builder.move_to(Point::new(coords[0].x, baseline_y));
-            for &pt in &coords {
-                builder.line_to(pt);
+                    )
+                } else {
+                    Color::from_rgba(colors.border.r, colors.border.g, colors.border.b, 0.85)
+                };
+                frame.stroke(
+                    &grid_line,
+                    canvas::Stroke::default()
+                        .with_color(line_color)
+                        .with_width(1.0),
+                );
+                frame.fill_text(canvas::Text {
+                    content: format!("{val:.0}%"),
+                    position: Point::new(left_pad - 8.0, y),
+                    color: colors.text_muted,
+                    size: Pixels(11.0),
+                    align_x: TextAlignment::Right,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
             }
-            if let Some(&last) = coords.last() {
-                builder.line_to(Point::new(last.x, baseline_y));
-            }
-            builder.close();
-        });
-        frame.fill(
-            &area,
-            Color::from_rgba(self.accent.r, self.accent.g, self.accent.b, 0.16),
-        );
 
-        let line = canvas::Path::new(|builder| {
-            builder.move_to(coords[0]);
-            for &pt in &coords[1..] {
-                builder.line_to(pt);
+            if self.points.is_empty() {
+                frame.fill_text(canvas::Text {
+                    content: self.empty_message.to_string(),
+                    position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+                    color: colors.text_muted,
+                    size: Pixels(13.0),
+                    align_x: TextAlignment::Center,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+                return;
             }
-        });
-        frame.stroke(
-            &line,
-            canvas::Stroke::default()
-                .with_color(self.accent)
-                .with_width(2.5)
-                .with_line_cap(canvas::LineCap::Round)
-                .with_line_join(canvas::LineJoin::Round),
-        );
 
-        let stride = if coords.len() > 30 { 2 } else { 1 };
-        for (idx, &pt) in coords.iter().enumerate() {
-            if idx % stride == 0 || idx + 1 == coords.len() {
-                let dot = canvas::Path::circle(pt, 3.0);
+            let values: Vec<f32> = self.points.iter().map(|(_, v)| *v).collect();
+            let coords = map_trend_points(&values, plot, 0.0, y_max);
+
+            for idx in select_x_tick_indices(self.points.len()) {
+                let align_x = if coords.len() == 1 {
+                    TextAlignment::Center
+                } else if idx == 0 {
+                    TextAlignment::Left
+                } else if idx + 1 == coords.len() {
+                    TextAlignment::Right
+                } else {
+                    TextAlignment::Center
+                };
+                frame.fill_text(canvas::Text {
+                    content: self.points[idx].0.clone(),
+                    position: Point::new(coords[idx].x, plot.y + plot.height + 14.0),
+                    color: colors.text_muted,
+                    size: Pixels(11.0),
+                    align_x,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+
+            if coords.len() == 1 {
+                let pt = coords[0];
+                let guide = canvas::Path::line(
+                    Point::new(plot.x, pt.y),
+                    Point::new(plot.x + plot.width, pt.y),
+                );
+                frame.stroke(
+                    &guide,
+                    canvas::Stroke::default()
+                        .with_color(Color::from_rgba(
+                            self.accent.r,
+                            self.accent.g,
+                            self.accent.b,
+                            0.45,
+                        ))
+                        .with_width(1.5),
+                );
+                let dot = canvas::Path::circle(pt, 4.5);
                 frame.fill(&dot, self.accent);
-            }
-        }
 
-        vec![frame.into_geometry()]
+                let label_y = if pt.y > plot.y + 18.0 {
+                    pt.y - 12.0
+                } else {
+                    pt.y + 12.0
+                };
+                frame.fill_text(canvas::Text {
+                    content: format!("{:.1}%", self.points[0].1),
+                    position: Point::new(pt.x, label_y),
+                    color: self.accent,
+                    size: Pixels(12.0),
+                    align_x: TextAlignment::Center,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+                return;
+            }
+
+            let baseline_y = plot.y + plot.height;
+            let area = canvas::Path::new(|builder| {
+                builder.move_to(Point::new(coords[0].x, baseline_y));
+                for &pt in &coords {
+                    builder.line_to(pt);
+                }
+                if let Some(&last) = coords.last() {
+                    builder.line_to(Point::new(last.x, baseline_y));
+                }
+                builder.close();
+            });
+            frame.fill(
+                &area,
+                Color::from_rgba(self.accent.r, self.accent.g, self.accent.b, 0.16),
+            );
+
+            let line = canvas::Path::new(|builder| {
+                builder.move_to(coords[0]);
+                for &pt in &coords[1..] {
+                    builder.line_to(pt);
+                }
+            });
+            frame.stroke(
+                &line,
+                canvas::Stroke::default()
+                    .with_color(self.accent)
+                    .with_width(2.5)
+                    .with_line_cap(canvas::LineCap::Round)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
+
+            let stride = if coords.len() > 30 { 2 } else { 1 };
+            let dots = canvas::Path::new(|dot_builder| {
+                for (idx, &pt) in coords.iter().enumerate() {
+                    if idx % stride == 0 || idx + 1 == coords.len() {
+                        dot_builder.circle(pt, 3.0);
+                    }
+                }
+            });
+            frame.fill(&dots, self.accent);
+        });
+
+        vec![geometry]
     }
 }
 
@@ -442,14 +490,17 @@ fn render_streak_and_kpis<'a>(
     };
 
     let streak_copy = match (streak.last_practice_date, goal_met) {
-        (_, true) => "Daily pronunciation target reached — great consistency!".to_string(),
+        (_, true) => "Daily pronunciation target reached — wonderful consistency!".to_string(),
         (Some(date), false) => format!(
             "Last practiced on {} · Best streak: {} days · {} total reviews",
             date.format("%Y-%m-%d"),
             streak.longest_streak_days,
             snapshot.total_reviews
         ),
-        (None, false) => "Complete a quick Mora, Pitch, or Shadowing card to light up your streak.".to_string(),
+        (None, false) => {
+            "Ready when you are — practice a Mora, Pitch, or Shadowing card to light up today's streak."
+                .to_string()
+        }
     };
 
     let refresh_label = if state.is_loading {

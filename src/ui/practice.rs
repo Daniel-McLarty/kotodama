@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use iced::alignment::Vertical;
@@ -14,12 +17,14 @@ use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer
 
 use crate::models::{
     AnkiCard, AppSettings, DailyGoal, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
-    MoraAttempt, MoraChipTone, NavTab, PhonemeModelStatus, PlaybackSpeed, PracticeDeckStatus,
-    PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeSessionSummary,
-    PracticeShortcutAction, PracticeTargetClip, RecordedTake, ReferenceContourPreview,
-    ResolvedTheme, ShadowingCountdownState,
+    MoraAttempt, MoraChipTone, MoraTargetResolution, NavTab, PhonemeModelStatus, PlaybackSpeed,
+    PracticeDeckStatus, PracticeEvaluationResult, PracticeMicViewState, PracticeMode,
+    PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
+    ReferenceContourPreview, ResolvedTheme, ShadowingCountdownState,
 };
-use crate::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
+use crate::scoring::mora::{
+    mora_equivalence_rule, resolve_card_mora_target, segment_kana_into_morae,
+};
 use crate::ui::theme::{self, ThemeTokens};
 use crate::ui::{Message, MicMeterProgram};
 
@@ -210,10 +215,16 @@ impl PracticeState {
         self.take_generation = self.take_generation.saturating_add(1);
         self.target_clip = preferred_clip_for_card(self.current_card(), mode);
         self.text_revealed = !blind_mode;
-        self.selected_mora_index = self
-            .current_card()
-            .filter(|card| !segment_kana_into_morae(&card.kana).is_empty())
-            .map(|_| 0);
+        self.selected_mora_index = self.current_card().and_then(|card| {
+            match resolve_card_mora_target(card, self.target_clip) {
+                MoraTargetResolution::Ready { kana, .. }
+                    if !segment_kana_into_morae(&kana).is_empty() =>
+                {
+                    Some(0)
+                }
+                _ => None,
+            }
+        });
         self.awaiting_shadow_countdown = false;
         self.countdown = None;
         self.countdown_started_at = None;
@@ -237,6 +248,16 @@ impl PracticeState {
         self.card_generation = self.card_generation.saturating_add(1);
         self.take_generation = self.take_generation.saturating_add(1);
         self.target_clip = clip;
+        self.selected_mora_index = self.current_card().and_then(|card| {
+            match resolve_card_mora_target(card, clip) {
+                MoraTargetResolution::Ready { kana, .. }
+                    if !segment_kana_into_morae(&kana).is_empty() =>
+                {
+                    Some(0)
+                }
+                _ => None,
+            }
+        });
         self.awaiting_shadow_countdown = false;
         self.countdown = None;
         self.countdown_started_at = None;
@@ -246,6 +267,7 @@ impl PracticeState {
         self.reference_audio_error = None;
         self.is_playing_reference = false;
         self.is_scoring = false;
+        self.last_take = None;
         self.last_evaluation = None;
     }
 
@@ -466,6 +488,31 @@ pub fn map_contour_points(
     segments
 }
 
+/// Cached GPU geometry state for [`PitchContourProgram`].
+#[derive(Default)]
+pub struct PitchCanvasState {
+    cache: canvas::Cache,
+    last_key: Cell<u64>,
+}
+
+fn pitch_contour_cache_key(
+    resolved_theme: ResolvedTheme,
+    reference_semitones: &[Option<f32>],
+    user_semitones: &[Option<f32>],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    resolved_theme.hash(&mut hasher);
+    reference_semitones.len().hash(&mut hasher);
+    for val in reference_semitones {
+        val.map(f32::to_bits).hash(&mut hasher);
+    }
+    user_semitones.len().hash(&mut hasher);
+    for val in user_semitones {
+        val.map(f32::to_bits).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Iced `Canvas` program rendering overlaid normalized reference and user `F0` pitch contours.
 pub struct PitchContourProgram<'a> {
     /// Reference normalized semitone contour (`None` = unvoiced).
@@ -477,112 +524,125 @@ pub struct PitchContourProgram<'a> {
 }
 
 impl canvas::Program<Message> for PitchContourProgram<'_> {
-    type State = ();
+    type State = PitchCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let colors = theme::tokens(self.resolved_theme);
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let width = bounds.width.max(1.0);
-        let height = bounds.height.max(1.0);
-
-        let bg = canvas::Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(width, height),
-            12.0.into(),
+        let key = pitch_contour_cache_key(
+            self.resolved_theme,
+            self.reference_semitones,
+            self.user_semitones,
         );
-        frame.fill(&bg, colors.card_muted);
-        frame.stroke(
-            &bg,
-            canvas::Stroke::default()
-                .with_color(colors.border)
-                .with_width(1.0),
-        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
 
-        let left_pad = 44.0_f32;
-        let right_pad = 16.0_f32;
-        let top_pad = 16.0_f32;
-        let bottom_pad = 16.0_f32;
-        let plot = Rectangle {
-            x: left_pad,
-            y: top_pad,
-            width: (width - left_pad - right_pad).max(1.0),
-            height: (height - top_pad - bottom_pad).max(1.0),
-        };
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            let colors = theme::tokens(self.resolved_theme);
+            let width = bounds.width.max(1.0);
+            let height = bounds.height.max(1.0);
 
-        let (min_st, max_st) =
-            compute_semitone_bounds(self.reference_semitones, self.user_semitones);
-        let span = (max_st - min_st).max(1.0);
-
-        for &tick in &[-12.0_f32, -6.0, -3.0, 0.0, 3.0, 6.0, 12.0] {
-            if tick < min_st - 0.01 || tick > max_st + 0.01 {
-                continue;
-            }
-            let norm_y = ((tick - min_st) / span).clamp(0.0, 1.0);
-            let y = plot.y + plot.height * (1.0 - norm_y);
-            let is_zero = tick.abs() < 0.01;
-            let line_color = if is_zero {
-                Color::from_rgba(
-                    colors.text_muted.r,
-                    colors.text_muted.g,
-                    colors.text_muted.b,
-                    0.50,
-                )
-            } else {
-                Color::from_rgba(colors.border.r, colors.border.g, colors.border.b, 0.85)
-            };
-
-            let grid_line =
-                canvas::Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y));
+            let bg = canvas::Path::rounded_rectangle(
+                Point::ORIGIN,
+                Size::new(width, height),
+                12.0.into(),
+            );
+            frame.fill(&bg, colors.card_muted);
             frame.stroke(
-                &grid_line,
+                &bg,
                 canvas::Stroke::default()
-                    .with_color(line_color)
-                    .with_width(if is_zero { 1.4 } else { 1.0 }),
+                    .with_color(colors.border)
+                    .with_width(1.0),
             );
 
-            let label = if tick > 0.0 {
-                format!("+{tick:.0}st")
-            } else {
-                format!("{tick:.0}st")
+            let left_pad = 44.0_f32;
+            let right_pad = 16.0_f32;
+            let top_pad = 16.0_f32;
+            let bottom_pad = 16.0_f32;
+            let plot = Rectangle {
+                x: left_pad,
+                y: top_pad,
+                width: (width - left_pad - right_pad).max(1.0),
+                height: (height - top_pad - bottom_pad).max(1.0),
             };
-            frame.fill_text(canvas::Text {
-                content: label,
-                position: Point::new(left_pad - 8.0, y),
-                color: colors.text_muted,
-                size: Pixels(11.0),
-                align_x: TextAlignment::Right,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-        }
 
-        let ref_segments = map_contour_points(self.reference_semitones, plot, min_st, max_st);
-        let user_segments = map_contour_points(self.user_semitones, plot, min_st, max_st);
+            let (min_st, max_st) =
+                compute_semitone_bounds(self.reference_semitones, self.user_semitones);
+            let span = (max_st - min_st).max(1.0);
 
-        if ref_segments.is_empty() && user_segments.is_empty() {
-            frame.fill_text(canvas::Text {
-                content: "Play reference or record a take to plot F0 pitch contours".to_string(),
-                position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
-                color: colors.text_muted,
-                size: Pixels(13.0),
-                align_x: TextAlignment::Center,
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            return vec![frame.into_geometry()];
-        }
+            for &tick in &[-12.0_f32, -6.0, -3.0, 0.0, 3.0, 6.0, 12.0] {
+                if tick < min_st - 0.01 || tick > max_st + 0.01 {
+                    continue;
+                }
+                let norm_y = ((tick - min_st) / span).clamp(0.0, 1.0);
+                let y = plot.y + plot.height * (1.0 - norm_y);
+                let is_zero = tick.abs() < 0.01;
+                let line_color = if is_zero {
+                    Color::from_rgba(
+                        colors.text_muted.r,
+                        colors.text_muted.g,
+                        colors.text_muted.b,
+                        0.50,
+                    )
+                } else {
+                    Color::from_rgba(colors.border.r, colors.border.g, colors.border.b, 0.85)
+                };
 
-        draw_contour_segments(&mut frame, &ref_segments, colors.sage, 2.8);
-        draw_contour_segments(&mut frame, &user_segments, colors.coral, 3.2);
+                let grid_line = canvas::Path::line(
+                    Point::new(plot.x, y),
+                    Point::new(plot.x + plot.width, y),
+                );
+                frame.stroke(
+                    &grid_line,
+                    canvas::Stroke::default()
+                        .with_color(line_color)
+                        .with_width(if is_zero { 1.4 } else { 1.0 }),
+                );
 
-        vec![frame.into_geometry()]
+                let label = if tick > 0.0 {
+                    format!("+{tick:.0}st")
+                } else {
+                    format!("{tick:.0}st")
+                };
+                frame.fill_text(canvas::Text {
+                    content: label,
+                    position: Point::new(left_pad - 8.0, y),
+                    color: colors.text_muted,
+                    size: Pixels(11.0),
+                    align_x: TextAlignment::Right,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+
+            let ref_segments = map_contour_points(self.reference_semitones, plot, min_st, max_st);
+            let user_segments = map_contour_points(self.user_semitones, plot, min_st, max_st);
+
+            if ref_segments.is_empty() && user_segments.is_empty() {
+                frame.fill_text(canvas::Text {
+                    content: "Play reference or record a take to plot F0 pitch contours".to_string(),
+                    position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+                    color: colors.text_muted,
+                    size: Pixels(13.0),
+                    align_x: TextAlignment::Center,
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+                return;
+            }
+
+            draw_contour_segments(frame, &ref_segments, colors.sage, 2.8);
+            draw_contour_segments(frame, &user_segments, colors.coral, 3.2);
+        });
+
+        vec![geometry]
     }
 }
 
@@ -592,33 +652,42 @@ fn draw_contour_segments(
     color: Color,
     stroke_width: f32,
 ) {
-    for segment in segments {
-        if segment.len() >= 2 {
-            let path = canvas::Path::new(|builder| {
-                builder.move_to(segment[0]);
-                for &pt in &segment[1..] {
-                    builder.line_to(pt);
-                }
-            });
-            frame.stroke(
-                &path,
-                canvas::Stroke::default()
-                    .with_color(color)
-                    .with_width(stroke_width)
-                    .with_line_cap(canvas::LineCap::Round)
-                    .with_line_join(canvas::LineJoin::Round),
-            );
-        }
+    let dots = canvas::Path::new(|dot_builder| {
+        for segment in segments {
+            if segment.len() >= 2 {
+                let stride = (segment.len() / 240).max(1);
+                let path = canvas::Path::new(|builder| {
+                    builder.move_to(segment[0]);
+                    for (idx, &pt) in segment.iter().enumerate().skip(1) {
+                        if idx % stride == 0 || idx + 1 == segment.len() {
+                            builder.line_to(pt);
+                        }
+                    }
+                });
+                frame.stroke(
+                    &path,
+                    canvas::Stroke::default()
+                        .with_color(color)
+                        .with_width(stroke_width)
+                        .with_line_cap(canvas::LineCap::Round)
+                        .with_line_join(canvas::LineJoin::Round),
+                );
+            }
 
-        let dot_radius = if segment.len() == 1 { 3.5 } else { 2.0 };
-        let stride = if segment.len() > 60 { 2 } else { 1 };
-        for (idx, &pt) in segment.iter().enumerate() {
-            if idx % stride == 0 || idx + 1 == segment.len() {
-                let dot = canvas::Path::circle(pt, dot_radius);
-                frame.fill(&dot, color);
+            let dot_radius = if segment.len() == 1 { 3.5 } else { 2.0 };
+            let dot_stride = if segment.len() > 60 {
+                (segment.len() / 40).max(2)
+            } else {
+                1
+            };
+            for (idx, &pt) in segment.iter().enumerate() {
+                if idx % dot_stride == 0 || idx + 1 == segment.len() {
+                    dot_builder.circle(pt, dot_radius);
+                }
             }
         }
-    }
+    });
+    frame.fill(&dots, color);
 }
 
 /// Renders the pronunciation Practice screen across Lobby, Loading, Active Card, and Session Summary phases.
@@ -791,7 +860,14 @@ fn render_lobby<'a>(
                         text(goal_progress_text).size(13).color(colors.sage),
                     ]
                     .spacing(12),
-                    progress_bar(0.0..=1.0, streak.goal_progress_ratio()),
+                    progress_bar(0.0..=1.0, streak.goal_progress_ratio())
+                        .length(Length::Fill)
+                        .girth(8)
+                        .style(theme::progress_bar_style(if streak.is_daily_goal_met() {
+                            colors.sage
+                        } else {
+                            colors.coral
+                        })),
                 ]
                 .spacing(8),
             )
@@ -947,7 +1023,10 @@ fn render_phoneme_model_banner<'a>(
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
-                        progress_bar(0.0..=1.0, progress.progress_ratio()),
+                        progress_bar(0.0..=1.0, progress.progress_ratio())
+                            .length(Length::Fill)
+                            .girth(8)
+                            .style(theme::progress_bar_style(colors.amber)),
                     ]
                     .spacing(8),
                 )
@@ -1097,8 +1176,17 @@ fn render_session_header<'a>(
             .align_y(Alignment::Center),
             row![
                 text("Daily Goal").size(12).color(colors.text_muted),
-                container(progress_bar(0.0..=1.0, goal_ratio))
-                    .width(Length::Fill),
+                container(
+                    progress_bar(0.0..=1.0, goal_ratio)
+                        .length(Length::Fill)
+                        .girth(8)
+                        .style(theme::progress_bar_style(if goal_ratio >= 1.0 {
+                            colors.sage
+                        } else {
+                            colors.coral
+                        })),
+                )
+                .width(Length::Fill),
                 text(goal_text).size(12).color(colors.sage),
             ]
             .spacing(10)
@@ -1244,122 +1332,179 @@ fn render_mora_panel<'a>(
     card: &'a AnkiCard,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let morae = segment_kana_into_morae(&card.kana);
+    let resolution = resolve_card_mora_target(card, state.target_clip);
     let attempts = state
         .last_evaluation
         .as_ref()
         .and_then(|eval| eval.mora_evaluation.as_ref())
         .map(|m| m.attempts.as_slice());
 
-    let mut content = column![
-        row![
-            text("Mora Purity Breakdown")
-                .size(17)
-                .color(colors.text_primary),
-            space().width(Length::Fill),
-            text(if let Some(eval) = state.last_evaluation.as_ref().and_then(|e| e.mora_evaluation.as_ref()) {
-                format!("Mora Clarity: {:.0}%", eval.mora_accuracy_percent)
-            } else {
-                format!("{} morae · Click a mora to inspect allophone rules", morae.len())
-            })
-            .size(13)
-            .color(colors.sage),
-        ]
-        .align_y(Alignment::Center),
-    ]
-    .spacing(12);
-
-    content = content.push(render_mora_chips_row(
-        &morae,
-        attempts,
-        state.selected_mora_index,
-        colors,
-    ));
-
-    if let Some(selected_idx) = state.selected_mora_index
-        && let Some(kana) = morae.get(selected_idx)
-    {
-        let rule = mora_equivalence_rule(kana);
-        let realization_text = if rule.valid_realizations.is_empty() {
-            "Standard Japanese mora realization.".to_string()
-        } else {
-            rule.valid_realizations
-                .iter()
-                .map(|r| format!("{} ({})", r.ipa, r.label))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-        let devoicing_note = if rule.allows_vowel_devoicing {
-            " · High-vowel devoicing accepted when voiceless consonant holds the mora beat."
-        } else {
-            ""
-        };
-        let equiv_note = if rule.equivalent_kana.len() > 1 {
-            format!(" · Equivalent: {}", rule.equivalent_kana.join(" / "))
-        } else {
-            String::new()
-        };
-
-        content = content.push(
-            container(
-                column![
-                    text(format!("Mora Guide: {kana}{equiv_note}"))
+    match resolution {
+        MoraTargetResolution::MissingSentenceKana { .. } => {
+            let content = column![
+                row![
+                    text("Mora Purity Breakdown")
+                        .size(17)
+                        .color(colors.text_primary),
+                    space().width(Length::Fill),
+                    text("Sentence Reading Needed")
                         .size(13)
-                        .color(colors.coral_text),
-                    text(format!("{realization_text}{devoicing_note}"))
-                        .size(12)
-                        .color(colors.text_muted),
+                        .color(colors.amber),
                 ]
-                .spacing(4),
-            )
-            .width(Length::Fill)
-            .padding(12)
-            .style(theme::muted_card_style),
-        );
-    }
+                .align_y(Alignment::Center),
+                render_missing_sentence_kana_callout(colors),
+            ]
+            .spacing(12);
 
-    if let Some(mora_eval) = state
-        .last_evaluation
-        .as_ref()
-        .and_then(|eval| eval.mora_evaluation.as_ref())
-        && !mora_eval.accepted_allophone_notes.is_empty()
-    {
-        content = content.push(
-            container(
-                text(format!(
-                    "Accepted Japanese realizations: {}",
-                    mora_eval.accepted_allophone_notes.join(" · ")
-                ))
-                .size(12)
-                .color(colors.sage),
-            )
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(theme::muted_card_style),
-        );
-    }
+            container(content)
+                .width(Length::Fill)
+                .padding(18)
+                .style(theme::card_style)
+                .into()
+        }
+        MoraTargetResolution::Ready { kana, is_sentence } => {
+            let morae = segment_kana_into_morae(&kana);
+            let scope_label = if is_sentence { "Sentence" } else { "Word" };
 
-    if let Some(mora_eval) = state
-        .last_evaluation
-        .as_ref()
-        .and_then(|eval| eval.mora_evaluation.as_ref())
-        && !mora_eval.recognized_phonemes.is_empty()
-    {
-        content = content.push(
-            text(format!(
-                "Heard phonemes: {}",
-                mora_eval.recognized_phonemes.join(" ")
-            ))
-            .size(12)
-            .color(colors.text_muted),
-        );
-    }
+            let mut content = column![
+                row![
+                    text("Mora Purity Breakdown")
+                        .size(17)
+                        .color(colors.text_primary),
+                    space().width(Length::Fill),
+                    text(
+                        if let Some(eval) =
+                            state.last_evaluation.as_ref().and_then(|e| e.mora_evaluation.as_ref())
+                        {
+                            format!(
+                                "{scope_label} · Mora Clarity: {:.0}%",
+                                eval.mora_accuracy_percent
+                            )
+                        } else {
+                            format!(
+                                "{scope_label} · {} morae · Click a mora to inspect allophone rules",
+                                morae.len()
+                            )
+                        }
+                    )
+                    .size(13)
+                    .color(colors.sage),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12);
 
-    container(content)
-        .width(Length::Fill)
-        .padding(18)
-        .style(theme::card_style)
-        .into()
+            content = content.push(render_mora_chips_row(
+                &morae,
+                attempts,
+                state.selected_mora_index,
+                colors,
+            ));
+
+            if let Some(selected_idx) = state.selected_mora_index
+                && let Some(kana_chip) = morae.get(selected_idx)
+            {
+                let rule = mora_equivalence_rule(kana_chip);
+                let realization_text = if rule.valid_realizations.is_empty() {
+                    "Standard Japanese mora realization.".to_string()
+                } else {
+                    rule.valid_realizations
+                        .iter()
+                        .map(|r| format!("{} ({})", r.ipa, r.label))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                let devoicing_note = if rule.allows_vowel_devoicing {
+                    " · High-vowel devoicing accepted when voiceless consonant holds the mora beat."
+                } else {
+                    ""
+                };
+                let equiv_note = if rule.equivalent_kana.len() > 1 {
+                    format!(" · Equivalent: {}", rule.equivalent_kana.join(" / "))
+                } else {
+                    String::new()
+                };
+
+                content = content.push(
+                    container(
+                        column![
+                            text(format!("Mora Guide: {kana_chip}{equiv_note}"))
+                                .size(13)
+                                .color(colors.coral_text),
+                            text(format!("{realization_text}{devoicing_note}"))
+                                .size(12)
+                                .color(colors.text_muted),
+                        ]
+                        .spacing(4),
+                    )
+                    .width(Length::Fill)
+                    .padding(12)
+                    .style(theme::muted_card_style),
+                );
+            }
+
+            if let Some(mora_eval) = state
+                .last_evaluation
+                .as_ref()
+                .and_then(|eval| eval.mora_evaluation.as_ref())
+                && !mora_eval.accepted_allophone_notes.is_empty()
+            {
+                content = content.push(
+                    container(
+                        text(format!(
+                            "Accepted Japanese realizations: {}",
+                            mora_eval.accepted_allophone_notes.join(" · ")
+                        ))
+                        .size(12)
+                        .color(colors.sage),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(theme::muted_card_style),
+                );
+            }
+
+            if let Some(mora_eval) = state
+                .last_evaluation
+                .as_ref()
+                .and_then(|eval| eval.mora_evaluation.as_ref())
+                && !mora_eval.recognized_phonemes.is_empty()
+            {
+                content = content.push(
+                    text(format!(
+                        "Heard phonemes: {}",
+                        mora_eval.recognized_phonemes.join(" ")
+                    ))
+                    .size(12)
+                    .color(colors.text_muted),
+                );
+            }
+
+            container(content)
+                .width(Length::Fill)
+                .padding(18)
+                .style(theme::card_style)
+                .into()
+        }
+    }
+}
+
+fn render_missing_sentence_kana_callout<'a>(colors: &'static ThemeTokens) -> Element<'a, Message> {
+    container(
+        column![
+            text("Sentence Kana Reading Needed for Mora Scoring")
+                .size(14)
+                .color(colors.amber),
+            text("This example sentence contains kanji without furigana annotations. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch the clip pill above to Word Audio.")
+                .size(13)
+                .color(colors.text_primary),
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(theme::gigo_banner_style)
+    .into()
 }
 
 fn render_mora_chips_row<'a>(
@@ -1397,7 +1542,7 @@ fn render_mora_chips_row<'a>(
                 .on_press(Message::PracticeSelectMora(idx)),
         );
     }
-    chips.into()
+    chips.wrap().vertical_spacing(8.0).into()
 }
 
 fn render_pitch_panel<'a>(
@@ -1532,7 +1677,10 @@ fn render_shadowing_panel<'a>(
                             )),
                     ]
                     .align_y(Alignment::Center),
-                    progress_bar(0.0..=1.0, cd.beat_progress),
+                    progress_bar(0.0..=1.0, cd.beat_progress)
+                        .length(Length::Fill)
+                        .girth(8)
+                        .style(theme::progress_bar_style(colors.coral)),
                 ]
                 .spacing(8),
             )
@@ -1553,7 +1701,6 @@ fn render_shadowing_panel<'a>(
         );
     }
 
-    let morae = segment_kana_into_morae(&card.kana);
     let attempts = state
         .last_evaluation
         .as_ref()
@@ -1561,34 +1708,78 @@ fn render_shadowing_panel<'a>(
         .map(|m| m.attempts.as_slice());
 
     let pitch_view = render_pitch_panel(state, resolved_theme, colors);
-    let mora_card = container(
-        column![
-            row![
-                text("Shadowing Mora Clarity")
-                    .size(16)
-                    .color(colors.text_primary),
-                space().width(Length::Fill),
-                text(
-                    state
-                        .last_evaluation
-                        .as_ref()
-                        .and_then(|e| e.mora_evaluation.as_ref())
-                        .map_or_else(
-                            || format!("{} morae", morae.len()),
-                            |m| format!("Mora {:.0}% · 50/50 Combined", m.mora_accuracy_percent)
-                        )
-                )
-                .size(13)
-                .color(colors.sage),
+    let mora_card = match resolve_card_mora_target(card, state.target_clip) {
+        MoraTargetResolution::MissingSentenceKana { .. } => container(
+            column![
+                row![
+                    text("Shadowing Mora Clarity")
+                        .size(16)
+                        .color(colors.text_primary),
+                    space().width(Length::Fill),
+                    text("Sentence Reading Needed")
+                        .size(13)
+                        .color(colors.amber),
+                ]
+                .align_y(Alignment::Center),
+                render_missing_sentence_kana_callout(colors),
             ]
-            .align_y(Alignment::Center),
-            render_mora_chips_row(&morae, attempts, state.selected_mora_index, colors),
-        ]
-        .spacing(10),
-    )
-    .width(Length::Fill)
-    .padding(16)
-    .style(theme::card_style);
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::card_style),
+        MoraTargetResolution::Ready { kana, is_sentence } => {
+            let morae = segment_kana_into_morae(&kana);
+            let scope_label = if is_sentence { "Sentence" } else { "Word" };
+            let mut mora_col = column![
+                row![
+                    text("Shadowing Mora Clarity")
+                        .size(16)
+                        .color(colors.text_primary),
+                    space().width(Length::Fill),
+                    text(
+                        state
+                            .last_evaluation
+                            .as_ref()
+                            .and_then(|e| e.mora_evaluation.as_ref())
+                            .map_or_else(
+                                || format!("{scope_label} · {} morae", morae.len()),
+                                |m| format!(
+                                    "{scope_label} · Mora {:.0}% · 50/50 Combined",
+                                    m.mora_accuracy_percent
+                                )
+                            )
+                    )
+                    .size(13)
+                    .color(colors.sage),
+                ]
+                .align_y(Alignment::Center),
+                render_mora_chips_row(&morae, attempts, state.selected_mora_index, colors),
+            ]
+            .spacing(10);
+
+            if let Some(mora_eval) = state
+                .last_evaluation
+                .as_ref()
+                .and_then(|eval| eval.mora_evaluation.as_ref())
+                && !mora_eval.recognized_phonemes.is_empty()
+            {
+                mora_col = mora_col.push(
+                    text(format!(
+                        "Heard phonemes: {}",
+                        mora_eval.recognized_phonemes.join(" ")
+                    ))
+                    .size(12)
+                    .color(colors.text_muted),
+                );
+            }
+
+            container(mora_col)
+                .width(Length::Fill)
+                .padding(16)
+                .style(theme::card_style)
+        }
+    };
 
     column![
         container(controls_col)
@@ -1992,6 +2183,7 @@ mod tests {
             word: "橋".to_string(),
             kana: "はし".to_string(),
             sentence: Some("橋を渡る。".to_string()),
+            sentence_kana: None,
             word_audio: "hashi.mp3".to_string(),
             sentence_audio: sentence_audio.map(str::to_string),
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -2160,5 +2352,44 @@ mod tests {
         state.current_index = 2;
         state.record_committed_card(Some(&eval), false, FsrsRating::Again);
         assert_eq!(state.queue.len(), 3);
+    }
+
+    #[test]
+    fn switching_target_clip_updates_sentence_mora_target_and_clears_stale_take() {
+        let mut state = PracticeState::default();
+        let mut card = sample_card(10, Some("sent.mp3"));
+        card.sentence_kana = Some("はしをわたる。".to_string());
+
+        state.begin_session(
+            vec![card],
+            PracticeMode::MoraPurity,
+            false,
+            false,
+            Some(1),
+        );
+        assert_eq!(state.target_clip, PracticeTargetClip::Word);
+        assert_eq!(state.selected_mora_index, Some(0));
+
+        state.last_take = Some(RecordedTake {
+            raw_audio: DecodedAudio {
+                samples: vec![0.1; 100],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            trimmed_audio: DecodedAudio {
+                samples: vec![0.1; 100],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            peak_level: 0.1,
+            speech_detected: true,
+            stop_reason: crate::models::CaptureStopReason::Manual,
+        });
+
+        state.switch_target_clip(PracticeTargetClip::Sentence);
+        assert_eq!(state.target_clip, PracticeTargetClip::Sentence);
+        assert!(state.last_take.is_none());
+        assert!(state.last_evaluation.is_none());
+        assert_eq!(state.selected_mora_index, Some(0));
     }
 }

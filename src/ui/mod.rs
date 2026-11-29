@@ -9,7 +9,10 @@ pub mod setup;
 /// Warm, playful Light and Dark palettes and Iced widget style helpers.
 pub mod theme;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +22,7 @@ use chrono::{Local, NaiveDate, Utc};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, canvas, column, container, opaque, pick_list, progress_bar, row, scrollable, slider,
-    space, stack, text, toggler,
+    space, stack, text, text_input, toggler,
 };
 use iced::{
     Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
@@ -34,14 +37,15 @@ use crate::models::{
     DEFAULT_MIC_INPUT_GAIN, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
     DecodedAudio, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport, DeckWorkspaceConfig,
     FsrsCardState, FsrsRating, FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder,
-    MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, MicLevelSnapshot, NavTab, PhonemeModelStatus,
-    PitchExtractionConfig, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
-    PracticeMicViewState, PracticeMode, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
-    ReferenceContourPreview, ResolvedTheme, ScoreThresholds, ThemePreference, VadConfig,
+    MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, MicLevelSnapshot, MoraTargetResolution, NavTab,
+    PhonemeModelStatus, PitchExtractionConfig, PlaybackSpeed, PracticeDeckStatus,
+    PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeShortcutAction,
+    PracticeTargetClip, RecordedTake, ReferenceContourPreview, ResolvedTheme, ScoreThresholds,
+    ThemePreference, VadConfig,
 };
 use crate::scoring::fsrs_bridge::FsrsScheduler;
 use crate::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
-use crate::scoring::mora::{MoraScorer, PhonemeCtcMoraScorer};
+use crate::scoring::mora::{self, MoraScorer, PhonemeCtcMoraScorer};
 use crate::scoring::pitch;
 use crate::storage::{self, db::KotodamaDb, export};
 use crate::ui::dashboard::DashboardState;
@@ -51,6 +55,10 @@ use crate::ui::theme::ThemeTokens;
 
 const SAMPLE_PREVIEW_LIMIT: usize = 25;
 const SYSTEM_DEFAULT_MIC_OPTION: &str = "System Default";
+const APP_CREATOR: &str = "Daniel McLarty";
+const APP_LICENSE: &str = "Mozilla Public License 2.0 (MPL-2.0)";
+const GITHUB_RELEASES_URL: &str = "https://github.com/Daniel-McLarty/kotodama/releases";
+const RESET_CONFIRMATION_PHRASE: &str = "RESET";
 
 /// Top-level UI messages handled by [`KotodamaApp`].
 #[derive(Debug, Clone)]
@@ -139,6 +147,8 @@ pub enum Message {
     MapKanaField(String),
     /// Updates the optional Example Sentence field mapping.
     MapSentenceField(String),
+    /// Updates the optional Sentence Kana / Furigana field mapping.
+    MapSentenceKanaField(String),
     /// Updates the Word Audio field mapping.
     MapWordAudioField(String),
     /// Updates the optional Sentence Audio field mapping.
@@ -308,6 +318,24 @@ pub enum Message {
     PhonemeModelDownloadFinished(Result<PhonemeModelStatus, (String, bool)>),
     /// Receives the initialized ONNX Runtime phoneme scorer session.
     PhonemeModelSessionLoaded(Result<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>, String>),
+    /// Opens the About / Info modal dialog.
+    OpenAboutModal,
+    /// Closes the About / Info modal dialog.
+    CloseAboutModal,
+    /// Opens an external URL in the system default web browser.
+    OpenExternalUrl(String),
+    /// Copies the GitHub Releases URL to the system clipboard.
+    CopyReleasesUrl,
+    /// Opens the verified Progress Reset confirmation modal in Settings.
+    OpenResetProgressModal,
+    /// Closes the verified Progress Reset confirmation modal.
+    CloseResetProgressModal,
+    /// Updates the confirmation phrase text input inside the Progress Reset modal.
+    ResetConfirmInputChanged(String),
+    /// Executes the verified full progress reset in local SQLite.
+    ConfirmResetProgress,
+    /// Receives the completion result of resetting all local pronunciation progress.
+    ResetProgressCompleted(Result<DailyStreak, String>),
     /// Dismisses a single toast notification by ID.
     DismissToast(u64),
     /// Clears all currently visible toast notifications.
@@ -319,6 +347,12 @@ pub struct KotodamaApp {
     active_tab: NavTab,
     active_mode: PracticeMode,
     show_setup_modal: bool,
+    show_about_modal: bool,
+    about_link_copied: bool,
+    show_reset_progress_modal: bool,
+    reset_confirm_input: String,
+    is_resetting_progress: bool,
+    last_reset_status: Option<String>,
     is_syncing_deck: bool,
     last_deck_sync_status: Option<String>,
     last_checked_local_date: NaiveDate,
@@ -359,9 +393,15 @@ impl Default for KotodamaApp {
             ..DailyStreak::default()
         };
         Self {
-            active_tab: NavTab::Practice,
+            active_tab: NavTab::Dashboard,
             active_mode: PracticeMode::CombinedShadowing,
             show_setup_modal: true,
+            show_about_modal: false,
+            about_link_copied: false,
+            show_reset_progress_modal: false,
+            reset_confirm_input: String::new(),
+            is_resetting_progress: false,
+            last_reset_status: None,
             is_syncing_deck: false,
             last_deck_sync_status: None,
             last_checked_local_date: Local::now().date_naive(),
@@ -610,12 +650,37 @@ impl KotodamaApp {
 
     /// Creates an application instance bound to explicit config and SQLite database paths for testing.
     #[cfg(test)]
-    fn with_storage_paths(
+    pub(crate) fn with_storage_paths(
         settings_path: PathBuf,
         deck_config_path: PathBuf,
         db_path: PathBuf,
     ) -> Self {
         Self::boot_from_paths(Some(settings_path), Some(deck_config_path), Some(db_path))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_tab_for_test(&self) -> NavTab {
+        self.active_tab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_setup_modal_for_test(&self) -> bool {
+        self.show_setup_modal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deck_workspace_for_test(&self) -> &DeckWorkspaceConfig {
+        &self.deck_workspace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_cards_for_test(&self) -> &[AnkiCard] {
+        &self.loaded_cards
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_media_dir_for_test(&self) -> Option<PathBuf> {
+        self.resolve_active_media_dir()
     }
 
     /// Returns the desktop window title.
@@ -663,7 +728,11 @@ impl KotodamaApp {
             );
         }
 
-        if self.active_tab == NavTab::Practice && !self.show_setup_modal {
+        if self.active_tab == NavTab::Practice
+            && !self.show_setup_modal
+            && !self.show_about_modal
+            && !self.show_reset_progress_modal
+        {
             subs.push(iced::event::listen_with(practice_keyboard_event));
         }
 
@@ -1287,6 +1356,11 @@ impl KotodamaApp {
                 self.setup_state.draft_mapping.sentence_field = normalize_optional_field(field);
                 self.sync_active_mapping_changes();
             }
+            Message::MapSentenceKanaField(field) => {
+                self.setup_state.draft_mapping.sentence_kana_field =
+                    normalize_optional_field(field);
+                self.sync_active_mapping_changes();
+            }
             Message::MapWordAudioField(field) => {
                 self.setup_state.draft_mapping.word_audio_field = field;
                 self.sync_active_mapping_changes();
@@ -1375,8 +1449,12 @@ impl KotodamaApp {
             Message::DeckSyncCompleted(result) => {
                 self.is_syncing_deck = false;
                 match result {
-                    Ok((config, cards, sync_report, discovered_media)) => {
+                    Ok((mut config, cards, sync_report, discovered_media)) => {
                         let audio_report = sync_report.audio_report.clone();
+                        if let Some(dir) = discovered_media {
+                            config.source.set_media_dir(dir.clone());
+                            self.setup_state.media_dir_input = dir.display().to_string();
+                        }
                         self.deck_workspace
                             .saved_mappings
                             .insert(config.deck_name.clone(), config.field_mapping.clone());
@@ -1384,11 +1462,6 @@ impl KotodamaApp {
                         self.loaded_cards = cards;
                         self.setup_state.audio_report = Some(audio_report.clone());
                         self.last_deck_sync_status = Some(sync_report.summary_line());
-                        if self.setup_state.media_dir_input.trim().is_empty()
-                            && let Some(dir) = discovered_media
-                        {
-                            self.setup_state.media_dir_input = dir.display().to_string();
-                        }
                         self.persist_deck_workspace();
 
                         if audio_report.has_issues() {
@@ -1943,6 +2016,114 @@ impl KotodamaApp {
                     }
                 }
             }
+            Message::OpenAboutModal => {
+                self.show_about_modal = true;
+                self.about_link_copied = false;
+            }
+            Message::CloseAboutModal => {
+                self.show_about_modal = false;
+                self.about_link_copied = false;
+            }
+            Message::OpenExternalUrl(url) => {
+                if let Err(err) = open_external_url(&url) {
+                    self.report_warning(
+                        "Could Not Open Browser",
+                        format!("{err:#}"),
+                        Some("Use Copy Releases URL to copy the link to your clipboard.".to_string()),
+                    );
+                }
+            }
+            Message::CopyReleasesUrl => {
+                self.about_link_copied = true;
+                return iced::clipboard::write(GITHUB_RELEASES_URL.to_string());
+            }
+            Message::OpenResetProgressModal => {
+                self.stop_mic_activity();
+                self.stop_practice_audio_and_countdown();
+                self.reset_confirm_input.clear();
+                self.show_reset_progress_modal = true;
+            }
+            Message::CloseResetProgressModal => {
+                if !self.is_resetting_progress {
+                    self.show_reset_progress_modal = false;
+                    self.reset_confirm_input.clear();
+                }
+            }
+            Message::ResetConfirmInputChanged(value) => {
+                self.reset_confirm_input = value;
+            }
+            Message::ConfirmResetProgress => {
+                if self.is_resetting_progress
+                    || !self
+                        .reset_confirm_input
+                        .trim()
+                        .eq_ignore_ascii_case(RESET_CONFIRMATION_PHRASE)
+                {
+                    return Task::none();
+                }
+                let db_path = match self
+                    .db_path
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Local database path is unavailable."))
+                    .or_else(|_| storage::default_database_path())
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.report_error(
+                            "Database Unavailable",
+                            &err,
+                            Some("Ensure your system data directory is writable.".to_string()),
+                        );
+                        return Task::none();
+                    }
+                };
+                let daily_goal = self.settings.daily_goal;
+                self.is_resetting_progress = true;
+                return Task::perform(
+                    run_blocking(move || {
+                        let mut db = KotodamaDb::open(&db_path)?;
+                        db.reset_all_progress(daily_goal)
+                    }),
+                    Message::ResetProgressCompleted,
+                );
+            }
+            Message::ResetProgressCompleted(result) => {
+                self.is_resetting_progress = false;
+                match result {
+                    Ok(fresh_streak) => {
+                        self.streak = fresh_streak.clone();
+                        self.dashboard_state.snapshot = DashboardSnapshot {
+                            streak: fresh_streak,
+                            ..DashboardSnapshot::default()
+                        };
+                        self.dashboard_state.selected_kana = None;
+                        self.dashboard_state.selected_pitch_card_id = None;
+                        self.dashboard_state.has_loaded = true;
+                        self.practice_state.reset_to_lobby();
+                        for card in &mut self.loaded_cards {
+                            card.last_pitch_error_percent = None;
+                        }
+                        self.last_export_status = None;
+                        self.show_reset_progress_modal = false;
+                        self.reset_confirm_input.clear();
+                        self.last_reset_status = Some(
+                            "All pronunciation progress has been reset to a fresh start."
+                                .to_string(),
+                        );
+                    }
+                    Err(err_msg) => {
+                        let err = anyhow::anyhow!(err_msg);
+                        self.report_error(
+                            "Could Not Reset Progress",
+                            &err,
+                            Some(
+                                "Ensure your local Kotodama database is writable and try again."
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
             Message::DismissToast(id) => {
                 self.toasts.retain(|toast| toast.id != id);
             }
@@ -2017,6 +2198,12 @@ impl KotodamaApp {
         let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
         if self.show_setup_modal {
             layers.push(opaque(self.render_setup_modal(resolved_theme, colors)));
+        }
+        if self.show_about_modal {
+            layers.push(opaque(self.render_about_modal(colors)));
+        }
+        if self.show_reset_progress_modal {
+            layers.push(opaque(self.render_reset_progress_modal(colors)));
         }
         if !self.toasts.is_empty() {
             layers.push(self.render_toast_overlay(colors));
@@ -2203,13 +2390,11 @@ impl KotodamaApp {
     }
 
     fn resolve_active_media_dir(&self) -> Option<PathBuf> {
-        if let Some(active) = &self.deck_workspace.active_deck
-            && let crate::models::DeckSource::LocalCollection { media_dir, .. } = &active.source
-            && !media_dir.as_os_str().is_empty()
-        {
-            return Some(media_dir.clone());
-        }
-        self.setup_state.effective_media_dir()
+        self.deck_workspace
+            .active_deck
+            .as_ref()
+            .and_then(DeckConfig::resolved_media_dir)
+            .or_else(|| self.setup_state.effective_media_dir())
     }
 
     fn resolve_practice_card_audio_path(
@@ -2253,6 +2438,7 @@ impl KotodamaApp {
             .map(str::to_string)
             .unwrap_or_default();
         let workspace = self.deck_workspace.clone();
+        let fallback_media_dir = self.setup_state.effective_media_dir();
         let db_path = self
             .db_path
             .clone()
@@ -2282,21 +2468,46 @@ impl KotodamaApp {
                         &deck.deck_name,
                         &deck.field_mapping,
                     )?;
-                    let media_dir = match &deck.source {
-                        crate::models::DeckSource::LocalCollection { media_dir, .. } => {
-                            Some(media_dir.clone())
-                        }
-                        crate::models::DeckSource::AnkiConnect { endpoint_url } => {
-                            reader::inspect_ankiconnect(endpoint_url)
-                                .ok()
-                                .and_then(|(_, dir)| dir)
-                        }
-                    };
+                    let media_dir = deck
+                        .resolved_media_dir()
+                        .filter(|dir| dir.is_dir())
+                        .or_else(|| fallback_media_dir.clone().filter(|dir| dir.is_dir()))
+                        .or_else(|| match &deck.source {
+                            DeckSource::LocalCollection { collection_path, .. } => {
+                                let inferred = reader::infer_media_dir(collection_path);
+                                inferred.is_dir().then_some(inferred)
+                            }
+                            DeckSource::AnkiConnect { endpoint_url, .. } => {
+                                reader::fetch_ankiconnect_media_dir(endpoint_url)
+                                    .ok()
+                                    .flatten()
+                            }
+                        });
                     if let Some(ref dir) = media_dir {
                         fresh_audio_report = validator::validate_deck_cards(&mut cards, dir);
                     }
                     discovered_media = media_dir;
                     imported_fresh = true;
+                } else {
+                    let current_media = active_deck
+                        .as_ref()
+                        .and_then(DeckConfig::resolved_media_dir)
+                        .or(fallback_media_dir);
+                    if !current_media.as_ref().is_some_and(|dir| dir.is_dir())
+                        && let Some(deck) = active_deck.as_ref()
+                    {
+                        discovered_media = match &deck.source {
+                            DeckSource::LocalCollection { collection_path, .. } => {
+                                let inferred = reader::infer_media_dir(collection_path);
+                                inferred.is_dir().then_some(inferred)
+                            }
+                            DeckSource::AnkiConnect { endpoint_url, .. } => {
+                                reader::fetch_ankiconnect_media_dir(endpoint_url)
+                                    .ok()
+                                    .flatten()
+                            }
+                        };
+                    }
                 }
 
                 let active_ids: Vec<i64> = workspace
@@ -2308,7 +2519,11 @@ impl KotodamaApp {
                 if let Some(db_path) = db_path {
                     let mut db = KotodamaDb::open(&db_path)?;
                     if imported_fresh && let Some(deck) = active_deck.as_ref() {
-                        let _ = db.sync_imported_deck(deck, &cards, &fresh_audio_report);
+                        let mut deck_to_sync = deck.clone();
+                        if let Some(ref dir) = discovered_media {
+                            deck_to_sync.source.set_media_dir(dir.clone());
+                        }
+                        let _ = db.sync_imported_deck(&deck_to_sync, &cards, &fresh_audio_report);
                     }
                     let latest_pitch = db.latest_pitch_errors_by_card()?;
                     let ordered_ids = if extra_study {
@@ -2379,10 +2594,12 @@ impl KotodamaApp {
                 }
                 self.loaded_cards = cards;
 
-                if self.setup_state.media_dir_input.trim().is_empty()
-                    && let Some(dir) = discovered_media
-                {
+                if let Some(dir) = discovered_media {
                     self.setup_state.media_dir_input = dir.display().to_string();
+                    if let Some(active) = self.deck_workspace.active_deck.as_mut() {
+                        active.source.set_media_dir(dir);
+                        self.persist_deck_workspace();
+                    }
                 }
 
                 let active_cards = self.active_practice_cards();
@@ -2519,7 +2736,7 @@ impl KotodamaApp {
                 self.report_error(
                     "Reference Audio Unavailable",
                     &err,
-                    Some("Verify your collection.media path in Setup or skip this card.".to_string()),
+                    Some("Verify your collection.media path in Settings → Manage / Re-import Deck or skip this card.".to_string()),
                 );
                 Task::none()
             }
@@ -2578,7 +2795,21 @@ impl KotodamaApp {
                     return Task::none();
                 };
                 let mode = self.active_mode;
+                let target_clip = self.practice_state.target_clip;
                 let needs_mora_scorer = mode != PracticeMode::PitchAccent;
+                if needs_mora_scorer
+                    && matches!(
+                        mora::resolve_card_mora_target(&card, target_clip),
+                        MoraTargetResolution::MissingSentenceKana { .. }
+                    )
+                {
+                    self.report_warning(
+                        "Sentence Kana Required for Mora Scoring",
+                        "This card's sentence contains kanji without furigana or a mapped Sentence Kana field.",
+                        Some("Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch to Word Audio or Pitch Accent mode.".to_string()),
+                    );
+                    return Task::none();
+                }
                 let ready_cache_dir = match &self.phoneme_model_status {
                     PhonemeModelStatus::Ready { cache_dir, .. } => Some(cache_dir.clone()),
                     _ => None,
@@ -2642,6 +2873,7 @@ impl KotodamaApp {
                         evaluate_practice_take(
                             &card,
                             mode,
+                            target_clip,
                             scored_audio,
                             ref_audio,
                             ref_path,
@@ -2829,7 +3061,7 @@ impl KotodamaApp {
             return Task::none();
         };
 
-        let source = match self.setup_state.build_deck_source() {
+        let mut source = match self.setup_state.build_deck_source() {
             Ok(source) => source,
             Err(err) => {
                 self.report_error(
@@ -2860,6 +3092,7 @@ impl KotodamaApp {
             );
             return Task::none();
         };
+        source.set_media_dir(media_dir.clone());
 
         self.setup_state.is_busy = true;
         self.setup_state.busy_label = Some(format!(
@@ -2933,15 +3166,21 @@ impl KotodamaApp {
                     &active.deck_name,
                     &active.field_mapping,
                 )?;
-                let discovered_media = match &active.source {
-                    DeckSource::LocalCollection { media_dir, .. } => Some(media_dir.clone()),
-                    DeckSource::AnkiConnect { endpoint_url } => {
-                        reader::inspect_ankiconnect(endpoint_url)
-                            .ok()
-                            .and_then(|(_, dir)| dir)
-                            .or(fallback_media_dir)
-                    }
-                };
+                let discovered_media = active
+                    .resolved_media_dir()
+                    .filter(|dir| dir.is_dir())
+                    .or_else(|| match &active.source {
+                        DeckSource::LocalCollection { collection_path, .. } => {
+                            let inferred = reader::infer_media_dir(collection_path);
+                            inferred.is_dir().then_some(inferred)
+                        }
+                        DeckSource::AnkiConnect { endpoint_url, .. } => {
+                            reader::fetch_ankiconnect_media_dir(endpoint_url)
+                                .ok()
+                                .flatten()
+                        }
+                    })
+                    .or(fallback_media_dir);
                 let report = if let Some(ref media_dir) = discovered_media {
                     validator::validate_deck_cards(&mut cards, media_dir)
                 } else {
@@ -2951,9 +3190,13 @@ impl KotodamaApp {
                     }
                 };
 
+                let mut updated_source = active.source.clone();
+                if let Some(ref dir) = discovered_media {
+                    updated_source.set_media_dir(dir.clone());
+                }
                 let updated_config = DeckConfig {
                     deck_name: active.deck_name.clone(),
-                    source: active.source.clone(),
+                    source: updated_source,
                     field_mapping: active.field_mapping.clone(),
                     last_synced_at: Some(Utc::now()),
                     flagged_audio_count: report.flagged_cards,
@@ -3144,9 +3387,10 @@ impl KotodamaApp {
                 nav_buttons,
                 space().height(Length::Fill),
                 streak_pill,
-                text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(11)
-                    .color(colors.text_muted),
+                button(text(format!("v{} · About", env!("CARGO_PKG_VERSION"))).size(12))
+                    .padding([6, 8])
+                    .style(theme::subtle_link_button_style)
+                    .on_press(Message::OpenAboutModal),
             ]
             .spacing(20)
             .height(Length::Fill),
@@ -3371,6 +3615,8 @@ impl KotodamaApp {
             .style(theme::card_style)
         };
 
+        let reset_progress_card = self.render_reset_progress_card(colors);
+
         column![
             deck_sync_card,
             phoneme_model_card,
@@ -3378,11 +3624,12 @@ impl KotodamaApp {
             mic_calibration_card,
             ergonomics_card,
             exclusions_card,
-            fsrs_card
+            fsrs_card,
+            reset_progress_card
         ]
         .spacing(18)
-            .width(Length::Fill)
-            .into()
+        .width(Length::Fill)
+        .into()
     }
 
     fn resolve_phoneme_cache_dir(&mut self) -> Option<PathBuf> {
@@ -3519,7 +3766,11 @@ impl KotodamaApp {
                         ]
                         .align_y(Alignment::Center),
                     )
-                    .push(progress_bar(0.0..=1.0, progress.progress_ratio()))
+                    .push(
+                        progress_bar(0.0..=1.0, progress.progress_ratio())
+                            .girth(8)
+                            .style(theme::progress_bar_style(colors.amber)),
+                    )
                     .push(
                         button(text("Cancel Download").size(13))
                             .padding([8, 14])
@@ -3624,7 +3875,7 @@ impl KotodamaApp {
         };
 
         let close_label = if !self.loaded_cards.is_empty() {
-            "Continue to Practice"
+            "Done"
         } else {
             close_label
         };
@@ -3684,6 +3935,297 @@ impl KotodamaApp {
             .into()
     }
 
+    fn render_about_modal(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let header = row![
+            column![
+                row![
+                    text("言霊 Kotodama").size(22).color(colors.coral_text),
+                    container(
+                        text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(12)
+                            .color(colors.sage),
+                    )
+                    .padding([4, 10])
+                    .style(theme::badge_style(colors.sage_soft, colors.sage)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text("Local-first Japanese pronunciation & pitch-accent trainer powered by Anki and FSRS.")
+                    .size(13)
+                    .color(colors.text_muted),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            button(text("Close").size(13))
+                .padding([8, 16])
+                .style(theme::secondary_button_style)
+                .on_press(Message::CloseAboutModal),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let info_card = container(
+            column![
+                row![
+                    text("Creator").size(13).color(colors.text_muted).width(120),
+                    text(APP_CREATOR).size(14).color(colors.text_primary),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("License").size(13).color(colors.text_muted).width(120),
+                    text(APP_LICENSE).size(14).color(colors.text_primary),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Version").size(13).color(colors.text_muted).width(120),
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(14)
+                        .color(colors.text_primary),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Releases").size(13).color(colors.text_muted).width(120),
+                    button(text(GITHUB_RELEASES_URL).size(13))
+                        .padding([2, 4])
+                        .style(theme::subtle_link_button_style)
+                        .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string())),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    button(text("Open GitHub Releases").size(13))
+                        .padding([8, 14])
+                        .style(theme::primary_button_style)
+                        .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string())),
+                    button(
+                        text(if self.about_link_copied {
+                            "Copied Releases URL!"
+                        } else {
+                            "Copy Releases URL"
+                        })
+                        .size(13),
+                    )
+                    .padding([8, 14])
+                    .style(theme::secondary_button_style)
+                    .on_press(Message::CopyReleasesUrl),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::muted_card_style);
+
+        let db_display = self
+            .db_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "System application data directory".to_string());
+        let settings_display = self
+            .settings_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "System application config directory".to_string());
+
+        let privacy_card = container(
+            column![
+                text("Privacy & On-Device Processing")
+                    .size(15)
+                    .color(colors.text_primary),
+                text("All microphone recordings, F0 pitch extraction, ONNX phoneme scoring, and FSRS review logs run locally on your device. No audio or telemetry leaves your computer.")
+                    .size(13)
+                    .color(colors.text_muted),
+                text(format!("Database: {db_display}"))
+                    .size(12)
+                    .color(colors.text_muted),
+                text(format!("Settings: {settings_display}"))
+                    .size(12)
+                    .color(colors.text_muted),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::card_style);
+
+        let credits_card = container(
+            column![
+                text("Open-Source Stack & Model Credits")
+                    .size(15)
+                    .color(colors.text_primary),
+                text("Built with Rust, Iced (GUI & Canvas), FSRS (spaced repetition), SQLite (rusqlite), CPAL + Rodio + Symphonia (audio), and ONNX Runtime (ort).")
+                    .size(13)
+                    .color(colors.text_muted),
+                text("Japanese phoneme CTC scoring uses air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX (Apache-2.0).")
+                    .size(12)
+                    .color(colors.text_muted),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::card_style);
+
+        let body = scrollable(
+            column![info_card, privacy_card, credits_card]
+                .spacing(14)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill);
+
+        let dialog = container(column![header, body].spacing(16).width(Length::Fill))
+            .max_width(680)
+            .width(Length::Fill)
+            .padding(24)
+            .style(theme::modal_dialog_style);
+
+        container(dialog)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(32)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(theme::modal_backdrop_style)
+            .into()
+    }
+
+    fn render_reset_progress_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let mut body = column![
+            text("Reset Progress").size(18).color(colors.text_primary),
+            text("Clear all pronunciation analytics, FSRS schedules, review history, and daily streaks while keeping your connected Anki deck, field mappings, and settings intact.")
+                .size(14)
+                .color(colors.text_muted),
+        ]
+        .spacing(12);
+
+        if let Some(status) = &self.last_reset_status {
+            body = body.push(
+                container(text(status).size(13).color(colors.sage))
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(theme::muted_card_style),
+            );
+        }
+
+        body = body.push(
+            button(text("Reset All Progress...").size(14))
+                .padding([10, 18])
+                .style(theme::danger_button_style)
+                .on_press(Message::OpenResetProgressModal),
+        );
+
+        container(body)
+            .width(Length::Fill)
+            .padding(20)
+            .style(theme::card_style)
+            .into()
+    }
+
+    fn render_reset_progress_modal(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let verified = self
+            .reset_confirm_input
+            .trim()
+            .eq_ignore_ascii_case(RESET_CONFIRMATION_PHRASE);
+
+        let mut confirm_button = button(
+            text(if self.is_resetting_progress {
+                "Resetting..."
+            } else {
+                "Reset All Progress"
+            })
+            .size(14),
+        )
+        .padding([10, 18])
+        .style(theme::danger_button_style);
+
+        if verified && !self.is_resetting_progress {
+            confirm_button = confirm_button.on_press(Message::ConfirmResetProgress);
+        }
+
+        let mut cancel_button = button(text("Cancel").size(14))
+            .padding([10, 18])
+            .style(theme::secondary_button_style);
+        if !self.is_resetting_progress {
+            cancel_button = cancel_button.on_press(Message::CloseResetProgressModal);
+        }
+
+        let warning_box = container(
+            column![
+                text("This permanently clears:").size(14).color(colors.danger),
+                text("• All FSRS card intervals, stability, difficulty, and due dates")
+                    .size(13)
+                    .color(colors.text_primary),
+                text("• Every recorded review log and per-card pitch error history")
+                    .size(13)
+                    .color(colors.text_primary),
+                text("• All per-kana accuracy scores and confusion-pair counts")
+                    .size(13)
+                    .color(colors.text_primary),
+                text("• Current and longest daily practice streaks")
+                    .size(13)
+                    .color(colors.text_primary),
+                space().height(4),
+                text("Kept intact: your connected Anki deck, field mappings, card exclusions, downloaded phoneme model, and app preferences.")
+                    .size(12)
+                    .color(colors.text_muted),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::muted_card_style);
+
+        let dialog = container(
+            column![
+                text("Reset All Pronunciation Progress?")
+                    .size(20)
+                    .color(colors.text_primary),
+                text("This action cannot be undone unless you previously exported a backup from the Dashboard.")
+                    .size(13)
+                    .color(colors.text_muted),
+                warning_box,
+                column![
+                    text(format!(
+                        "Type {RESET_CONFIRMATION_PHRASE} below to confirm:"
+                    ))
+                    .size(13)
+                    .color(colors.text_primary),
+                    text_input(
+                        "Type RESET to confirm...",
+                        &self.reset_confirm_input,
+                    )
+                    .on_input(Message::ResetConfirmInputChanged)
+                    .padding(10)
+                    .style(theme::text_input_style),
+                ]
+                .spacing(6),
+                row![space().width(Length::Fill), cancel_button, confirm_button]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(16)
+            .width(Length::Fill),
+        )
+        .max_width(560)
+        .width(Length::Fill)
+        .padding(24)
+        .style(theme::modal_dialog_style);
+
+        container(dialog)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(32)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(theme::modal_backdrop_style)
+            .into()
+    }
+
     fn render_deck_sync_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
         let mut header = row![
             text("Anki Deck & Incremental Sync")
@@ -3719,7 +4261,7 @@ impl KotodamaApp {
                 DeckSource::LocalCollection {
                     collection_path, ..
                 } => format!("Local collection: {}", collection_path.display()),
-                DeckSource::AnkiConnect { endpoint_url } => {
+                DeckSource::AnkiConnect { endpoint_url, .. } => {
                     format!("AnkiConnect: {endpoint_url}")
                 }
             };
@@ -4167,6 +4709,13 @@ impl KotodamaApp {
     }
 }
 
+/// Cached Canvas state for the Settings live microphone level meter.
+#[derive(Default)]
+pub(crate) struct MicMeterCanvasState {
+    cache: canvas::Cache,
+    last_key: Cell<u64>,
+}
+
 pub(crate) struct MicMeterProgram {
     pub(crate) meter_ratio: f32,
     pub(crate) vad_threshold_ratio: f32,
@@ -4176,70 +4725,132 @@ pub(crate) struct MicMeterProgram {
     pub(crate) resolved_theme: ResolvedTheme,
 }
 
+impl MicMeterProgram {
+    fn cache_key(&self, bounds: Rectangle) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.is_active.hash(&mut hasher);
+        self.is_speech.hash(&mut hasher);
+        self.is_clipping.hash(&mut hasher);
+        match self.resolved_theme {
+            ResolvedTheme::Light => 0_u8,
+            ResolvedTheme::Dark => 1_u8,
+        }
+        .hash(&mut hasher);
+        (self.meter_ratio.clamp(0.0, 1.0) * 200.0).round().to_bits().hash(&mut hasher);
+        (self.vad_threshold_ratio.clamp(0.0, 1.0) * 200.0).round().to_bits().hash(&mut hasher);
+        (bounds.width.round() as i32).hash(&mut hasher);
+        (bounds.height.round() as i32).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 impl canvas::Program<Message> for MicMeterProgram {
-    type State = ();
+    type State = MicMeterCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let colors = theme::tokens(self.resolved_theme);
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let width = bounds.width.max(1.0);
-        let height = bounds.height.max(1.0);
-
-        let track = canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(width, height), 8.0.into());
-        frame.fill(&track, colors.card_muted);
-        frame.stroke(
-            &track,
-            canvas::Stroke::default()
-                .with_color(colors.border)
-                .with_width(1.0),
-        );
-
-        let clamped_level = self.meter_ratio.clamp(0.0, 1.0);
-        if self.is_active && clamped_level > 0.005 {
-            let fill_width = (width * clamped_level).max(4.0).min(width);
-            let fill_color = if self.is_clipping {
-                colors.danger
-            } else if self.is_speech {
-                colors.sage
-            } else if clamped_level > 0.78 {
-                colors.amber
-            } else {
-                Color::from_rgba(
-                    colors.text_muted.r,
-                    colors.text_muted.g,
-                    colors.text_muted.b,
-                    0.55,
-                )
-            };
-            let level_bar = canvas::Path::rounded_rectangle(
-                Point::new(1.0, 1.0),
-                Size::new((fill_width - 2.0).max(2.0), (height - 2.0).max(2.0)),
-                7.0.into(),
-            );
-            frame.fill(&level_bar, fill_color);
+        let key = self.cache_key(bounds);
+        if state.last_key.get() != key {
+            state.last_key.set(key);
+            state.cache.clear();
         }
 
-        let marker_x = (width * self.vad_threshold_ratio.clamp(0.02, 0.98)).clamp(2.0, width - 2.0);
-        let threshold_line = canvas::Path::line(
-            Point::new(marker_x, 2.0),
-            Point::new(marker_x, (height - 2.0).max(2.0)),
-        );
-        frame.stroke(
-            &threshold_line,
-            canvas::Stroke::default()
-                .with_color(colors.coral)
-                .with_width(2.5),
-        );
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            let colors = theme::tokens(self.resolved_theme);
+            let width = bounds.width.max(1.0);
+            let height = bounds.height.max(1.0);
 
-        vec![frame.into_geometry()]
+            let track =
+                canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(width, height), 8.0.into());
+            frame.fill(&track, colors.card_muted);
+            frame.stroke(
+                &track,
+                canvas::Stroke::default()
+                    .with_color(colors.border)
+                    .with_width(1.0),
+            );
+
+            let clamped_level = self.meter_ratio.clamp(0.0, 1.0);
+            if self.is_active && clamped_level > 0.005 {
+                let fill_width = (width * clamped_level).max(4.0).min(width);
+                let fill_color = if self.is_clipping {
+                    colors.danger
+                } else if self.is_speech {
+                    colors.sage
+                } else if clamped_level > 0.78 {
+                    colors.amber
+                } else {
+                    Color::from_rgba(
+                        colors.text_muted.r,
+                        colors.text_muted.g,
+                        colors.text_muted.b,
+                        0.55,
+                    )
+                };
+                let level_bar = canvas::Path::rounded_rectangle(
+                    Point::new(1.0, 1.0),
+                    Size::new((fill_width - 2.0).max(2.0), (height - 2.0).max(2.0)),
+                    7.0.into(),
+                );
+                frame.fill(&level_bar, fill_color);
+            }
+
+            let marker_x =
+                (width * self.vad_threshold_ratio.clamp(0.02, 0.98)).clamp(2.0, width - 2.0);
+            let threshold_line = canvas::Path::line(
+                Point::new(marker_x, 2.0),
+                Point::new(marker_x, (height - 2.0).max(2.0)),
+            );
+            frame.stroke(
+                &threshold_line,
+                canvas::Stroke::default()
+                    .with_color(colors.coral)
+                    .with_width(2.5),
+            );
+        });
+
+        vec![geometry]
     }
+}
+
+fn open_external_url(url: &str) -> anyhow::Result<()> {
+    if !url.starts_with("https://") {
+        anyhow::bail!("Refusing to open non-HTTPS URL: {url}");
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("Could not launch system browser for {url}: {err}"))
 }
 
 fn practice_keyboard_event(
@@ -4292,6 +4903,7 @@ fn load_card_fsrs_context(
 fn evaluate_practice_take(
     card: &AnkiCard,
     mode: PracticeMode,
+    target_clip: PracticeTargetClip,
     scored_audio: DecodedAudio,
     reference_audio: Option<DecodedAudio>,
     reference_path: Option<PathBuf>,
@@ -4315,9 +4927,17 @@ fn evaluate_practice_take(
                     "Japanese phoneme model is not ready yet. Download it in Settings or wait for the first-run download to finish."
                 )
             })?;
+            let target_kana = match mora::resolve_card_mora_target(card, target_clip) {
+                MoraTargetResolution::Ready { kana, .. } => kana,
+                MoraTargetResolution::MissingSentenceKana { .. } => {
+                    anyhow::bail!(
+                        "No kana reading is available for this sentence. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch back to Word Audio."
+                    );
+                }
+            };
             Some(scorer.score_morae(&crate::models::MoraScoreRequest {
                 card_id: card.card_id,
-                target_kana_sequence: card.kana.clone(),
+                target_kana_sequence: target_kana,
                 user_audio: scored_audio.clone(),
                 reference_audio: reference.clone(),
                 recorded_at: now,
@@ -4419,15 +5039,16 @@ mod tests {
     #[test]
     fn update_switches_tabs_modes_and_settings() {
         let mut app = KotodamaApp::default();
-        assert_eq!(app.active_tab, NavTab::Practice);
+        assert_eq!(app.active_tab, NavTab::Dashboard);
+        assert_eq!(app.title(), "Kotodama — Dashboard");
         assert!(app.show_setup_modal);
 
         let _ = app.update(Message::CloseSetupModal);
         assert!(!app.show_setup_modal);
 
-        let _ = app.update(Message::SelectTab(NavTab::Dashboard));
-        assert_eq!(app.active_tab, NavTab::Dashboard);
-        assert_eq!(app.title(), "Kotodama — Dashboard");
+        let _ = app.update(Message::SelectTab(NavTab::Practice));
+        assert_eq!(app.active_tab, NavTab::Practice);
+        assert_eq!(app.title(), "Kotodama — Practice");
 
         let _ = app.update(Message::SelectTab(NavTab::Settings));
         assert_eq!(app.active_tab, NavTab::Settings);
@@ -4607,6 +5228,7 @@ mod tests {
             word_field: "Expression".to_string(),
             kana_field: "Reading".to_string(),
             sentence_field: None,
+            sentence_kana_field: None,
             word_audio_field: "WordAudio".to_string(),
             sentence_audio_field: None,
         };
@@ -4614,6 +5236,7 @@ mod tests {
             deck_name: "Core 2k".to_string(),
             source: DeckSource::AnkiConnect {
                 endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: None,
             },
             field_mapping: mapping.clone(),
             last_synced_at: Some(Utc::now()),
@@ -4626,6 +5249,7 @@ mod tests {
             word: "橋".to_string(),
             kana: "はし".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "hashi.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -4683,6 +5307,7 @@ mod tests {
             word_field: "Expression".to_string(),
             kana_field: "Reading".to_string(),
             sentence_field: None,
+            sentence_kana_field: None,
             word_audio_field: "WordAudio".to_string(),
             sentence_audio_field: None,
         };
@@ -4690,6 +5315,7 @@ mod tests {
             deck_name: "Core 2k".to_string(),
             source: DeckSource::AnkiConnect {
                 endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: None,
             },
             field_mapping: mapping,
             last_synced_at: Some(Utc::now()),
@@ -4702,6 +5328,7 @@ mod tests {
             word: "水".to_string(),
             kana: "みず".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "mizu.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -4715,6 +5342,7 @@ mod tests {
             word: "橋".to_string(),
             kana: "はし".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "missing.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -4940,6 +5568,7 @@ mod tests {
             word: word.to_string(),
             kana: kana.to_string(),
             sentence: Some(format!("{word}の例文")),
+            sentence_kana: Some(format!("{kana}のれいぶん")),
             word_audio: format!("word_{card_id}.mp3"),
             sentence_audio: Some(format!("sent_{card_id}.mp3")),
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -5162,6 +5791,7 @@ mod tests {
             let eval = evaluate_practice_take(
                 &card,
                 mode,
+                PracticeTargetClip::Word,
                 user_audio.clone(),
                 Some(ref_audio.clone()),
                 None,
@@ -5263,12 +5893,13 @@ mod tests {
                 db_path.clone(),
             );
             assert!(app.show_setup_modal);
-            assert_eq!(app.active_tab, NavTab::Practice);
+            assert_eq!(app.active_tab, NavTab::Dashboard);
 
             let mapping = FieldMapping {
                 word_field: "Expression".to_string(),
                 kana_field: "Reading".to_string(),
                 sentence_field: Some("Sentence".to_string()),
+                sentence_kana_field: None,
                 word_audio_field: "WordAudio".to_string(),
                 sentence_audio_field: None,
             };
@@ -5302,7 +5933,7 @@ mod tests {
 
         let restarted = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
         assert!(!restarted.show_setup_modal);
-        assert_eq!(restarted.active_tab, NavTab::Practice);
+        assert_eq!(restarted.active_tab, NavTab::Dashboard);
         assert_eq!(
             restarted
                 .deck_workspace
@@ -5328,11 +5959,13 @@ mod tests {
             deck_name: "Core 2k".to_string(),
             source: DeckSource::AnkiConnect {
                 endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: None,
             },
             field_mapping: FieldMapping {
                 word_field: "Expression".to_string(),
                 kana_field: "Reading".to_string(),
                 sentence_field: None,
+                sentence_kana_field: None,
                 word_audio_field: "WordAudio".to_string(),
                 sentence_audio_field: None,
             },
@@ -5521,6 +6154,7 @@ mod tests {
         let pitch_only = evaluate_practice_take(
             &card,
             PracticeMode::PitchAccent,
+            PracticeTargetClip::Word,
             make_tone(200.0),
             Some(make_tone(180.0)),
             None,
@@ -5535,6 +6169,7 @@ mod tests {
             evaluate_practice_take(
                 &card,
                 PracticeMode::MoraPurity,
+                PracticeTargetClip::Word,
                 make_tone(200.0),
                 None,
                 None,
@@ -5544,6 +6179,262 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ankiconnect_media_dir_persists_across_restart_and_resolves_audio() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("ankiconnect_media_persist");
+        let db_path = dir.join("kotodama.db");
+        let media_dir = dir.join("collection.media");
+        fs::create_dir_all(&media_dir)?;
+        fs::write(media_dir.join("word_1.mp3"), b"stub-audio")?;
+
+        {
+            let mut db = KotodamaDb::open(&db_path)?;
+            let config = DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::AnkiConnect {
+                    endpoint_url: "http://127.0.0.1:8765".to_string(),
+                    media_dir: Some(media_dir.clone()),
+                },
+                field_mapping: FieldMapping {
+                    word_field: "Expression".to_string(),
+                    kana_field: "Reading".to_string(),
+                    sentence_field: Some("Sentence".to_string()),
+                    sentence_kana_field: None,
+                    word_audio_field: "WordAudio".to_string(),
+                    sentence_audio_field: Some("SentenceAudio".to_string()),
+                },
+                last_synced_at: Some(Utc::now()),
+                flagged_audio_count: 0,
+            };
+            let cards = vec![sample_practice_card(1, "水", "みず")];
+            let report = DeckAudioReport {
+                total_cards: 1,
+                total_clips_checked: 1,
+                ..DeckAudioReport::default()
+            };
+            let _ = db.sync_imported_deck(&config, &cards, &report)?;
+        }
+
+        let restarted = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+        assert_eq!(restarted.resolve_active_media_dir(), Some(media_dir.clone()));
+        assert_eq!(
+            restarted.setup_state.effective_media_dir(),
+            Some(media_dir.clone())
+        );
+
+        let card = sample_practice_card(1, "水", "みず");
+        let resolved = restarted.resolve_practice_card_audio_path(&card, PracticeTargetClip::Word)?;
+        assert_eq!(resolved, media_dir.join("word_1.mp3"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> anyhow::Result<()> {
+        struct SentenceCtcBackend;
+        impl crate::scoring::mora::PhonemeCtcBackend for SentenceCtcBackend {
+            fn name(&self) -> &'static str {
+                "sentence-ctc-backend"
+            }
+
+            fn infer_logits(
+                &self,
+                _mono_16khz: &[f32],
+            ) -> anyhow::Result<crate::models::CtcLogitsMatrix> {
+                let vocab = vec![
+                    "PAD".to_string(),
+                    "m".to_string(),
+                    "i".to_string(),
+                    "z".to_string(),
+                    "u".to_string(),
+                    "o".to_string(),
+                    "n".to_string(),
+                ];
+                // Target sentence kana: みずをのむ -> m i z u o n o m u
+                let seq = [0_usize, 1, 2, 0, 3, 4, 0, 5, 0, 6, 5, 0, 1, 4, 0];
+                let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+                for (t, &tok) in seq.iter().enumerate() {
+                    logits[t * vocab.len() + tok] = 6.0;
+                }
+                crate::models::CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+            }
+        }
+
+        let rate = 16_000_u32;
+        let len = (rate / 2) as usize;
+        let make_tone = |freq: f32| DecodedAudio {
+            samples: (0..len)
+                .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.4)
+                .collect(),
+            sample_rate: rate,
+            channels: 1,
+        };
+
+        let mut card = sample_practice_card(5, "水", "みず");
+        card.sentence = Some("水を飲む".to_string());
+        card.sentence_kana = Some("みずをのむ".to_string());
+
+        let scorer = crate::scoring::mora::PhonemeCtcMoraScorer::new(SentenceCtcBackend);
+        let thresholds = ScoreThresholds::default();
+
+        for mode in [PracticeMode::MoraPurity, PracticeMode::CombinedShadowing] {
+            let eval = evaluate_practice_take(
+                &card,
+                mode,
+                PracticeTargetClip::Sentence,
+                make_tone(205.0),
+                Some(make_tone(185.0)),
+                None,
+                &thresholds,
+                600,
+                Some(&scorer),
+            )?;
+            let mora_eval = eval
+                .mora_evaluation
+                .expect("mora evaluation should exist for sentence clip");
+            let scored_morae: String = mora_eval
+                .attempts
+                .iter()
+                .map(|a| a.expected_kana.as_str())
+                .collect();
+            assert_eq!(scored_morae, "みずをのむ");
+            assert_eq!(mora_eval.attempts.len(), 5);
+        }
+
+        card.sentence_kana = None;
+        let missing = evaluate_practice_take(
+            &card,
+            PracticeMode::MoraPurity,
+            PracticeTargetClip::Sentence,
+            make_tone(205.0),
+            None,
+            None,
+            &thresholds,
+            600,
+            Some(&scorer),
+        );
+        assert!(missing.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn about_modal_opens_copies_link_and_closes() {
+        let mut app = KotodamaApp::default();
+        let _ = app.update(Message::CloseSetupModal);
+        assert!(!app.show_about_modal);
+        assert!(!app.about_link_copied);
+
+        let _ = app.update(Message::OpenAboutModal);
+        assert!(app.show_about_modal);
+
+        let _ = app.update(Message::CopyReleasesUrl);
+        assert!(app.about_link_copied);
+
+        {
+            let _view_with_about = app.view();
+        }
+
+        let _ = app.update(Message::CloseAboutModal);
+        assert!(!app.show_about_modal);
+        assert!(!app.about_link_copied);
+    }
+
+    #[test]
+    fn progress_reset_requires_verification_and_clears_progress_while_keeping_deck() -> anyhow::Result<()> {
+        let (dir, settings_path, deck_path) = temp_config_paths("progress_reset_ui");
+        let db_path = dir.join("kotodama.db");
+
+        {
+            let mut db = KotodamaDb::open(&db_path)?;
+            let config = DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::AnkiConnect {
+                    endpoint_url: "http://127.0.0.1:8765".to_string(),
+                    media_dir: Some(dir.join("collection.media")),
+                },
+                field_mapping: FieldMapping {
+                    word_field: "Expression".to_string(),
+                    kana_field: "Reading".to_string(),
+                    sentence_field: None,
+                    sentence_kana_field: None,
+                    word_audio_field: "WordAudio".to_string(),
+                    sentence_audio_field: None,
+                },
+                last_synced_at: Some(Utc::now()),
+                flagged_audio_count: 0,
+            };
+            let card = sample_practice_card(7, "水", "みず");
+            let report = DeckAudioReport {
+                total_cards: 1,
+                total_clips_checked: 1,
+                ..DeckAudioReport::default()
+            };
+            let _ = db.sync_imported_deck(&config, std::slice::from_ref(&card), &report)?;
+
+            let scheduler = FsrsScheduler::default_scheduler()?;
+            let breakdown = pitch::combine_practice_score(
+                PracticeMode::PitchAccent,
+                None,
+                Some(12.0),
+                &ScoreThresholds::default(),
+            )?;
+            let _ = scheduler.record_review_with_streak_minutes(
+                &mut db,
+                &card,
+                &breakdown,
+                &[],
+                &ScoreThresholds::default(),
+                Some(FsrsRating::Good),
+                Some(0.6),
+                1500,
+                1,
+                DailyGoal::Cards(10),
+                Utc::now(),
+            )?;
+        }
+
+        let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+        assert_eq!(app.streak.total_sessions, 1);
+
+        let _ = app.update(Message::OpenResetProgressModal);
+        assert!(app.show_reset_progress_modal);
+
+        // Wrong verification phrase should be ignored.
+        let _ = app.update(Message::ResetConfirmInputChanged("clear".to_string()));
+        let _ = app.update(Message::ConfirmResetProgress);
+        assert!(app.show_reset_progress_modal);
+        assert!(!app.is_resetting_progress);
+        assert_eq!(KotodamaDb::open(&db_path)?.list_review_logs(None)?.len(), 1);
+
+        // Verified phrase allows reset and clears DB + UI progress while preserving deck.
+        let _ = app.update(Message::ResetConfirmInputChanged("RESET".to_string()));
+        {
+            let _rendered_modal = app.view();
+        }
+        let fresh_streak = KotodamaDb::open(&db_path)?.reset_all_progress(app.settings.daily_goal)?;
+        let _ = app.update(Message::ResetProgressCompleted(Ok(fresh_streak)));
+
+        assert!(!app.show_reset_progress_modal);
+        assert!(app.reset_confirm_input.is_empty());
+        assert_eq!(app.streak.total_sessions, 0);
+        assert_eq!(app.streak.current_streak_days, 0);
+        assert_eq!(app.dashboard_state.snapshot.total_reviews, 0);
+        assert!(app.last_reset_status.is_some());
+        assert!(app.deck_workspace.active_deck.is_some());
+        assert_eq!(app.loaded_cards.len(), 1);
+        assert!(app.loaded_cards[0].last_pitch_error_percent.is_none());
+
+        let db = KotodamaDb::open(&db_path)?;
+        assert!(db.list_review_logs(None)?.is_empty());
+        assert!(db.get_fsrs_state(7)?.is_none());
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
