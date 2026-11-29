@@ -61,3 +61,13 @@
   - **DSP & Pitch Extraction:** Pure-Rust $F_0$ extraction (MPM/YIN), semitone median normalization, VAD silence trimming, and DTW
   - **Mora Scoring:** Keep behind a clean trait boundary in `src/scoring/mora.rs` so acoustic classifiers or local ONNX phoneme models (`ort`) can be swapped cleanly
   - **Scheduling & Storage:** Official `fsrs` crate, bundled SQLite (`rusqlite`), `serde`, `csv`, `chrono`, and `anyhow`
+
+## 4. Production Quality & Persistence Requirements (Pre-v1.0.0)
+- **Deck Persistence & Sync:** Imported deck configs, field mappings, and parsed learned cards MUST persist in local SQLite across app restarts. Settings must provide a **"Sync / Re-import from Anki"** button that pulls newly graduated cards (`queue = 2`) and updated audio without wiping existing FSRS intervals, review history, or excluded card IDs.
+- **First-Run Onboarding Modal (Not a Sidebar Tab):** Remove `Setup` from the persistent main navigation sidebar (keep only `Practice`, `Dashboard`, and `Settings`). Show the Setup / Deck Import wizard automatically as a modal overlay on first launch when no deck is configured, and allow reopening it from Settings ("Manage / Re-import Deck").
+- **Calendar Date Rollover (`chrono::Local`):**
+  - **Daily Goal Reset:** Automatically reset today's completed-card/minute counter to `0` whenever the local calendar date advances past the last session date.
+  - **Streak Reset:** Automatically reset the active streak counter to `0` if more than 1 calendar day has elapsed since the last completed session (preserve streak only if last session was today or yesterday).
+- **Microphone Gain / Sensitivity Control:** Provide an input gain / sensitivity slider (`0.25x` – `3.0x` or dB boost) and VAD noise-floor threshold slider in Settings alongside the live mic meter, persisted across restarts and applied prior to VAD and scoring.
+- **No Debug Controls in Production UI:** Remove the `"Preview Recoverable Error Toast"` test button from Settings (keep error toast rendering tested via `#[cfg(test)]`).
+- **Strict Phoneme-Level Mora Scoring:** Reject non-Japanese speech and mismatched syllables decisively. Completely wrong utterances (e.g., speaking English words against Japanese target kana) must score near `0%` across morae rather than passing on syllable count or audio energy alone.

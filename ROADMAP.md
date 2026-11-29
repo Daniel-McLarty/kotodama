@@ -31,11 +31,26 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Build Dashboard with daily streak badge, daily goal progress, and accuracy-over-time line graphs (mora clarity % and pitch error %).
   - Build per-kana breakdown view displaying accuracy % and top-5 most common mistakes per kana, plus per-card pitch error history and CSV/JSON export buttons.
 
-- [ ] **Phase 7: Polish, Edge Cases & Integration Testing (`v0.9.0`)**
-  - Audit all error paths to verify zero panics on missing files, bad Anki schemas, or unplugged audio devices.
-  - Add end-to-end integration tests covering deck import -> synthetic audio scoring -> FSRS update -> DB persistence -> CSV/JSON export.
-  - Refine UI spacing, warm micro-copy, and `Canvas` rendering performance.
+- [ ] **Phase 7: Persistence, Rollover & UX Flow Fixes (`v0.7.0`)**
+  - Persist imported deck metadata, field mappings, and learned cards in SQLite so they survive app restarts without re-importing.
+  - Add a **"Sync / Update Deck from Anki"** button in Settings (and optional auto-check on launch) that merges newly learned Anki cards while preserving existing FSRS states and card exclusions.
+  - Convert Setup from a permanent sidebar tab into a **first-launch modal onboarding dialog** (when no deck is saved), accessible later via Settings.
+  - Fix date-rollover logic using local calendar dates: reset daily goal progress at midnight and break/reset the streak to `0` if an entire calendar day was missed.
+  - Add persisted **Microphone Gain / Sensitivity** and **VAD Noise Threshold** sliders to Settings with live meter feedback.
+  - Remove the debug `"Preview Recoverable Error Toast"` button from Settings.
+  - Add unit tests for deck persistence, incremental Anki sync, daily goal rollover, missed-day streak reset, and mic gain scaling.
 
-- [ ] **Phase 8: Production Release (`v1.0.0`)**
-  - Finalize user-facing `README.md` (features, setup guide, Anki field-mapping walkthrough, shortcuts, build instructions).
-  - Finalize `CHANGELOG.md` for `1.0.0`, verify clean `cargo test`, `cargo clippy`, and `cargo doc --no-deps`, and tag `v1.0.0`.
+- [ ] **Phase 8: Real Japanese Phoneme Mora Scoring (`v0.8.0`)**
+  - Replace the heuristic/envelope mora scorer in `src/scoring/mora.rs` with genuine Japanese phoneme/CTC recognition (e.g., local ONNX Japanese `wav2vec2` phoneme CTC model via `ort` or equivalent pure/local phonetic aligner) computing per-mora Goodness-of-Pronunciation (GOP) posteriors.
+  - Preserve Japanese allophone tolerances (`[g]`/`[ŋ]` for `が`-row, devoiced `い`/`う` in voiceless contexts and `です`/`ます`, assimilated `ん`).
+  - Handle first-run model download/caching gracefully with a progress bar and clear offline error handling.
+  - Add strict regression tests confirming mismatched speech (e.g., `"something else"` for `日本語`) fails near `0%` while accurate Japanese audio passes.
+
+- [ ] **Phase 9: End-to-End Integration Testing & Final Polish (`v0.9.0`)**
+  - Audit all error paths to verify zero panics on missing files, changed Anki schemas, offline model checks, or unplugged audio devices.
+  - Add end-to-end integration tests covering first-run deck import -> restart persistence -> incremental Anki sync -> audio scoring -> FSRS update -> date rollover -> CSV/JSON export.
+  - Refine UI spacing, warm micro-copy, and `Canvas` rendering performance across Light and Dark modes.
+
+- [ ] **Phase 10: Production Release (`v1.0.0`)**
+  - Finalize user-facing `README.md` (features, first-run onboarding guide, Anki sync workflow, mic calibration, keyboard shortcuts, build instructions).
+  - Finalize `CHANGELOG.md` for `1.0.0`, verify clean `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps`, and tag `v1.0.0`.
