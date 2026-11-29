@@ -199,6 +199,7 @@ mod tests {
             word: "水".to_string(),
             kana: "みず".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: word_audio.to_string(),
             sentence_audio: sentence_audio.map(str::to_string),
             anki_queue: AnkiCard::LEARNED_QUEUE,

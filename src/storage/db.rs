@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS imported_cards (
     word TEXT NOT NULL,
     kana TEXT NOT NULL,
     sentence TEXT,
+    sentence_kana TEXT,
     word_audio TEXT NOT NULL,
     sentence_audio TEXT,
     anki_queue INTEGER NOT NULL DEFAULT 2,
@@ -185,6 +186,7 @@ impl KotodamaDb {
             .context("Failed to initialize Kotodama SQLite schema")?;
 
         self.ensure_stability_fast_column()?;
+        self.ensure_imported_cards_sentence_kana_column()?;
         Ok(())
     }
 
@@ -206,6 +208,25 @@ impl KotodamaDb {
                     [],
                 )
                 .context("Failed to add stability_fast column to fsrs_card_states")?;
+        }
+        Ok(())
+    }
+
+    fn ensure_imported_cards_sentence_kana_column(&self) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(imported_cards)")
+            .context("Failed to inspect imported_cards columns")?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .context("Failed to read imported_cards column names")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to collect imported_cards column names")?;
+
+        if !columns.iter().any(|col| col == "sentence_kana") {
+            self.conn
+                .execute("ALTER TABLE imported_cards ADD COLUMN sentence_kana TEXT", [])
+                .context("Failed to add sentence_kana column to imported_cards")?;
         }
         Ok(())
     }
@@ -481,14 +502,15 @@ impl KotodamaDb {
             let mut upsert_card = tx
                 .prepare(
                     "INSERT INTO imported_cards (
-                         deck_name, card_id, note_id, word, kana, sentence,
+                         deck_name, card_id, note_id, word, kana, sentence, sentence_kana,
                          word_audio, sentence_audio, anki_queue, audio_issues_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(deck_name, card_id) DO UPDATE SET
                          note_id = excluded.note_id,
                          word = excluded.word,
                          kana = excluded.kana,
                          sentence = excluded.sentence,
+                         sentence_kana = excluded.sentence_kana,
                          word_audio = excluded.word_audio,
                          sentence_audio = excluded.sentence_audio,
                          anki_queue = excluded.anki_queue,
@@ -519,6 +541,7 @@ impl KotodamaDb {
                             card.word,
                             card.kana,
                             card.sentence.as_deref(),
+                            card.sentence_kana.as_deref(),
                             card.word_audio,
                             card.sentence_audio.as_deref(),
                             i64::from(card.anki_queue),
@@ -980,6 +1003,33 @@ impl KotodamaDb {
         tx.commit()
             .context("Failed to commit review SQLite transaction")?;
         Ok((review_id, streak))
+    }
+
+    /// Resets all pronunciation streaks, FSRS schedules, review history, and kana stats while preserving connected decks and exclusions.
+    pub fn reset_all_progress(&mut self, daily_goal: DailyGoal) -> Result<DailyStreak> {
+        let tx = self
+            .conn
+            .transaction()
+            .context("Failed to start progress reset SQLite transaction")?;
+
+        tx.execute("DELETE FROM mora_attempts", [])
+            .context("Failed to clear mora_attempts during progress reset")?;
+        tx.execute("DELETE FROM kana_confusion_counts", [])
+            .context("Failed to clear kana_confusion_counts during progress reset")?;
+        tx.execute("DELETE FROM review_logs", [])
+            .context("Failed to clear review_logs during progress reset")?;
+        tx.execute("DELETE FROM fsrs_card_states", [])
+            .context("Failed to clear fsrs_card_states during progress reset")?;
+
+        let fresh_streak = DailyStreak {
+            daily_goal,
+            ..DailyStreak::default()
+        };
+        save_daily_streak_conn(&tx, &fresh_streak)?;
+
+        tx.commit()
+            .context("Failed to commit progress reset SQLite transaction")?;
+        Ok(fresh_streak)
     }
 
     /// Collects streaks, review history, kana stats, pitch logs, and FSRS states into an [`ExportBundle`].
@@ -1499,7 +1549,7 @@ fn load_imported_cards_conn(
 ) -> Result<Vec<AnkiCard>> {
     let mut stmt = conn
         .prepare(
-            "SELECT card_id, note_id, word, kana, sentence, word_audio, sentence_audio,
+            "SELECT card_id, note_id, word, kana, sentence, sentence_kana, word_audio, sentence_audio,
                     anki_queue, audio_issues_json
              FROM imported_cards
              WHERE deck_name = ?1
@@ -1514,16 +1564,18 @@ fn load_imported_cards_conn(
             let word: String = row.get(2)?;
             let kana: String = row.get(3)?;
             let sentence: Option<String> = row.get(4)?;
-            let word_audio: String = row.get(5)?;
-            let sentence_audio: Option<String> = row.get(6)?;
-            let anki_queue = i32::try_from(row.get::<_, i64>(7)?).unwrap_or(AnkiCard::LEARNED_QUEUE);
-            let issues_json: String = row.get(8)?;
+            let sentence_kana: Option<String> = row.get(5)?;
+            let word_audio: String = row.get(6)?;
+            let sentence_audio: Option<String> = row.get(7)?;
+            let anki_queue = i32::try_from(row.get::<_, i64>(8)?).unwrap_or(AnkiCard::LEARNED_QUEUE);
+            let issues_json: String = row.get(9)?;
             Ok((
                 card_id,
                 note_id,
                 word,
                 kana,
                 sentence,
+                sentence_kana,
                 word_audio,
                 sentence_audio,
                 anki_queue,
@@ -1540,6 +1592,7 @@ fn load_imported_cards_conn(
             word,
             kana,
             sentence,
+            sentence_kana,
             word_audio,
             sentence_audio,
             anki_queue,
@@ -1558,6 +1611,7 @@ fn load_imported_cards_conn(
             word,
             kana,
             sentence,
+            sentence_kana,
             word_audio,
             sentence_audio,
             anki_queue,
@@ -1574,6 +1628,7 @@ fn imported_card_content_changed(existing: &AnkiCard, incoming: &AnkiCard) -> bo
         || existing.word != incoming.word
         || existing.kana != incoming.kana
         || existing.sentence != incoming.sentence
+        || existing.sentence_kana != incoming.sentence_kana
         || existing.word_audio != incoming.word_audio
         || existing.sentence_audio != incoming.sentence_audio
         || existing.anki_queue != incoming.anki_queue
@@ -2018,6 +2073,7 @@ mod tests {
                 word_field: "Expression".to_string(),
                 kana_field: "Reading".to_string(),
                 sentence_field: Some("Sentence".to_string()),
+                sentence_kana_field: None,
                 word_audio_field: "WordAudio".to_string(),
                 sentence_audio_field: Some("SentenceAudio".to_string()),
             },
@@ -2034,6 +2090,7 @@ mod tests {
             word: word.to_string(),
             kana: kana.to_string(),
             sentence: Some(format!("{word}の例文")),
+            sentence_kana: Some(format!("{kana}のれいぶん")),
             word_audio: format!("word_{card_id}.mp3"),
             sentence_audio: Some(format!("sent_{card_id}.mp3")),
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -2231,6 +2288,140 @@ mod tests {
         assert_eq!(snap_day4.streak.current_streak_days, 0);
         assert_eq!(snap_day4.streak.longest_streak_days, 2);
         assert_eq!(snap_day4.streak.cards_practiced_today, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sentence_kana_migrates_older_schema_and_syncs_changes() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE imported_cards (
+                    deck_name TEXT NOT NULL,
+                    card_id INTEGER NOT NULL,
+                    note_id INTEGER NOT NULL,
+                    word TEXT NOT NULL,
+                    kana TEXT NOT NULL,
+                    sentence TEXT,
+                    word_audio TEXT NOT NULL,
+                    sentence_audio TEXT,
+                    anki_queue INTEGER NOT NULL DEFAULT 2,
+                    audio_issues_json TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (deck_name, card_id)
+                );
+                INSERT INTO imported_cards (
+                    deck_name, card_id, note_id, word, kana, sentence, word_audio
+                ) VALUES ('Core 2k', 1, 10, '水', 'みず', '水を飲む。', 'mizu.mp3');",
+            )?;
+        }
+
+        let mut db = KotodamaDb::open(&db_path)?;
+        let migrated = db.load_imported_cards("Core 2k")?;
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].sentence_kana, None);
+
+        let mut updated = migrated[0].clone();
+        updated.sentence_kana = Some("みずをのむ。".to_string());
+        let config = sample_deck_config("Core 2k");
+        let report = db.sync_imported_deck(&config, &[updated], &DeckAudioReport::default())?;
+        assert_eq!(report.updated_cards, 1);
+
+        let reloaded = db.load_imported_cards("Core 2k")?;
+        assert_eq!(reloaded[0].sentence_kana.as_deref(), Some("みずをのむ。"));
+        Ok(())
+    }
+
+    #[test]
+    fn reset_all_progress_clears_analytics_and_fsrs_while_preserving_deck_and_exclusions()
+    -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let config = sample_deck_config("Core 2k");
+        let card1 = sample_card("Core 2k", 1, "水", "みず");
+        let card2 = sample_card("Core 2k", 2, "靴", "くつ");
+        db.sync_imported_deck(
+            &config,
+            &[card1, card2.clone()],
+            &DeckAudioReport {
+                total_cards: 2,
+                total_clips_checked: 4,
+                ..DeckAudioReport::default()
+            },
+        )?;
+
+        let mut workspace = db.load_deck_workspace_metadata()?;
+        workspace.exclude_card("Core 2k", 2, Some(card2.display_label()));
+        db.save_deck_workspace_metadata(&workspace)?;
+
+        let now = ts(2026, 11, 29, 10);
+        let review = ReviewLogEntry {
+            id: None,
+            card_id: 1,
+            deck_name: "Core 2k".to_string(),
+            word: "水".to_string(),
+            kana: "みず".to_string(),
+            practice_mode: PracticeMode::CombinedShadowing,
+            mora_accuracy_percent: Some(50.0),
+            pitch_error_percent: Some(15.0),
+            dtw_distance: Some(0.9),
+            combined_score_percent: 67.5,
+            recommended_rating: FsrsRating::Hard,
+            applied_rating: FsrsRating::Hard,
+            was_manual_override: false,
+            duration_ms: 2_000,
+            reviewed_at: now,
+        };
+        let state = FsrsCardState {
+            card_id: 1,
+            stability: 3.0,
+            stability_fast: 2.5,
+            difficulty: 5.0,
+            elapsed_days: 0,
+            scheduled_days: 3,
+            reps: 1,
+            lapses: 0,
+            due_at: now + Duration::days(3),
+            last_reviewed_at: Some(now),
+            last_rating: Some(FsrsRating::Hard),
+        };
+        let attempts = vec![MoraAttempt {
+            card_id: 1,
+            expected_kana: "み".to_string(),
+            heard_kana: Some("に".to_string()),
+            confidence: 0.4,
+            recorded_at: now,
+        }];
+        db.commit_review_transaction(
+            &review,
+            &attempts,
+            &state,
+            now.date_naive(),
+            2,
+            DailyGoal::Minutes(15),
+        )?;
+
+        let fresh = db.reset_all_progress(DailyGoal::Minutes(15))?;
+        assert_eq!(fresh.current_streak_days, 0);
+        assert_eq!(fresh.longest_streak_days, 0);
+        assert_eq!(fresh.total_sessions, 0);
+        assert_eq!(fresh.cards_practiced_today, 0);
+        assert_eq!(fresh.minutes_practiced_today, 0);
+        assert_eq!(fresh.last_practice_date, None);
+        assert_eq!(fresh.daily_goal, DailyGoal::Minutes(15));
+
+        let snap = db.load_dashboard_snapshot()?;
+        assert!(snap.is_empty());
+        assert_eq!(snap.total_reviews, 0);
+        assert!(snap.kana_stats.is_empty());
+        assert!(snap.card_pitch_summaries.is_empty());
+        assert!(db.get_fsrs_state(1)?.is_none());
+
+        let loaded_workspace = db.load_deck_workspace_metadata()?;
+        assert_eq!(loaded_workspace.active_deck, Some(config));
+        assert!(loaded_workspace.is_card_excluded("Core 2k", 2));
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 2);
         Ok(())
     }
 }

@@ -182,6 +182,7 @@ mod tests {
             word_field: "Expression".to_string(),
             kana_field: "Reading".to_string(),
             sentence_field: Some("Sentence".to_string()),
+            sentence_kana_field: None,
             word_audio_field: "WordAudio".to_string(),
             sentence_audio_field: Some("SentenceAudio".to_string()),
         };
@@ -189,6 +190,7 @@ mod tests {
             word_field: "Word".to_string(),
             kana_field: "Kana".to_string(),
             sentence_field: None,
+            sentence_kana_field: None,
             word_audio_field: "Audio".to_string(),
             sentence_audio_field: None,
         };

@@ -20,7 +20,7 @@ pub enum NavTab {
 
 impl NavTab {
     /// Ordered list of all primary navigation tabs.
-    pub const ALL: [Self; 3] = [Self::Practice, Self::Dashboard, Self::Settings];
+    pub const ALL: [Self; 3] = [Self::Dashboard, Self::Practice, Self::Settings];
 
     /// Short display label for navigation buttons.
     pub const fn label(self) -> &'static str {
@@ -55,7 +55,50 @@ pub enum DeckSource {
     AnkiConnect {
         /// Base URL of the AnkiConnect server.
         endpoint_url: String,
+        /// Cached path to Anki's `collection.media` directory discovered via AnkiConnect or configured by the user.
+        #[serde(default)]
+        media_dir: Option<PathBuf>,
     },
+}
+
+impl DeckSource {
+    /// Returns the resolved `collection.media` directory path for this Anki source, if known.
+    pub fn resolved_media_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::LocalCollection {
+                collection_path,
+                media_dir,
+            } => {
+                if !media_dir.as_os_str().is_empty() {
+                    Some(media_dir.clone())
+                } else if !collection_path.as_os_str().is_empty() {
+                    Some(match collection_path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            parent.join("collection.media")
+                        }
+                        _ => PathBuf::from("collection.media"),
+                    })
+                } else {
+                    None
+                }
+            }
+            Self::AnkiConnect { media_dir, .. } => {
+                media_dir.clone().filter(|p| !p.as_os_str().is_empty())
+            }
+        }
+    }
+
+    /// Updates the cached `collection.media` directory path on this Anki source.
+    pub fn set_media_dir(&mut self, dir: PathBuf) {
+        match self {
+            Self::LocalCollection { media_dir, .. } => {
+                *media_dir = dir;
+            }
+            Self::AnkiConnect { media_dir, .. } => {
+                *media_dir = (!dir.as_os_str().is_empty()).then_some(dir);
+            }
+        }
+    }
 }
 
 /// Maps Anki note field names to Kotodama's expected card fields.
@@ -67,6 +110,9 @@ pub struct FieldMapping {
     pub kana_field: String,
     /// Optional note field containing an example sentence.
     pub sentence_field: Option<String>,
+    /// Optional note field containing the kana or furigana reading for the example sentence.
+    #[serde(default)]
+    pub sentence_kana_field: Option<String>,
     /// Note field containing the `[sound:...]` tag for word audio.
     pub word_audio_field: String,
     /// Optional note field containing the `[sound:...]` tag for sentence audio.
@@ -122,7 +168,7 @@ impl DeckConfig {
                     bail!("Media directory path cannot be empty");
                 }
             }
-            DeckSource::AnkiConnect { endpoint_url } => {
+            DeckSource::AnkiConnect { endpoint_url, .. } => {
                 let trimmed = endpoint_url.trim();
                 if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
                     bail!("AnkiConnect endpoint URL must start with http:// or https://");
@@ -130,6 +176,11 @@ impl DeckConfig {
             }
         }
         self.field_mapping.validate()
+    }
+
+    /// Returns the resolved `collection.media` directory path for this deck's source, if known.
+    pub fn resolved_media_dir(&self) -> Option<PathBuf> {
+        self.source.resolved_media_dir()
     }
 }
 
@@ -491,6 +542,9 @@ pub struct AnkiCard {
     pub kana: String,
     /// Optional example sentence text.
     pub sentence: Option<String>,
+    /// Optional kana reading extracted for the example sentence.
+    #[serde(default)]
+    pub sentence_kana: Option<String>,
     /// Extracted audio filename for the word.
     pub word_audio: String,
     /// Optional extracted audio filename for the sentence.
@@ -1824,6 +1878,23 @@ impl PracticeTargetClip {
     }
 }
 
+/// Resolved target kana sequence for mora scoring on a card's active clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoraTargetResolution {
+    /// Scorable kana sequence ready for mora segmentation and CTC scoring.
+    Ready {
+        /// Target kana string (word reading or sentence reading).
+        kana: String,
+        /// Whether this reading represents the example sentence rather than the base word.
+        is_sentence: bool,
+    },
+    /// Sentence clip is selected, but the sentence contains unannotated kanji and no sentence kana field is mapped.
+    MissingSentenceKana {
+        /// Raw example sentence text that lacks a full kana reading.
+        sentence_text: String,
+    },
+}
+
 /// Precomputed normalized reference pitch contour ready for canvas overlay rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceContourPreview {
@@ -2303,6 +2374,7 @@ mod tests {
             word_field: "Expression".to_string(),
             kana_field: "Reading".to_string(),
             sentence_field: Some("Sentence".to_string()),
+            sentence_kana_field: None,
             word_audio_field: "WordAudio".to_string(),
             sentence_audio_field: Some("SentenceAudio".to_string()),
         }
@@ -2343,6 +2415,7 @@ mod tests {
             deck_name: "Core 2k".to_string(),
             source: DeckSource::AnkiConnect {
                 endpoint_url: "localhost:8765".to_string(),
+                media_dir: None,
             },
             field_mapping: valid_mapping(),
             last_synced_at: None,
@@ -2360,6 +2433,7 @@ mod tests {
             word: "靴".to_string(),
             kana: "くつ".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "kutsu.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -2554,7 +2628,7 @@ mod tests {
     fn nav_tab_has_three_tabs_without_setup_and_deck_sync_report_formats() {
         assert_eq!(
             NavTab::ALL,
-            [NavTab::Practice, NavTab::Dashboard, NavTab::Settings]
+            [NavTab::Dashboard, NavTab::Practice, NavTab::Settings]
         );
         let report = DeckSyncReport {
             deck_name: "Core 2k".to_string(),
@@ -2767,15 +2841,37 @@ mod tests {
         };
         assert_eq!(zero_rate.duration_ms(), 0);
 
-        let config = DeckConfig {
+        let mut config = DeckConfig {
             deck_name: "Core 2k".to_string(),
             source: DeckSource::AnkiConnect {
                 endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: Some(PathBuf::from("/tmp/anki/collection.media")),
             },
             field_mapping: valid_mapping(),
             last_synced_at: Some(sample_time()),
             flagged_audio_count: 1,
         };
+        assert_eq!(
+            config.resolved_media_dir(),
+            Some(PathBuf::from("/tmp/anki/collection.media"))
+        );
+        config
+            .source
+            .set_media_dir(PathBuf::from("/tmp/anki2/collection.media"));
+        assert_eq!(
+            config.resolved_media_dir(),
+            Some(PathBuf::from("/tmp/anki2/collection.media"))
+        );
+
+        let local_empty_media = DeckSource::LocalCollection {
+            collection_path: PathBuf::from("/tmp/profile/collection.anki2"),
+            media_dir: PathBuf::new(),
+        };
+        assert_eq!(
+            local_empty_media.resolved_media_dir(),
+            Some(PathBuf::from("/tmp/profile/collection.media"))
+        );
+
         let mut saved_mappings = BTreeMap::new();
         saved_mappings.insert("Core 2k".to_string(), valid_mapping());
         let workspace = DeckWorkspaceConfig {
@@ -2794,6 +2890,39 @@ mod tests {
         let encoded = serde_json::to_string(&workspace)?;
         let decoded: DeckWorkspaceConfig = serde_json::from_str(&encoded)?;
         assert_eq!(workspace, decoded);
+
+        let v08_deck_json = r#"{
+            "deck_name": "Legacy Deck",
+            "source": { "AnkiConnect": { "endpoint_url": "http://127.0.0.1:8765" } },
+            "field_mapping": {
+                "word_field": "Expression",
+                "kana_field": "Reading",
+                "sentence_field": "Sentence",
+                "word_audio_field": "WordAudio",
+                "sentence_audio_field": null
+            },
+            "last_synced_at": null,
+            "flagged_audio_count": 0
+        }"#;
+        let legacy_config: DeckConfig = serde_json::from_str(v08_deck_json)?;
+        assert_eq!(legacy_config.resolved_media_dir(), None);
+        assert_eq!(legacy_config.field_mapping.sentence_kana_field, None);
+
+        let v08_card_json = r#"{
+            "card_id": 1,
+            "note_id": 2,
+            "deck_name": "Legacy Deck",
+            "word": "水",
+            "kana": "みず",
+            "sentence": "水を飲む。",
+            "word_audio": "mizu.mp3",
+            "sentence_audio": "mizu_s.mp3",
+            "anki_queue": 2,
+            "audio_issues": [],
+            "last_pitch_error_percent": null
+        }"#;
+        let legacy_card: AnkiCard = serde_json::from_str(v08_card_json)?;
+        assert_eq!(legacy_card.sentence_kana, None);
         Ok(())
     }
 
@@ -2813,6 +2942,7 @@ mod tests {
             word: "水".to_string(),
             kana: "みず".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "mizu.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
@@ -2826,6 +2956,7 @@ mod tests {
             word: "靴".to_string(),
             kana: "くつ".to_string(),
             sentence: None,
+            sentence_kana: None,
             word_audio: "missing.mp3".to_string(),
             sentence_audio: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
