@@ -239,6 +239,75 @@ pub fn dtw_distance_to_error_percent(dtw_distance_semitones: f32) -> f32 {
     ((dtw_distance_semitones / 6.0) * 100.0).clamp(0.0, 100.0)
 }
 
+/// Resamples a mono `f32` audio buffer from `from_rate` to `to_rate` using a Hann-windowed sinc FIR filter.
+pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
+    if from_rate == 0 || to_rate == 0 {
+        bail!("Resampling requires positive input and output sample rates");
+    }
+    if samples.is_empty() || from_rate == to_rate {
+        return Ok(samples.to_vec());
+    }
+
+    const HALF_TAPS: isize = 16;
+    let ratio = f64::from(to_rate) / f64::from(from_rate);
+    let cutoff = ratio.min(1.0) * 0.95;
+    let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
+    let mut output = Vec::with_capacity(out_len);
+
+    for out_idx in 0..out_len {
+        let src_pos = (out_idx as f64) / ratio;
+        let center = src_pos.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+
+        for tap in (center - HALF_TAPS)..=(center + HALF_TAPS) {
+            if tap < 0 || (tap as usize) >= samples.len() {
+                continue;
+            }
+            let delta = src_pos - (tap as f64);
+            let window_arg = delta / (HALF_TAPS as f64);
+            if window_arg.abs() >= 1.0 {
+                continue;
+            }
+            let hann = 0.5 * (1.0 + (std::f64::consts::PI * window_arg).cos());
+            let sinc = if delta.abs() < 1e-9 {
+                cutoff
+            } else {
+                let x = std::f64::consts::PI * cutoff * delta;
+                x.sin() / (std::f64::consts::PI * delta)
+            };
+            let weight = hann * sinc;
+            let sample = samples[tap as usize];
+            if sample.is_finite() {
+                acc += f64::from(sample) * weight;
+            }
+            weight_sum += weight;
+        }
+
+        let normalized = if weight_sum.abs() > 1e-12 {
+            (acc / weight_sum) as f32
+        } else {
+            0.0
+        };
+        output.push(normalized);
+    }
+
+    Ok(output)
+}
+
+/// Prepends and appends `pad_ms` milliseconds of silence to a mono audio buffer.
+pub fn pad_silence(samples: &[f32], sample_rate: u32, pad_ms: u64) -> Vec<f32> {
+    if sample_rate == 0 || pad_ms == 0 {
+        return samples.to_vec();
+    }
+    let pad_samples = ((u64::from(sample_rate).saturating_mul(pad_ms)) / 1000) as usize;
+    let mut padded = Vec::with_capacity(pad_samples.saturating_mul(2).saturating_add(samples.len()));
+    padded.resize(pad_samples, 0.0);
+    padded.extend_from_slice(samples);
+    padded.resize(padded.len() + pad_samples, 0.0);
+    padded
+}
+
 /// Compares reference and user audio buffers to produce a complete [`PitchAnalysis`].
 #[allow(dead_code)]
 pub fn analyze_pitch_contour(
@@ -417,5 +486,57 @@ mod tests {
             "expected pitch-preserving 0.75x stretch near {orig_median:.1} Hz, got {slow_median:.1} Hz"
         );
         Ok(())
+    }
+
+    #[test]
+    fn resample_mono_preserves_tone_attenuates_aliasing_and_validates_rates() -> Result<()> {
+        assert!(resample_mono(&[0.1, 0.2], 0, 16_000).is_err());
+        assert!(resample_mono(&[0.1, 0.2], 16_000, 0).is_err());
+
+        let empty = resample_mono(&[], 48_000, 16_000)?;
+        assert!(empty.is_empty());
+
+        let identity = vec![0.25_f32, -0.5, 0.75];
+        assert_eq!(resample_mono(&identity, 16_000, 16_000)?, identity);
+
+        let tone_48k = constant_sine(48_000, 400, 440.0, 0.5);
+        let resampled = resample_mono(&tone_48k.samples, 48_000, 16_000)?;
+        assert_eq!(resampled.len(), 16_000 * 400 / 1000);
+
+        let f0 = extract_f0_contour(
+            &DecodedAudio {
+                samples: resampled,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            &PitchExtractionConfig::default(),
+        )?;
+        let (_, median_hz) = normalize_to_semitones(&f0)?;
+        assert!(
+            (median_hz - 440.0).abs() < 3.0,
+            "expected 440 Hz tone preserved after 48k->16k resample, got {median_hz:.2} Hz"
+        );
+
+        let high_freq_48k = constant_sine(48_000, 300, 12_000.0, 0.5);
+        let attenuated = resample_mono(&high_freq_48k.samples, 48_000, 16_000)?;
+        let inner = &attenuated[32..attenuated.len() - 32];
+        let (rms, _) = compute_rms_and_peak(inner);
+        assert!(
+            rms < 0.03,
+            "expected 12 kHz above 8 kHz Nyquist to be attenuated, got RMS {rms:.4}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pad_silence_prepends_and_appends_requested_duration() {
+        let input = vec![0.25_f32; 100];
+        let padded = pad_silence(&input, 16_000, 150);
+        assert_eq!(padded.len(), 2_400 + 100 + 2_400);
+        assert!(padded[..2_400].iter().all(|&s| s == 0.0));
+        assert!(padded[2_400..2_500].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(padded[2_500..].iter().all(|&s| s == 0.0));
+
+        assert_eq!(pad_silence(&input, 16_000, 0), input);
     }
 }
