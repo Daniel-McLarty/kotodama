@@ -238,6 +238,43 @@ impl DeckAudioReport {
     }
 }
 
+/// Summary of an incremental Anki deck import or sync into Kotodama's local SQLite store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckSyncReport {
+    /// Name of the synced Anki deck.
+    pub deck_name: String,
+    /// Number of newly graduated cards added to local storage.
+    pub added_cards: usize,
+    /// Number of existing cards whose text, audio, or warning metadata changed.
+    pub updated_cards: usize,
+    /// Number of previously imported cards no longer present in the Anki deck.
+    pub removed_cards: usize,
+    /// Total graduated cards currently persisted for the deck after syncing.
+    pub total_cards: usize,
+    /// Number of per-deck excluded cards preserved across the sync.
+    pub preserved_exclusions: usize,
+    /// Number of local FSRS card scheduling states preserved across the sync.
+    pub preserved_fsrs_states: usize,
+    /// Audio pre-flight validation summary for the synced deck.
+    pub audio_report: DeckAudioReport,
+}
+
+impl DeckSyncReport {
+    /// Formats a concise one-line summary of an incremental Anki deck sync.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Synced '{}': +{} new, {} updated, {} removed ({} total; {} FSRS states & {} exclusions preserved).",
+            self.deck_name,
+            self.added_cards,
+            self.updated_cards,
+            self.removed_cards,
+            self.total_cards,
+            self.preserved_fsrs_states,
+            self.preserved_exclusions
+        )
+    }
+}
+
 /// Persisted deck workspace containing the active deck, field mappings, and card exclusions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckWorkspaceConfig {
@@ -1014,6 +1051,43 @@ pub struct DailyStreak {
 }
 
 impl DailyStreak {
+    /// Reconciles daily goal and streak counters against the current local calendar date `today`.
+    ///
+    /// Resets daily counters when at least one calendar day has elapsed since `last_practice_date`,
+    /// and breaks the active streak when more than one calendar day has elapsed. Returns `true`
+    /// when any persisted field changed.
+    pub fn refresh_for_date(&mut self, today: NaiveDate) -> bool {
+        let Some(last_date) = self.last_practice_date else {
+            let changed = self.current_streak_days != 0
+                || self.cards_practiced_today != 0
+                || self.minutes_practiced_today != 0;
+            self.current_streak_days = 0;
+            self.cards_practiced_today = 0;
+            self.minutes_practiced_today = 0;
+            return changed;
+        };
+
+        let elapsed_days = today.signed_duration_since(last_date).num_days();
+        if elapsed_days <= 0 {
+            return false;
+        }
+
+        let mut changed = false;
+        if self.cards_practiced_today != 0 {
+            self.cards_practiced_today = 0;
+            changed = true;
+        }
+        if self.minutes_practiced_today != 0 {
+            self.minutes_practiced_today = 0;
+            changed = true;
+        }
+        if elapsed_days > 1 && self.current_streak_days != 0 {
+            self.current_streak_days = 0;
+            changed = true;
+        }
+        changed
+    }
+
     /// Records a completed practice session for `date` and updates streak counters.
     #[allow(dead_code)]
     pub fn record_practice(
@@ -1386,8 +1460,19 @@ pub struct RecordedTake {
     pub stop_reason: CaptureStopReason,
 }
 
+/// Minimum supported microphone software input gain multiplier (`0.25x`).
+pub const MIN_MIC_INPUT_GAIN: f32 = 0.25;
+/// Maximum supported microphone software input gain multiplier (`3.0x`).
+pub const MAX_MIC_INPUT_GAIN: f32 = 3.0;
+/// Default unity microphone software input gain multiplier (`1.0x`).
+pub const DEFAULT_MIC_INPUT_GAIN: f32 = 1.0;
+
 fn default_vad_rms_threshold() -> f32 {
     0.025
+}
+
+fn default_mic_input_gain() -> f32 {
+    DEFAULT_MIC_INPUT_GAIN
 }
 
 /// User-configurable ergonomics, audio, and scheduling settings.
@@ -1403,6 +1488,9 @@ pub struct AppSettings {
     /// Minimum RMS speech threshold used by VAD silence detection and calibration.
     #[serde(default = "default_vad_rms_threshold")]
     pub vad_rms_threshold: f32,
+    /// Software microphone input gain multiplier applied prior to VAD and scoring (`0.25..=3.0`).
+    #[serde(default = "default_mic_input_gain")]
+    pub mic_input_gain: f32,
     /// Optional preferred microphone device name (`None` uses the system default).
     #[serde(default)]
     pub preferred_input_device: Option<String>,
@@ -1414,6 +1502,9 @@ pub struct AppSettings {
     pub daily_goal: DailyGoal,
     /// Score-to-FSRS rating threshold configuration.
     pub score_thresholds: ScoreThresholds,
+    /// Automatically check the connected Anki source for new learned cards on launch.
+    #[serde(default)]
+    pub auto_sync_deck_on_launch: bool,
 }
 
 impl Default for AppSettings {
@@ -1423,11 +1514,13 @@ impl Default for AppSettings {
             auto_stop_vad: true,
             vad_silence_ms: 1000,
             vad_rms_threshold: default_vad_rms_threshold(),
+            mic_input_gain: DEFAULT_MIC_INPUT_GAIN,
             preferred_input_device: None,
             playback_speed: PlaybackSpeed::Normal,
             blind_mode: false,
             daily_goal: DailyGoal::default(),
             score_thresholds: ScoreThresholds::default(),
+            auto_sync_deck_on_launch: false,
         }
     }
 }
@@ -2252,6 +2345,58 @@ mod tests {
     }
 
     #[test]
+    fn daily_streak_refresh_resets_daily_goal_next_day_and_breaks_streak_after_missed_day() {
+        let mut streak = DailyStreak::default();
+        let day1 = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap_or(NaiveDate::MIN);
+        let day2 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
+        let day4 = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN);
+
+        assert!(!streak.refresh_for_date(day1));
+
+        streak.record_practice(day1, 8, 5);
+        assert!(!streak.refresh_for_date(day1));
+        assert_eq!(streak.cards_practiced_today, 8);
+        assert_eq!(streak.minutes_practiced_today, 5);
+        assert_eq!(streak.current_streak_days, 1);
+
+        assert!(streak.refresh_for_date(day2));
+        assert_eq!(streak.cards_practiced_today, 0);
+        assert_eq!(streak.minutes_practiced_today, 0);
+        assert_eq!(streak.current_streak_days, 1);
+        assert_eq!(streak.longest_streak_days, 1);
+        assert!(!streak.refresh_for_date(day2));
+
+        streak.record_practice(day2, 1, 0);
+        assert_eq!(streak.current_streak_days, 2);
+        assert_eq!(streak.longest_streak_days, 2);
+
+        assert!(streak.refresh_for_date(day4));
+        assert_eq!(streak.cards_practiced_today, 0);
+        assert_eq!(streak.minutes_practiced_today, 0);
+        assert_eq!(streak.current_streak_days, 0);
+        assert_eq!(streak.longest_streak_days, 2);
+        assert_eq!(streak.total_sessions, 2);
+    }
+
+    #[test]
+    fn deck_sync_report_formats_summary_line() {
+        let report = DeckSyncReport {
+            deck_name: "Core 2k".to_string(),
+            added_cards: 5,
+            updated_cards: 2,
+            removed_cards: 1,
+            total_cards: 120,
+            preserved_exclusions: 3,
+            preserved_fsrs_states: 40,
+            audio_report: DeckAudioReport::default(),
+        };
+        assert_eq!(
+            report.summary_line(),
+            "Synced 'Core 2k': +5 new, 2 updated, 1 removed (120 total; 40 FSRS states & 3 exclusions preserved)."
+        );
+    }
+
+    #[test]
     fn theme_preference_resolves_and_cycles_deterministically() {
         assert_eq!(ThemePreference::default(), ThemePreference::System);
         assert_eq!(ThemePreference::System.resolve(Some(true)), ResolvedTheme::Dark);
@@ -2274,11 +2419,13 @@ mod tests {
             auto_stop_vad: false,
             vad_silence_ms: 1200,
             vad_rms_threshold: 0.04,
+            mic_input_gain: 1.75,
             preferred_input_device: Some("Studio USB Mic".to_string()),
             playback_speed: PlaybackSpeed::Slow,
             blind_mode: true,
             daily_goal: DailyGoal::Minutes(15),
             score_thresholds: ScoreThresholds::default(),
+            auto_sync_deck_on_launch: true,
         };
         let encoded = serde_json::to_string(&settings)?;
         let decoded: AppSettings = serde_json::from_str(&encoded)?;
@@ -2296,6 +2443,8 @@ mod tests {
         let migrated: AppSettings = serde_json::from_str(legacy_json)?;
         assert_eq!(migrated.theme_preference, ThemePreference::System);
         assert!((migrated.vad_rms_threshold - 0.025).abs() < 1e-6);
+        assert!((migrated.mic_input_gain - DEFAULT_MIC_INPUT_GAIN).abs() < 1e-6);
+        assert!(!migrated.auto_sync_deck_on_launch);
         assert_eq!(migrated.preferred_input_device, None);
         Ok(())
     }

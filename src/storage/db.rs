@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::models::{
-    CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak, DashboardSnapshot, ExportBundle,
-    FsrsCardState, FsrsRating, KanaStats, MoraAttempt, PitchErrorLogEntry, PracticeMode,
-    ReviewLogEntry,
+    AnkiCard, AudioQualityIssue, CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak,
+    DashboardSnapshot, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport,
+    DeckWorkspaceConfig, ExportBundle, FieldMapping, FsrsCardState, FsrsRating, KanaStats,
+    MoraAttempt, PitchErrorLogEntry, PracticeMode, ReviewLogEntry,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -96,6 +97,44 @@ CREATE TABLE IF NOT EXISTS kana_confusion_counts (
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (expected_kana, heard_label)
 );
+
+CREATE TABLE IF NOT EXISTS deck_configs (
+    deck_name TEXT PRIMARY KEY,
+    source_json TEXT NOT NULL,
+    field_mapping_json TEXT NOT NULL,
+    last_synced_at TEXT,
+    flagged_audio_count INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    audio_report_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS deck_field_mappings (
+    deck_name TEXT PRIMARY KEY,
+    field_mapping_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS imported_cards (
+    deck_name TEXT NOT NULL,
+    card_id INTEGER NOT NULL,
+    note_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    kana TEXT NOT NULL,
+    sentence TEXT,
+    word_audio TEXT NOT NULL,
+    sentence_audio TEXT,
+    anki_queue INTEGER NOT NULL DEFAULT 2,
+    audio_issues_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (deck_name, card_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_imported_cards_deck_name ON imported_cards (deck_name);
+
+CREATE TABLE IF NOT EXISTS excluded_cards (
+    deck_name TEXT NOT NULL,
+    card_id INTEGER NOT NULL,
+    display_label TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (deck_name, card_id)
+);
 "#;
 
 /// Local SQLite store managing independent FSRS scheduling, streaks, review history, and kana stats.
@@ -176,9 +215,364 @@ impl KotodamaDb {
         load_daily_streak_conn(&self.conn)
     }
 
+    /// Loads the persisted [`DailyStreak`] reconciled against `today` without mutating SQLite.
+    pub fn load_daily_streak_for_date(&self, today: NaiveDate) -> Result<DailyStreak> {
+        let mut streak = load_daily_streak_conn(&self.conn)?;
+        streak.refresh_for_date(today);
+        Ok(streak)
+    }
+
+    /// Reconciles persisted daily goal and streak counters against `today`, saving changes to SQLite.
+    pub fn reconcile_daily_streak_for_date(&self, today: NaiveDate) -> Result<DailyStreak> {
+        let mut streak = load_daily_streak_conn(&self.conn)?;
+        if streak.refresh_for_date(today) {
+            save_daily_streak_conn(&self.conn, &streak)?;
+        }
+        Ok(streak)
+    }
+
     /// Persists the given [`DailyStreak`] record in SQLite.
     pub fn save_daily_streak(&self, streak: &DailyStreak) -> Result<()> {
         save_daily_streak_conn(&self.conn, streak)
+    }
+
+    /// Persists active deck configuration, saved field mappings, and excluded card IDs in SQLite.
+    pub fn save_deck_workspace_metadata(&mut self, workspace: &DeckWorkspaceConfig) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .context("Failed to start SQLite transaction for deck workspace metadata")?;
+
+        tx.execute("UPDATE deck_configs SET is_active = 0", [])
+            .context("Failed to clear active deck flag in SQLite")?;
+
+        if let Some(active) = &workspace.active_deck {
+            active.validate()?;
+            upsert_deck_config_tx(&tx, active, None, false)?;
+            upsert_field_mapping_tx(&tx, &active.deck_name, &active.field_mapping)?;
+        }
+
+        for (deck_name, mapping) in &workspace.saved_mappings {
+            upsert_field_mapping_tx(&tx, deck_name, mapping)?;
+        }
+
+        tx.execute("DELETE FROM excluded_cards", [])
+            .context("Failed to refresh excluded cards table in SQLite")?;
+        {
+            let mut insert_excluded = tx
+                .prepare(
+                    "INSERT INTO excluded_cards (deck_name, card_id, display_label)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .context("Failed to prepare excluded_cards insert statement")?;
+
+            for (deck_name, card_ids) in &workspace.excluded_card_ids {
+                for &card_id in card_ids {
+                    let label = workspace
+                        .excluded_card_labels
+                        .get(&card_id)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    insert_excluded
+                        .execute(params![deck_name, card_id, label])
+                        .with_context(|| {
+                            format!("Failed to persist excluded card {card_id} for deck '{deck_name}'")
+                        })?;
+                }
+            }
+        }
+
+        tx.commit()
+            .context("Failed to commit deck workspace metadata transaction")?;
+        Ok(())
+    }
+
+    /// Loads active deck configuration, per-deck field mappings, and card exclusions from SQLite.
+    pub fn load_deck_workspace_metadata(&self) -> Result<DeckWorkspaceConfig> {
+        let active_deck = self
+            .conn
+            .query_row(
+                "SELECT deck_name, source_json, field_mapping_json, last_synced_at, flagged_audio_count
+                 FROM deck_configs
+                 WHERE is_active = 1
+                 LIMIT 1",
+                [],
+                |row| {
+                    let deck_name: String = row.get(0)?;
+                    let source_json: String = row.get(1)?;
+                    let mapping_json: String = row.get(2)?;
+                    let last_synced_raw: Option<String> = row.get(3)?;
+                    let flagged_audio_count =
+                        usize::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
+                    Ok((
+                        deck_name,
+                        source_json,
+                        mapping_json,
+                        last_synced_raw,
+                        flagged_audio_count,
+                    ))
+                },
+            )
+            .optional()
+            .context("Failed to load active deck configuration from SQLite")?
+            .map(
+                |(deck_name, source_json, mapping_json, last_synced_raw, flagged_audio_count)| -> Result<DeckConfig> {
+                    let source: DeckSource = serde_json::from_str(&source_json).with_context(|| {
+                        format!("Failed to parse DeckSource JSON for '{deck_name}'")
+                    })?;
+                    let field_mapping: FieldMapping =
+                        serde_json::from_str(&mapping_json).with_context(|| {
+                            format!("Failed to parse FieldMapping JSON for '{deck_name}'")
+                        })?;
+                    let last_synced_at = last_synced_raw
+                        .as_deref()
+                        .map(parse_utc)
+                        .transpose()?;
+                    Ok(DeckConfig {
+                        deck_name,
+                        source,
+                        field_mapping,
+                        last_synced_at,
+                        flagged_audio_count,
+                    })
+                },
+            )
+            .transpose()?;
+
+        let mut mapping_stmt = self
+            .conn
+            .prepare(
+                "SELECT deck_name, field_mapping_json
+                 FROM deck_field_mappings
+                 ORDER BY deck_name ASC",
+            )
+            .context("Failed to prepare deck_field_mappings query")?;
+        let mapping_rows = mapping_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .context("Failed to query deck_field_mappings")?;
+        let mut saved_mappings = BTreeMap::new();
+        for row in mapping_rows {
+            let (deck_name, mapping_json) =
+                row.context("Failed to read deck_field_mappings row")?;
+            let mapping: FieldMapping = serde_json::from_str(&mapping_json).with_context(|| {
+                format!("Failed to parse saved field mapping for deck '{deck_name}'")
+            })?;
+            saved_mappings.insert(deck_name, mapping);
+        }
+
+        let mut excluded_stmt = self
+            .conn
+            .prepare(
+                "SELECT deck_name, card_id, display_label
+                 FROM excluded_cards
+                 ORDER BY deck_name ASC, card_id ASC",
+            )
+            .context("Failed to prepare excluded_cards query")?;
+        let excluded_rows = excluded_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .context("Failed to query excluded_cards")?;
+        let mut excluded_card_ids: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        let mut excluded_card_labels: BTreeMap<i64, String> = BTreeMap::new();
+        for row in excluded_rows {
+            let (deck_name, card_id, display_label) =
+                row.context("Failed to read excluded_cards row")?;
+            excluded_card_ids
+                .entry(deck_name)
+                .or_default()
+                .insert(card_id);
+            if !display_label.trim().is_empty() {
+                excluded_card_labels.insert(card_id, display_label);
+            }
+        }
+
+        Ok(DeckWorkspaceConfig {
+            active_deck,
+            saved_mappings,
+            excluded_card_ids,
+            excluded_card_labels,
+        })
+    }
+
+    /// Loads the persisted [`DeckAudioReport`] for the currently active deck, if recorded.
+    pub fn load_active_deck_audio_report(&self) -> Result<Option<DeckAudioReport>> {
+        let raw_opt: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT audio_report_json
+                 FROM deck_configs
+                 WHERE is_active = 1
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to query active deck audio report from SQLite")?;
+
+        match raw_opt.flatten() {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+                .context("Failed to parse persisted DeckAudioReport JSON")
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Loads persisted learned [`AnkiCard`] rows for `deck_name`, hydrated with latest pitch errors.
+    pub fn load_imported_cards(&self, deck_name: &str) -> Result<Vec<AnkiCard>> {
+        let latest_pitch = self.latest_pitch_errors_by_card()?;
+        load_imported_cards_conn(&self.conn, deck_name, &latest_pitch)
+    }
+
+    /// Incrementally syncs `incoming_cards` and `config` into SQLite while preserving FSRS states,
+    /// review history, kana stats, and per-deck card exclusions.
+    pub fn sync_imported_deck(
+        &mut self,
+        config: &DeckConfig,
+        incoming_cards: &[AnkiCard],
+        audio_report: &DeckAudioReport,
+    ) -> Result<DeckSyncReport> {
+        config.validate()?;
+
+        let tx = self
+            .conn
+            .transaction()
+            .context("Failed to start incremental deck sync SQLite transaction")?;
+
+        let existing_cards: HashMap<i64, AnkiCard> =
+            load_imported_cards_conn(&tx, &config.deck_name, &BTreeMap::new())?
+                .into_iter()
+                .map(|card| (card.card_id, card))
+                .collect();
+
+        let preserved_exclusions = usize::try_from(
+            tx.query_row(
+                "SELECT COUNT(*) FROM excluded_cards WHERE deck_name = ?1",
+                params![config.deck_name],
+                |row| row.get::<_, i64>(0),
+            )
+            .context("Failed to count preserved deck exclusions")?,
+        )
+        .unwrap_or(0);
+
+        let preserved_fsrs_states = usize::try_from(
+            tx.query_row("SELECT COUNT(*) FROM fsrs_card_states", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .context("Failed to count preserved FSRS card states")?,
+        )
+        .unwrap_or(0);
+
+        let mut deduplicated_incoming: BTreeMap<i64, &AnkiCard> = BTreeMap::new();
+        for card in incoming_cards {
+            deduplicated_incoming.insert(card.card_id, card);
+        }
+
+        let mut added_cards = 0_usize;
+        let mut updated_cards = 0_usize;
+
+        {
+            let mut upsert_card = tx
+                .prepare(
+                    "INSERT INTO imported_cards (
+                         deck_name, card_id, note_id, word, kana, sentence,
+                         word_audio, sentence_audio, anki_queue, audio_issues_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(deck_name, card_id) DO UPDATE SET
+                         note_id = excluded.note_id,
+                         word = excluded.word,
+                         kana = excluded.kana,
+                         sentence = excluded.sentence,
+                         word_audio = excluded.word_audio,
+                         sentence_audio = excluded.sentence_audio,
+                         anki_queue = excluded.anki_queue,
+                         audio_issues_json = excluded.audio_issues_json",
+                )
+                .context("Failed to prepare imported_cards upsert statement")?;
+
+            for (&card_id, card) in &deduplicated_incoming {
+                let is_changed = match existing_cards.get(&card_id) {
+                    None => {
+                        added_cards = added_cards.saturating_add(1);
+                        true
+                    }
+                    Some(prev) => imported_card_content_changed(prev, card),
+                };
+
+                if is_changed {
+                    if existing_cards.contains_key(&card_id) {
+                        updated_cards = updated_cards.saturating_add(1);
+                    }
+                    let issues_json = serde_json::to_string(&card.audio_issues)
+                        .context("Failed to serialize card audio_issues JSON")?;
+                    upsert_card
+                        .execute(params![
+                            config.deck_name,
+                            card.card_id,
+                            card.note_id,
+                            card.word,
+                            card.kana,
+                            card.sentence.as_deref(),
+                            card.word_audio,
+                            card.sentence_audio.as_deref(),
+                            i64::from(card.anki_queue),
+                            issues_json,
+                        ])
+                        .with_context(|| {
+                            format!(
+                                "Failed to upsert imported card {} for deck '{}'",
+                                card.card_id, config.deck_name
+                            )
+                        })?;
+                }
+            }
+        }
+
+        let mut removed_cards = 0_usize;
+        {
+            let mut delete_card = tx
+                .prepare("DELETE FROM imported_cards WHERE deck_name = ?1 AND card_id = ?2")
+                .context("Failed to prepare imported_cards delete statement")?;
+
+            for existing_id in existing_cards.keys() {
+                if !deduplicated_incoming.contains_key(existing_id) {
+                    delete_card
+                        .execute(params![config.deck_name, existing_id])
+                        .with_context(|| {
+                            format!(
+                                "Failed to remove deleted Anki card {existing_id} from deck '{}'",
+                                config.deck_name
+                            )
+                        })?;
+                    removed_cards = removed_cards.saturating_add(1);
+                }
+            }
+        }
+
+        tx.execute("UPDATE deck_configs SET is_active = 0", [])
+            .context("Failed to clear active deck flag during sync")?;
+        upsert_deck_config_tx(&tx, config, Some(audio_report), true)?;
+        upsert_field_mapping_tx(&tx, &config.deck_name, &config.field_mapping)?;
+
+        tx.commit()
+            .context("Failed to commit incremental deck sync transaction")?;
+
+        Ok(DeckSyncReport {
+            deck_name: config.deck_name.clone(),
+            added_cards,
+            updated_cards,
+            removed_cards,
+            total_cards: deduplicated_incoming.len(),
+            preserved_exclusions,
+            preserved_fsrs_states,
+            audio_report: audio_report.clone(),
+        })
     }
 
     /// Records completed practice activity for `date`, updating and persisting the daily streak.
@@ -412,7 +806,12 @@ impl KotodamaDb {
 
     /// Loads streaks, daily accuracy trends, per-kana stats, and per-card pitch error history for the Dashboard.
     pub fn load_dashboard_snapshot(&self) -> Result<DashboardSnapshot> {
-        let streak = self.load_daily_streak()?;
+        self.load_dashboard_snapshot_for_date(Local::now().date_naive())
+    }
+
+    /// Loads dashboard analytics while reconciling daily goal and streak counters against `today`.
+    pub fn load_dashboard_snapshot_for_date(&self, today: NaiveDate) -> Result<DashboardSnapshot> {
+        let streak = self.reconcile_daily_streak_for_date(today)?;
         let reviews = self.list_review_logs(None)?;
         let kana_stats = self.list_all_kana_stats()?;
         let pitch_error_logs = self.list_pitch_error_logs()?;
@@ -588,7 +987,7 @@ impl KotodamaDb {
         Ok(ExportBundle {
             exported_at: Utc::now(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            streak: self.load_daily_streak()?,
+            streak: self.load_daily_streak_for_date(Local::now().date_naive())?,
             review_history: self.list_review_logs(None)?,
             kana_stats: self.list_all_kana_stats()?,
             pitch_error_logs: self.list_pitch_error_logs()?,
@@ -1025,6 +1424,162 @@ fn row_to_pitch_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PitchErr
     })())
 }
 
+fn upsert_deck_config_tx(
+    tx: &Transaction<'_>,
+    config: &DeckConfig,
+    audio_report: Option<&DeckAudioReport>,
+    overwrite_audio_report: bool,
+) -> Result<()> {
+    let source_json = serde_json::to_string(&config.source)
+        .with_context(|| format!("Failed to serialize DeckSource for '{}'", config.deck_name))?;
+    let mapping_json = serde_json::to_string(&config.field_mapping)
+        .with_context(|| format!("Failed to serialize FieldMapping for '{}'", config.deck_name))?;
+    let last_synced = config.last_synced_at.map(format_utc);
+    let report_json = audio_report
+        .map(serde_json::to_string)
+        .transpose()
+        .with_context(|| {
+            format!(
+                "Failed to serialize DeckAudioReport for '{}'",
+                config.deck_name
+            )
+        })?;
+
+    tx.execute(
+        "INSERT INTO deck_configs (
+             deck_name, source_json, field_mapping_json, last_synced_at,
+             flagged_audio_count, is_active, audio_report_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
+         ON CONFLICT(deck_name) DO UPDATE SET
+             source_json = excluded.source_json,
+             field_mapping_json = excluded.field_mapping_json,
+             last_synced_at = excluded.last_synced_at,
+             flagged_audio_count = excluded.flagged_audio_count,
+             is_active = 1,
+             audio_report_json = CASE
+                 WHEN ?7 THEN excluded.audio_report_json
+                 ELSE deck_configs.audio_report_json
+             END",
+        params![
+            config.deck_name,
+            source_json,
+            mapping_json,
+            last_synced,
+            i64::try_from(config.flagged_audio_count).unwrap_or(i64::MAX),
+            report_json,
+            i64::from(overwrite_audio_report),
+        ],
+    )
+    .with_context(|| format!("Failed to upsert deck_configs row for '{}'", config.deck_name))?;
+    Ok(())
+}
+
+fn upsert_field_mapping_tx(
+    tx: &Transaction<'_>,
+    deck_name: &str,
+    mapping: &FieldMapping,
+) -> Result<()> {
+    let mapping_json = serde_json::to_string(mapping)
+        .with_context(|| format!("Failed to serialize FieldMapping for '{deck_name}'"))?;
+    tx.execute(
+        "INSERT INTO deck_field_mappings (deck_name, field_mapping_json)
+         VALUES (?1, ?2)
+         ON CONFLICT(deck_name) DO UPDATE SET
+             field_mapping_json = excluded.field_mapping_json",
+        params![deck_name, mapping_json],
+    )
+    .with_context(|| format!("Failed to upsert deck_field_mappings row for '{deck_name}'"))?;
+    Ok(())
+}
+
+fn load_imported_cards_conn(
+    conn: &Connection,
+    deck_name: &str,
+    latest_pitch: &BTreeMap<i64, f32>,
+) -> Result<Vec<AnkiCard>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT card_id, note_id, word, kana, sentence, word_audio, sentence_audio,
+                    anki_queue, audio_issues_json
+             FROM imported_cards
+             WHERE deck_name = ?1
+             ORDER BY card_id ASC",
+        )
+        .with_context(|| format!("Failed to prepare imported_cards query for '{deck_name}'"))?;
+
+    let rows = stmt
+        .query_map(params![deck_name], |row| {
+            let card_id: i64 = row.get(0)?;
+            let note_id: i64 = row.get(1)?;
+            let word: String = row.get(2)?;
+            let kana: String = row.get(3)?;
+            let sentence: Option<String> = row.get(4)?;
+            let word_audio: String = row.get(5)?;
+            let sentence_audio: Option<String> = row.get(6)?;
+            let anki_queue = i32::try_from(row.get::<_, i64>(7)?).unwrap_or(AnkiCard::LEARNED_QUEUE);
+            let issues_json: String = row.get(8)?;
+            Ok((
+                card_id,
+                note_id,
+                word,
+                kana,
+                sentence,
+                word_audio,
+                sentence_audio,
+                anki_queue,
+                issues_json,
+            ))
+        })
+        .with_context(|| format!("Failed to query imported_cards for '{deck_name}'"))?;
+
+    let mut cards = Vec::new();
+    for row in rows {
+        let (
+            card_id,
+            note_id,
+            word,
+            kana,
+            sentence,
+            word_audio,
+            sentence_audio,
+            anki_queue,
+            issues_json,
+        ) = row.context("Failed to read imported_cards row")?;
+
+        let audio_issues: Vec<AudioQualityIssue> =
+            serde_json::from_str(&issues_json).with_context(|| {
+                format!("Failed to parse audio_issues_json for card {card_id} in '{deck_name}'")
+            })?;
+
+        cards.push(AnkiCard {
+            card_id,
+            note_id,
+            deck_name: deck_name.to_string(),
+            word,
+            kana,
+            sentence,
+            word_audio,
+            sentence_audio,
+            anki_queue,
+            audio_issues,
+            last_pitch_error_percent: latest_pitch.get(&card_id).copied(),
+        });
+    }
+
+    Ok(cards)
+}
+
+fn imported_card_content_changed(existing: &AnkiCard, incoming: &AnkiCard) -> bool {
+    existing.note_id != incoming.note_id
+        || existing.word != incoming.word
+        || existing.kana != incoming.kana
+        || existing.sentence != incoming.sentence
+        || existing.word_audio != incoming.word_audio
+        || existing.sentence_audio != incoming.sentence_audio
+        || existing.anki_queue != incoming.anki_queue
+        || existing.audio_issues != incoming.audio_issues
+}
+
 fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -1449,6 +2004,233 @@ mod tests {
                 .abs()
                 < 1e-4
         );
+        Ok(())
+    }
+
+    fn sample_deck_config(deck_name: &str) -> DeckConfig {
+        DeckConfig {
+            deck_name: deck_name.to_string(),
+            source: DeckSource::LocalCollection {
+                collection_path: std::path::PathBuf::from("/tmp/collection.anki2"),
+                media_dir: std::path::PathBuf::from("/tmp/collection.media"),
+            },
+            field_mapping: FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: Some("Sentence".to_string()),
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: Some("SentenceAudio".to_string()),
+            },
+            last_synced_at: Some(ts(2026, 11, 29, 9)),
+            flagged_audio_count: 1,
+        }
+    }
+
+    fn sample_card(deck_name: &str, card_id: i64, word: &str, kana: &str) -> AnkiCard {
+        AnkiCard {
+            card_id,
+            note_id: card_id * 10,
+            deck_name: deck_name.to_string(),
+            word: word.to_string(),
+            kana: kana.to_string(),
+            sentence: Some(format!("{word}の例文")),
+            word_audio: format!("word_{card_id}.mp3"),
+            sentence_audio: Some(format!("sent_{card_id}.mp3")),
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+        }
+    }
+
+    #[test]
+    fn deck_persistence_survives_db_reopen_with_cards_mappings_and_exclusions() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("kotodama.db");
+        let config = sample_deck_config("Core 2k");
+        let mut card1 = sample_card("Core 2k", 101, "水", "みず");
+        let mut card2 = sample_card("Core 2k", 102, "靴", "くつ");
+        card2.audio_issues = vec![AudioQualityIssue::MissingFile];
+        let report = DeckAudioReport {
+            total_cards: 2,
+            total_clips_checked: 4,
+            flagged_cards: 1,
+            missing_files: 1,
+            ..DeckAudioReport::default()
+        };
+
+        {
+            let mut db = KotodamaDb::open(&db_path)?;
+            let sync_report = db.sync_imported_deck(&config, &[card1.clone(), card2.clone()], &report)?;
+            assert_eq!(sync_report.added_cards, 2);
+            assert_eq!(sync_report.total_cards, 2);
+
+            let mut workspace = db.load_deck_workspace_metadata()?;
+            workspace.exclude_card("Core 2k", 102, Some(card2.display_label()));
+            db.save_deck_workspace_metadata(&workspace)?;
+        }
+
+        let reopened = KotodamaDb::open(&db_path)?;
+        let loaded_workspace = reopened.load_deck_workspace_metadata()?;
+        assert_eq!(loaded_workspace.active_deck, Some(config.clone()));
+        assert_eq!(
+            loaded_workspace.saved_mappings.get("Core 2k"),
+            Some(&config.field_mapping)
+        );
+        assert!(loaded_workspace.is_card_excluded("Core 2k", 102));
+        assert_eq!(
+            loaded_workspace.excluded_entries_for_deck("Core 2k"),
+            vec![(102, "靴 (くつ)".to_string())]
+        );
+
+        let loaded_report = reopened.load_active_deck_audio_report()?;
+        assert_eq!(loaded_report, Some(report));
+
+        card1.last_pitch_error_percent = None;
+        let loaded_cards = reopened.load_imported_cards("Core 2k")?;
+        assert_eq!(loaded_cards, vec![card1, card2]);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_sync_merges_cards_while_preserving_fsrs_history_and_exclusions() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let config = sample_deck_config("Core 2k");
+        let card1 = sample_card("Core 2k", 1, "水", "みず");
+        let card2 = sample_card("Core 2k", 2, "靴", "くつ");
+        let initial_report = DeckAudioReport {
+            total_cards: 2,
+            total_clips_checked: 4,
+            ..DeckAudioReport::default()
+        };
+        db.sync_imported_deck(&config, &[card1.clone(), card2.clone()], &initial_report)?;
+
+        let mut workspace = db.load_deck_workspace_metadata()?;
+        workspace.exclude_card("Core 2k", 2, Some(card2.display_label()));
+        db.save_deck_workspace_metadata(&workspace)?;
+
+        let review_time = ts(2026, 11, 28, 10);
+        let fsrs_state = FsrsCardState {
+            card_id: 1,
+            stability: 5.5,
+            stability_fast: 4.8,
+            difficulty: 4.2,
+            elapsed_days: 1,
+            scheduled_days: 6,
+            reps: 2,
+            lapses: 0,
+            due_at: review_time + Duration::days(6),
+            last_reviewed_at: Some(review_time),
+            last_rating: Some(FsrsRating::Good),
+        };
+        let review = ReviewLogEntry {
+            id: None,
+            card_id: 1,
+            deck_name: "Core 2k".to_string(),
+            word: "水".to_string(),
+            kana: "みず".to_string(),
+            practice_mode: PracticeMode::CombinedShadowing,
+            mora_accuracy_percent: Some(92.0),
+            pitch_error_percent: Some(9.5),
+            dtw_distance: Some(0.55),
+            combined_score_percent: 91.25,
+            recommended_rating: FsrsRating::Easy,
+            applied_rating: FsrsRating::Good,
+            was_manual_override: true,
+            duration_ms: 1800,
+            reviewed_at: review_time,
+        };
+        let attempts = vec![MoraAttempt {
+            card_id: 1,
+            expected_kana: "み".to_string(),
+            heard_kana: Some("み".to_string()),
+            confidence: 0.94,
+            recorded_at: review_time,
+        }];
+        db.commit_review_transaction(
+            &review,
+            &attempts,
+            &fsrs_state,
+            review_time.date_naive(),
+            1,
+            DailyGoal::Cards(10),
+        )?;
+
+        let mut updated_card1 = card1;
+        updated_card1.word_audio = "mizu_v2.mp3".to_string();
+        let new_card3 = sample_card("Core 2k", 3, "橋", "はし");
+        let sync_config = DeckConfig {
+            last_synced_at: Some(ts(2026, 11, 29, 8)),
+            flagged_audio_count: 0,
+            ..config
+        };
+        let sync_report = db.sync_imported_deck(
+            &sync_config,
+            &[updated_card1, card2, new_card3],
+            &DeckAudioReport {
+                total_cards: 3,
+                total_clips_checked: 6,
+                ..DeckAudioReport::default()
+            },
+        )?;
+
+        assert_eq!(sync_report.added_cards, 1);
+        assert_eq!(sync_report.updated_cards, 1);
+        assert_eq!(sync_report.removed_cards, 0);
+        assert_eq!(sync_report.total_cards, 3);
+        assert_eq!(sync_report.preserved_exclusions, 1);
+        assert_eq!(sync_report.preserved_fsrs_states, 1);
+
+        assert_eq!(db.get_fsrs_state(1)?, Some(fsrs_state.clone()));
+        assert_eq!(db.list_review_logs(None)?.len(), 1);
+        assert!(db.get_kana_stats("み")?.is_some());
+        assert!(db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 2));
+
+        let cards_after_first_sync = db.load_imported_cards("Core 2k")?;
+        assert_eq!(cards_after_first_sync.len(), 3);
+        assert_eq!(cards_after_first_sync[0].word_audio, "mizu_v2.mp3");
+        assert_eq!(cards_after_first_sync[0].last_pitch_error_percent, Some(9.5));
+
+        let second_sync = db.sync_imported_deck(
+            &sync_config,
+            &[cards_after_first_sync[0].clone(), cards_after_first_sync[1].clone()],
+            &initial_report,
+        )?;
+        assert_eq!(second_sync.removed_cards, 1);
+        assert_eq!(second_sync.total_cards, 2);
+        assert_eq!(db.get_fsrs_state(1)?, Some(fsrs_state));
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_daily_streak_resets_goal_at_midnight_and_breaks_streak_on_missed_day() -> Result<()> {
+        let db = KotodamaDb::open_in_memory()?;
+        let day1 = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap_or(NaiveDate::MIN);
+        let day2 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
+        let day3 = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap_or(NaiveDate::MIN);
+        let day4 = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN);
+
+        db.record_practice_activity(day1, 5, 3, DailyGoal::Cards(10))?;
+        let day2_streak = db.record_practice_activity(day2, 10, 4, DailyGoal::Cards(10))?;
+        assert_eq!(day2_streak.current_streak_days, 2);
+        assert_eq!(day2_streak.cards_practiced_today, 10);
+
+        let rolled_day3 = db.reconcile_daily_streak_for_date(day3)?;
+        assert_eq!(rolled_day3.cards_practiced_today, 0);
+        assert_eq!(rolled_day3.minutes_practiced_today, 0);
+        assert_eq!(rolled_day3.current_streak_days, 2);
+        assert_eq!(db.load_daily_streak()?.cards_practiced_today, 0);
+        assert_eq!(db.load_daily_streak()?.current_streak_days, 2);
+
+        let broken_day4 = db.reconcile_daily_streak_for_date(day4)?;
+        assert_eq!(broken_day4.cards_practiced_today, 0);
+        assert_eq!(broken_day4.minutes_practiced_today, 0);
+        assert_eq!(broken_day4.current_streak_days, 0);
+        assert_eq!(broken_day4.longest_streak_days, 2);
+
+        let snap_day4 = db.load_dashboard_snapshot_for_date(day4)?;
+        assert_eq!(snap_day4.streak.current_streak_days, 0);
+        assert_eq!(snap_day4.streak.longest_streak_days, 2);
+        assert_eq!(snap_day4.streak.cards_practiced_today, 0);
         Ok(())
     }
 }
