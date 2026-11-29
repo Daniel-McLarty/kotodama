@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-29
+
+### Added
+- **Verified Progress Reset**: Added `KotodamaDb::reset_all_progress` (`src/storage/db.rs`), a **Reset Progress** card in **Settings**, and an interactive confirmation modal (`Type RESET to confirm`) in `src/ui/mod.rs` that clears FSRS scheduling, review logs, pitch error history, per-kana stats/confusions, and daily streaks while keeping connected decks, field mappings, card exclusions, and preferences intact.
+- **About / Info Modal**: Made the sidebar footer version label clickable (`v0.9.0 · About`) to open an About modal showing the app title (`言霊 Kotodama`), version badge, creator (`Daniel McLarty`), license (`Mozilla Public License 2.0 (MPL-2.0)`), clickable/copyable GitHub Releases URL (`https://github.com/Daniel-McLarty/kotodama/releases`), local-first privacy & data paths, and open-source/ONNX model attributions.
+- **Sentence Kana / Furigana Field Mapping & Extraction**: Added `FieldMapping.sentence_kana_field`, `AnkiCard.sentence_kana` with SQLite schema migration (`imported_cards.sentence_kana`), automatic field suggestion and furigana extraction (`<ruby>/<rt>`, `漢字[かな]`, `漢字（かな）`, `漢字(かな)`) in `src/anki/reader.rs`, and `mora::resolve_card_mora_target` / `MoraTargetResolution` (`src/scoring/mora.rs`) supporting full-sentence kana segmentation including dialogue elongations and loanword digraphs.
+- **End-to-End Integration & Error-Path Tests (`src/main.rs`)**: Added `e2e_import_restart_sync_score_fsrs_rollover_and_export` (real `collection.anki2` + `collection.media/` WAVs, first-run Dashboard boot, import, GIGO validation, restart persistence, incremental sync, word & full-sentence scoring, FSRS review commits, +1/+3 day rollover, UTF-8 CSV/JSON export, and progress reset) and `e2e_error_paths_never_panic_on_missing_files_bad_schemas_offline_or_unplugged_audio`.
+
+### Changed
+- **Dashboard-First Startup Navigation**: Reordered `NavTab::ALL` (`src/models.rs`) to `[Dashboard, Practice, Settings]` and defaulted `KotodamaApp` startup to **Dashboard**.
+- **Canvas Caching & UI Polish**: Added `iced::widget::canvas::Cache` state (`PitchCanvasState`, `TrendCanvasState`, `MicMeterCanvasState`) and >240-point waveform decimation / batched dot paths across `src/ui/practice.rs`, `src/ui/dashboard.rs`, and `src/ui/mod.rs`, wrapped overflowing mora chips across lines, unified danger/link/progress-bar styling in `src/ui/theme.rs`, and refined empty-state micro-copy.
+
+### Fixed
+- **Persisted `collection.media` Path Across Restarts**: Added `media_dir: Option<PathBuf>` to `DeckSource::AnkiConnect` with backwards-compatible serde defaults and auto-recovery in `handle_practice_start_session` / `launch_sync_active_deck` (`src/ui/mod.rs`), preventing false `Verify your collection.media path` errors when practicing previously imported decks.
+- **Full-Sentence Mora Scoring**: Updated `PracticeState` (`src/ui/practice.rs`), `evaluate_practice_take`, and `finalize_practice_recording` (`src/ui/mod.rs`) so switching **Target Clip** to **Sentence Audio** in **Mora Purity** and **Combined Shadowing** scores and displays every mora of the full sentence rather than falling back to the isolated base word (and warns cleanly if sentence kana is unavailable).
+- **Audio & ONNX Error-Path Hardening**: Guarded missing ONNX output tensors in `src/scoring/model_manager.rs`, stale/unplugged audio output sinks in `src/audio/playback.rs`, extreme FFT/DTW buffer bounds in `src/audio/dsp.rs`, and zero-sample-rate capture requests in `src/audio/capture.rs`.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

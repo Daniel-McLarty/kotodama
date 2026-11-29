@@ -46,11 +46,15 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Handle first-run model download/caching gracefully with a progress bar and clear offline error handling.
   - Add strict regression tests confirming mismatched speech (e.g., `"something else"` for `日本語`) fails near `0%` while accurate Japanese audio passes.
 
-- [ ] **Phase 9: End-to-End Integration Testing & Final Polish (`v0.9.0`)**
-  - Audit all error paths to verify zero panics on missing files, changed Anki schemas, offline model checks, or unplugged audio devices.
-  - Add end-to-end integration tests covering first-run deck import -> restart persistence -> incremental Anki sync -> audio scoring -> FSRS update -> date rollover -> CSV/JSON export.
-  - Refine UI spacing, warm micro-copy, and `Canvas` rendering performance across Light and Dark modes.
-  - Add a progress reset option in the settings with verification that resets all app progress.
+- [x] **Phase 9: End-to-End Integration Testing & Final Polish (`v0.9.0`)**
+  - [x] Audit all error paths to verify zero panics on missing files, changed Anki schemas, offline model checks, or unplugged audio devices.
+  - [x] Add end-to-end integration tests covering first-run deck import -> restart persistence -> incremental Anki sync -> audio scoring -> FSRS update -> date rollover -> CSV/JSON export.
+  - [x] Refine UI spacing, warm micro-copy, and `Canvas` rendering performance across Light and Dark modes.
+  - [x] Add a progress reset option in the settings with verification that resets all app progress.
+  - [x] Start the app on the Dashboard tab, with the Practice tab under it, followed by Settings.
+  - [x] Fix bug where when starting practice with a formerly imported deck the collection.media path is not saved/recreated and you get an error asking you to verify the collection.media path.
+  - [x] Fix bug where when you try to do sentance audio instead of word audio for Combined Shadowing or Mora Purity the Mora scoring still only has the base word, not the sentance.
+  - [x] Add an about/info section for when you click on the version string at the bottom of the window that then pops up the app name, link to the github repo (https://github.com/Daniel-McLarty/kotodama/releases), my name (Daniel McLarty) as the creator, the Licnese (MPL), the app version, and anything else important for an about/info page.
 
 - [ ] **Phase 10: Cross-Platform CI/CD Packaging & Production Release (`v1.0.0`)**
   - Add `.github/workflows/ci.yml` to run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps` on every push and pull request across Linux, macOS, and Windows.
