@@ -32,12 +32,11 @@ Prebuilt packages and installers for Windows, macOS, and Linux are published on 
 - **Installer (Recommended):** Download either the `.msi` (WiX) or `.exe` (NSIS) installer and run it to install Kotodama with Start Menu integration.
 - **Portable Archive:** Download `kotodama-<version>-x86_64-pc-windows-msvc.zip`, extract it anywhere, and launch `kotodama.exe`.
 
-### macOS (Apple Silicon & Intel)
+### macOS (Apple Silicon, macOS 14+)
 
-- Download the `.dmg` matching your Mac:
-  - **Apple Silicon (M1/M2/M3/M4):** `Kotodama_<version>_aarch64.dmg`
-  - **Intel:** `Kotodama_<version>_x86_64.dmg`
+- Download `Kotodama_<version>_aarch64.dmg` for **Apple Silicon (M1/M2/M3/M4)**.
 - Open the `.dmg` and drag **Kotodama** into **Applications**.
+- *Note for Intel Macs (`x86_64-apple-darwin`):* Upstream ONNX Runtime (`ort-sys` 2.0.0-rc.15) no longer ships prebuilt Intel macOS binaries. Intel Mac users can build from source by supplying a locally compiled ONNX Runtime via `ORT_LIB_PATH=/path/to/onnxruntime`.
 - *Note for unsigned community builds:* On first launch, macOS Gatekeeper may ask you to confirm opening an unnotarized app. Control-click **Kotodama.app → Open**, or run:
   ```bash
   xattr -cr /Applications/Kotodama.app

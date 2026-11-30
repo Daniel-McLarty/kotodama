@@ -20,7 +20,7 @@ env:
 jobs:
   build-linux-packages:
     name: Build Linux (.deb, .rpm, .AppImage)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,7 +36,6 @@ jobs:
             pkg-config \
             desktop-file-utils \
             patchelf \
-            libfuse2 \
             file
 
       - name: Install Rust stable toolchain
@@ -90,7 +89,7 @@ jobs:
 
       - name: Install Arch Linux build dependencies
         run: |
-          pacman -Syu --noconfirm rust pkgconf alsa-lib libxkbcommon
+          pacman -Syu --noconfirm rust pkgconf alsa-lib libxkbcommon hicolor-icon-theme
 
       - name: Build and verify Arch package via makepkg
         run: |
@@ -177,6 +176,8 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     strategy:
       fail-fast: false
       matrix:
@@ -184,9 +185,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             arch_label: aarch64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            arch_label: x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

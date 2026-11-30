@@ -72,14 +72,11 @@ desktop-template = "assets/kotodama.desktop"
 
 [package.metadata.packager.nsis]
 installer-icon = "assets/icon.ico"
-install-mode = "currentUser"
+installer-mode = "currentUser"
 compression = "lzma"
 
-[package.metadata.packager.wix]
-enable-elevated-update-task = false
-
 [package.metadata.packager.macos]
-minimum-system-version = "12.0"
+minimum-system-version = "14.0"
 
 [package.metadata.packager.dmg]
 window-size = { width = 660, height = 400 }
