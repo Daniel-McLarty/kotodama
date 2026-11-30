@@ -1,0 +1,56 @@
+# Maintainer: Daniel McLarty <https://github.com/Daniel-McLarty>
+
+pkgname=kotodama
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="A local-first, gamified Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS"
+arch=('x86_64')
+url="https://github.com/Daniel-McLarty/kotodama"
+license=('MPL-2.0')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'wayland: native Wayland windowing support'
+  'libx11: X11 windowing support'
+  'vulkan-icd-loader: hardware-accelerated GPU rendering'
+  'xdg-desktop-portal: native file picker dialogs'
+)
+options=('!lto')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --locked --release
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --locked
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 "target/release/${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
+  install -Dm644 "assets/kotodama.desktop" "${pkgdir}/usr/share/applications/kotodama.desktop"
+  install -Dm644 "assets/io.github.daniel_mclarty.kotodama.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml"
+  install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/kotodama.svg"
+
+  for size in 16 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/${size}x${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/kotodama.png"
+  done
+
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

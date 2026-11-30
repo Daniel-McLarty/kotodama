@@ -1,0 +1,23 @@
+pkgbase = kotodama
+	pkgdesc = A local-first, gamified Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/Daniel-McLarty/kotodama
+	arch = x86_64
+	license = MPL-2.0
+	makedepends = cargo
+	makedepends = pkgconf
+	depends = alsa-lib
+	depends = gcc-libs
+	depends = glibc
+	depends = hicolor-icon-theme
+	depends = libxkbcommon
+	optdepends = wayland: native Wayland windowing support
+	optdepends = libx11: X11 windowing support
+	optdepends = vulkan-icd-loader: hardware-accelerated GPU rendering
+	optdepends = xdg-desktop-portal: native file picker dialogs
+	options = !lto
+	source = kotodama-1.0.0.tar.gz::https://github.com/Daniel-McLarty/kotodama/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = kotodama
