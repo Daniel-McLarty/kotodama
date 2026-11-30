@@ -666,12 +666,38 @@ fn zero_mean_unit_variance(samples: &[f32]) -> Vec<f32> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
+    use std::time::Instant;
 
     use super::*;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct MockHttpServer {
+        base_url: String,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn shutdown(mut self) {
+            self.stop_and_join();
+        }
+
+        fn stop_and_join(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
 
     fn temp_cache_dir(label: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -696,48 +722,71 @@ mod tests {
     fn spawn_mock_http_server(
         routes: BTreeMap<String, (Vec<u8>, Option<usize>)>,
         delay_per_chunk_ms: u64,
-    ) -> (String, thread::JoinHandle<()>) {
+    ) -> MockHttpServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test port");
+        listener
+            .set_nonblocking(true)
+            .expect("set loopback listener nonblocking");
         let addr = listener.local_addr().expect("read loopback addr");
         let expected_requests = routes.len();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown);
 
         let handle = thread::spawn(move || {
-            for _ in 0..expected_requests {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut req_buf = [0_u8; 2048];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req_text = String::from_utf8_lossy(&req_buf[..n]);
-                let req_path = req_text
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
+            let mut handled = 0_usize;
+            while handled < expected_requests && !shutdown_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        handled += 1;
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-                if let Some((body, advertised_len)) = routes.get(req_path) {
-                    let header_len = advertised_len.unwrap_or(body.len());
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {header_len}\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    for chunk in body.chunks(1024) {
-                        if delay_per_chunk_ms > 0 {
-                            thread::sleep(Duration::from_millis(delay_per_chunk_ms));
-                        }
-                        if stream.write_all(chunk).is_err() {
-                            break;
+                        let mut req_buf = [0_u8; 2048];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                        let req_path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        if let Some((body, advertised_len)) = routes.get(req_path) {
+                            let header_len = advertised_len.unwrap_or(body.len());
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {header_len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            for chunk in body.chunks(1024) {
+                                if shutdown_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if delay_per_chunk_ms > 0 {
+                                    thread::sleep(Duration::from_millis(delay_per_chunk_ms));
+                                }
+                                if stream.write_all(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
                         }
                     }
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
                 }
             }
         });
 
-        (format!("http://{addr}"), handle)
+        MockHttpServer {
+            base_url: format!("http://{addr}"),
+            shutdown,
+            handle: Some(handle),
+        }
     }
 
     #[test]
@@ -782,12 +831,12 @@ mod tests {
             ),
             ("/onnx/model_q4.onnx".to_string(), (onnx_bytes.clone(), None)),
         ]);
-        let (base_url, server) = spawn_mock_http_server(routes, 0);
+        let server = spawn_mock_http_server(routes, 0);
         let handle = ModelDownloadHandle::new();
 
-        let status = download_model_from_base_url(&base_url, &dir, Some(&handle))
+        let status = download_model_from_base_url(&server.base_url, &dir, Some(&handle))
             .expect("local mock server download should succeed");
-        let _ = server.join();
+        server.shutdown();
 
         assert!(status.is_ready());
         let snap = handle.snapshot();
@@ -815,16 +864,24 @@ mod tests {
             ),
             ("/onnx/model_q4.onnx".to_string(), (large_bytes, None)),
         ]);
-        let (base_url, server) = spawn_mock_http_server(routes, 2);
+        let server = spawn_mock_http_server(routes, 5);
         let handle = ModelDownloadHandle::new();
         let cancel_clone = handle.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(15));
+        let cancel_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if cancel_clone.snapshot().current_file == MODEL_ONNX_FILENAME {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
             cancel_clone.cancel();
         });
-        let cancelled_err = download_model_from_base_url(&base_url, &cancel_dir, Some(&handle))
-            .expect_err("cancelled download should error cleanly");
-        let _ = server.join();
+        let cancelled_err =
+            download_model_from_base_url(&server.base_url, &cancel_dir, Some(&handle))
+                .expect_err("cancelled download should error cleanly");
+        let _ = cancel_thread.join();
+        server.shutdown();
         assert!(!cancelled_err.is_offline);
         assert!(cancelled_err.message.contains("cancelled"));
         assert!(!cancel_dir.join("model_q4.onnx.part").exists());
@@ -845,10 +902,10 @@ mod tests {
                 (vec![1_u8; 100], Some(5000)),
             ),
         ]);
-        let (trunc_url, trunc_server) = spawn_mock_http_server(trunc_routes, 0);
-        let trunc_err = download_model_from_base_url(&trunc_url, &trunc_dir, None)
+        let trunc_server = spawn_mock_http_server(trunc_routes, 0);
+        let trunc_err = download_model_from_base_url(&trunc_server.base_url, &trunc_dir, None)
             .expect_err("truncated response should fail");
-        let _ = trunc_server.join();
+        trunc_server.shutdown();
         assert!(trunc_err.is_offline);
         assert!(!trunc_dir.join("model_q4.onnx").exists());
         let _ = fs::remove_dir_all(&trunc_dir);
