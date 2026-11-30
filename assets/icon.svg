@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Kotodama App Icon">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FBF7F0"/>
+      <stop offset="100%" stop-color="#F2E8D9"/>
+    </linearGradient>
+    <linearGradient id="wave-amber" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E5A246"/>
+      <stop offset="100%" stop-color="#D98F2B"/>
+    </linearGradient>
+    <linearGradient id="wave-coral" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EE8272"/>
+      <stop offset="100%" stop-color="#E86A58"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle base with warm cream gradient and coral border -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg-grad)" stroke="#E86A58" stroke-width="16"/>
+
+  <!-- Subtle inner warm highlight ring -->
+  <rect x="38" y="38" width="436" height="436" rx="94" fill="none" stroke="#FFFDF9" stroke-width="4" opacity="0.7"/>
+
+  <!-- 5 centered acoustic waveform bars representing spoken morae -->
+  <g opacity="0.34">
+    <rect x="114" y="216" width="28" height="100" rx="14" fill="#F2B5AA"/>
+    <rect x="176" y="168" width="28" height="196" rx="14" fill="url(#wave-amber)"/>
+    <rect x="242" y="132" width="28" height="252" rx="14" fill="url(#wave-coral)"/>
+    <rect x="308" y="162" width="28" height="204" rx="14" fill="url(#wave-amber)"/>
+    <rect x="370" y="212" width="28" height="108" rx="14" fill="#F2B5AA"/>
+  </g>
+
+  <!-- Soft reference baseline -->
+  <line x1="92" y1="324" x2="420" y2="324" stroke="#E6DAC8" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Japanese pitch-accent step contour (Low -> High -> High -> Low nakadaka downstep) -->
+  <path
+    d="M 108 320 C 138 320, 152 178, 196 178 L 296 178 C 340 178, 356 320, 404 320"
+    fill="none"
+    stroke="#52996E"
+    stroke-width="18"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Crisp mora nodes along the pitch contour -->
+  <!-- Node 1 (Low) -->
+  <circle cx="108" cy="320" r="21" fill="#52996E" stroke="#FFFDF9" stroke-width="7"/>
+
+  <!-- Node 2 (High) -->
+  <circle cx="196" cy="178" r="21" fill="#52996E" stroke="#FFFDF9" stroke-width="7"/>
+
+  <!-- Node 3 (Downstep Accent Peak) -->
+  <circle cx="296" cy="178" r="25" fill="#E86A58" stroke="#FFFDF9" stroke-width="7"/>
+  <circle cx="296" cy="178" r="7" fill="#FFFDF9"/>
+
+  <!-- Node 4 (Low) -->
+  <circle cx="404" cy="320" r="21" fill="#52996E" stroke="#FFFDF9" stroke-width="7"/>
+</svg>

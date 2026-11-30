@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.daniel_mclarty.kotodama</id>
+  <launchable type="desktop-id">kotodama.desktop</launchable>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MPL-2.0</project_license>
+  <name>Kotodama</name>
+  <summary>Local-first Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS</summary>
+  <description>
+    <p>
+      Kotodama is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with Iced.
+      It imports graduated cards from your existing Anki decks as ground-truth audio and text, then schedules speaking
+      drills using an independent FSRS database without disturbing your Anki reading intervals.
+    </p>
+    <p>
+      Practice individual mora purity using local ONNX Japanese phoneme CTC-GOP scoring, compare your normalized
+      pitch contour against native audio with Dynamic Time Warping, or combine both in timed shadowing drills.
+    </p>
+  </description>
+  <developer id="io.github.daniel_mclarty">
+    <name>Daniel McLarty</name>
+  </developer>
+  <url type="homepage">https://github.com/Daniel-McLarty/kotodama</url>
+  <url type="bugtracker">https://github.com/Daniel-McLarty/kotodama/issues</url>
+  <url type="vcs-browser">https://github.com/Daniel-McLarty/kotodama</url>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>kotodama</binary>
+  </provides>
+  <releases>
+    <release version="1.0.0" date="2026-11-29">
+      <description>
+        <p>Production v1.0.0 release with cross-platform installers, desktop integration, and complete pronunciation training pipeline.</p>
+      </description>
+    </release>
+  </releases>
+</component>

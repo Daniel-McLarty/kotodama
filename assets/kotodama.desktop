@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kotodama
+GenericName=Japanese Pronunciation Trainer
+Comment=Local-first Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS
+Exec=kotodama
+Icon=kotodama
+Terminal=false
+Categories=Education;Languages;
+Keywords=Japanese;Pronunciation;Pitch Accent;Anki;FSRS;Mora;Shadowing;
+StartupNotify=true
+StartupWMClass=kotodama
