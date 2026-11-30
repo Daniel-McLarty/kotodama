@@ -6,21 +6,39 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    name: Test, Clippy & Docs
-    runs-on: ubuntu-latest
+    name: Test, Clippy & Docs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux audio and windowing headers
+      - name: Install Linux audio, windowing, and desktop validation tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev pkg-config
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev pkg-config desktop-file-utils
+
+      - name: Validate Linux desktop and AppStream metadata
+        if: runner.os == 'Linux'
+        run: |
+          desktop-file-validate assets/kotodama.desktop
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("assets/io.github.daniel_mclarty.kotodama.metainfo.xml")'
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -31,12 +49,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit and integration tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build documentation with warnings as errors
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --locked
