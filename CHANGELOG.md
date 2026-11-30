@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-29
+
+### Added
+- **App Icon & Cross-Platform Asset Pipeline**: Designed vector master icon (`assets/icon.svg`) in Kotodama's warm cream/coral/sage/amber palette, rendered multi-resolution PNGs (`16x16` through `512x512` in `assets/icons/`), Windows `assets/icon.ico`, and macOS `assets/icon.icns`.
+- **Desktop Integration & Runtime Window Icon**: Embedded the `128x128` PNG window icon via `iced::window::icon` (`src/main.rs`) with Linux `application_id = "kotodama"`, added `build.rs` (`winresource`) and `windows_subsystem = "windows"` for Windows icon/version resources and console-free release binaries, and created `assets/kotodama.desktop` plus `assets/io.github.daniel_mclarty.kotodama.metainfo.xml`.
+- **Arch Linux Packaging**: Added `packaging/arch/PKGBUILD` and `.SRCINFO` configured with `alsa-lib` and `libxkbcommon` dependencies and `!lto` compatibility for bundled SQLite.
+- **Cross-Platform CI & Automated Release Pipeline**: Expanded `.github/workflows/ci.yml` to test, lint (`clippy`), and build docs across Linux (`ubuntu-latest`), macOS (`macos-15`), and Windows (`windows-latest`), and added `.github/workflows/release.yml` to build and publish Linux (`.deb`, `.rpm`, `.AppImage`, Arch `.pkg.tar.zst` in `archlinux:base-devel`), Windows (`.msi`, NSIS `.exe`, portable `.zip`), macOS (Apple Silicon `aarch64` and Intel `x86_64` `.dmg`), `SHA256SUMS.txt`, and changelog-derived GitHub Release notes.
+
+### Changed
+- **Optimized Release Profile & Packager Metadata**: Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), `[package.metadata.packager]`, and `[package.metadata.generate-rpm]` in `Cargo.toml`.
+- **Finalized `README.md` for `v1.0.0`**: Documented cross-platform downloads and installation (Windows, macOS, `.deb`, `.rpm`, `.AppImage`, Arch `pacman`/`makepkg`), `SHA256SUMS.txt` checksum verification, first-run onboarding, Anki sync, mic/VAD calibration, keyboard shortcuts, and source builds.
+
+### Fixed
+- **Windows Path Separator Test Portability**: Updated `ui::tests::setup_source_mode_infers_media_dir_and_updates_live_preview` (`src/ui/mod.rs`) to compare inferred `collection.media` paths with platform-agnostic `PathBuf` joins.
+
 ## [0.9.0] - 2026-11-29
 
 ### Added

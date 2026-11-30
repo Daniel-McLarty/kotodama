@@ -56,7 +56,7 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - [x] Fix bug where when you try to do sentance audio instead of word audio for Combined Shadowing or Mora Purity the Mora scoring still only has the base word, not the sentance.
   - [x] Add an about/info section for when you click on the version string at the bottom of the window that then pops up the app name, link to the github repo (https://github.com/Daniel-McLarty/kotodama/releases), my name (Daniel McLarty) as the creator, the Licnese (MPL), the app version, and anything else important for an about/info page.
 
-- [ ] **Phase 10: Cross-Platform CI/CD Packaging & Production Release (`v1.0.0`)**
+- [x] **Phase 10: Cross-Platform CI/CD Packaging & Production Release (`v1.0.0`)**
   - Add `.github/workflows/ci.yml` to run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps` on every push and pull request across Linux, macOS, and Windows.
   - Add desktop metadata & assets (`assets/kotodama.desktop`, SVG/PNG icons, AppStream metainfo) for clean Linux desktop integration.
   - Add `packaging/arch/PKGBUILD` (and `.SRCINFO`) configured to build Kotodama via `makepkg` with `alsa-lib` dependencies.
