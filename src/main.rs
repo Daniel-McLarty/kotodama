@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anki;
 mod audio;
@@ -11,12 +12,36 @@ use std::process::ExitCode;
 
 use ui::KotodamaApp;
 
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icons/128x128.png");
+
+/// Loads Kotodama's embedded PNG icon for the desktop application window.
+fn load_window_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_file_data(WINDOW_ICON_PNG, None).ok()
+}
+
+/// Builds the default desktop window settings, including size, icon, and Linux app ID.
+fn build_window_settings() -> iced::window::Settings {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut settings = iced::window::Settings {
+        size: iced::Size::new(1080.0, 720.0),
+        icon: load_window_icon(),
+        ..Default::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        settings.platform_specific.application_id = "kotodama".to_string();
+    }
+
+    settings
+}
+
 fn main() -> ExitCode {
     let result = iced::application(KotodamaApp::boot, KotodamaApp::update, KotodamaApp::view)
         .title(KotodamaApp::title)
         .theme(KotodamaApp::theme)
         .subscription(KotodamaApp::subscription)
-        .window_size((1080.0, 720.0))
+        .window(build_window_settings())
         .run();
 
     match result {
@@ -626,5 +651,25 @@ mod integration_tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn embedded_window_icon_and_settings_are_valid() {
+        let icon = super::load_window_icon();
+        assert!(icon.is_some(), "embedded 128x128 PNG icon should decode");
+
+        if let Some(decoded) = icon {
+            let (rgba, size) = decoded.into_raw();
+            assert_eq!(size.width, 128);
+            assert_eq!(size.height, 128);
+            assert_eq!(rgba.len(), 128 * 128 * 4);
+        }
+
+        let settings = super::build_window_settings();
+        assert_eq!(settings.size, iced::Size::new(1080.0, 720.0));
+        assert!(settings.icon.is_some());
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(settings.platform_specific.application_id, "kotodama");
     }
 }

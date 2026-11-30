@@ -3,8 +3,11 @@ name = "kotodama"
 version = "0.9.0"
 edition = "2024"
 license = "MPL-2.0"
+authors = ["Daniel McLarty"]
 description = "A local-first, gamified Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS."
 repository = "https://github.com/Daniel-McLarty/kotodama"
+readme = "README.md"
+build = "build.rs"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -13,7 +16,7 @@ cpal = "0.18.2"
 csv = "1.4.0"
 dirs = "7.0.0"
 fsrs = "7.0.0"
-iced = { version = "0.14.0", features = ["canvas", "tokio"] }
+iced = { version = "0.14.0", features = ["canvas", "tokio", "image"] }
 ort = "=2.0.0-rc.15"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rodio = "0.23.0"
@@ -24,3 +27,81 @@ symphonia = { version = "0.6.1", features = ["mp3", "ogg", "vorbis", "pcm", "wav
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 ureq = { version = "3.5.2", features = ["json"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[package.metadata.packager]
+product-name = "Kotodama"
+identifier = "io.github.daniel-mclarty.kotodama"
+authors = ["Daniel McLarty"]
+publisher = "Daniel McLarty"
+homepage = "https://github.com/Daniel-McLarty/kotodama"
+license-file = "LICENSE"
+copyright = "Copyright (c) 2026 Daniel McLarty"
+category = "Education"
+out-dir = "target/packager"
+icons = [
+    "assets/icons/32x32.png",
+    "assets/icons/128x128.png",
+    "assets/icons/256x256.png",
+    "assets/icons/512x512.png",
+    "assets/icon.ico",
+    "assets/icon.icns",
+]
+
+[[package.metadata.packager.binaries]]
+path = "kotodama"
+main = true
+
+[package.metadata.packager.deb]
+depends = ["libasound2 | libasound2t64", "libxkbcommon0"]
+section = "education"
+priority = "optional"
+desktop-template = "assets/kotodama.desktop"
+
+[package.metadata.packager.deb.files]
+"/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml" = "assets/io.github.daniel_mclarty.kotodama.metainfo.xml"
+"/usr/share/icons/hicolor/scalable/apps/kotodama.svg" = "assets/icon.svg"
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/icon.ico"
+install-mode = "currentUser"
+compression = "lzma"
+
+[package.metadata.packager.wix]
+enable-elevated-update-task = false
+
+[package.metadata.packager.macos]
+minimum-system-version = "12.0"
+
+[package.metadata.packager.dmg]
+window-size = { width = 660, height = 400 }
+app-position = { x = 180, y = 170 }
+application-folder-position = { x = 480, y = 170 }
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/kotodama", dest = "/usr/bin/kotodama", mode = "0755" },
+    { source = "assets/kotodama.desktop", dest = "/usr/share/applications/kotodama.desktop", mode = "0644" },
+    { source = "assets/io.github.daniel_mclarty.kotodama.metainfo.xml", dest = "/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml", mode = "0644" },
+    { source = "assets/icon.svg", dest = "/usr/share/icons/hicolor/scalable/apps/kotodama.svg", mode = "0644" },
+    { source = "assets/icons/16x16.png", dest = "/usr/share/icons/hicolor/16x16/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/48x48.png", dest = "/usr/share/icons/hicolor/48x48/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/64x64.png", dest = "/usr/share/icons/hicolor/64x64/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/kotodama.png", mode = "0644" },
+    { source = "assets/icons/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/kotodama.png", mode = "0644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/kotodama/LICENSE", mode = "0644" },
+]
+
+[package.metadata.generate-rpm.requires]
+alsa-lib = "*"
+libxkbcommon = "*"
