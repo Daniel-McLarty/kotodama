@@ -67,8 +67,8 @@ priority = "optional"
 desktop-template = "assets/kotodama.desktop"
 
 [package.metadata.packager.deb.files]
-"/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml" = "assets/io.github.daniel_mclarty.kotodama.metainfo.xml"
-"/usr/share/icons/hicolor/scalable/apps/kotodama.svg" = "assets/icon.svg"
+"assets/io.github.daniel_mclarty.kotodama.metainfo.xml" = "/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml"
+"assets/icon.svg" = "/usr/share/icons/hicolor/scalable/apps/kotodama.svg"
 
 [package.metadata.packager.nsis]
 installer-icon = "assets/icon.ico"
