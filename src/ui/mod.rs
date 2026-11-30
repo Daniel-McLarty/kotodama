@@ -5121,18 +5121,22 @@ mod tests {
             SetupSourceMode::LocalCollection,
         ));
 
-        let _ = app.update(Message::CollectionFilePicked(Ok(Some(PathBuf::from(
-            "/home/user/.local/share/Anki2/User 1/collection.anki2",
-        )))));
+        let profile_dir = PathBuf::from("/home/user/.local/share/Anki2/User 1");
+        let collection_path = profile_dir.join("collection.anki2");
+        let expected_media_dir = profile_dir.join("collection.media");
+
+        let _ = app.update(Message::CollectionFilePicked(Ok(Some(
+            collection_path.clone(),
+        ))));
         assert_eq!(
-            app.setup_state.media_dir_input,
-            "/home/user/.local/share/Anki2/User 1/collection.media"
+            PathBuf::from(&app.setup_state.media_dir_input),
+            expected_media_dir
         );
 
         let summary = AnkiCollectionSummary {
             source: DeckSource::LocalCollection {
-                collection_path: PathBuf::from("/home/user/.local/share/Anki2/User 1/collection.anki2"),
-                media_dir: PathBuf::from("/home/user/.local/share/Anki2/User 1/collection.media"),
+                collection_path,
+                media_dir: expected_media_dir,
             },
             decks: vec![AnkiDeckSummary {
                 deck_id: 10,
