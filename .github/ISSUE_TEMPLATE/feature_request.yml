@@ -1,0 +1,43 @@
+name: Feature Request
+description: Suggest a new feature or improvement for Kotodama
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Related Area
+      description: Which part(s) of Kotodama does this request relate to?
+      multiple: true
+      options:
+        - "Anki compatibility"
+        - "Phonetic scoring"
+        - "UI/UX"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem does this feature solve, or what frustration does it address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_behavior
+    attributes:
+      label: Proposed Behavior
+      description: Describe how you would like the feature to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: Additional Context
+      description: Any mockups, references, examples, or alternative ideas (optional).
+    validations:
+      required: false

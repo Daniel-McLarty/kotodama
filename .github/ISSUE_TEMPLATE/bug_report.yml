@@ -1,0 +1,85 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Kotodama
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill out the details below to help reproduce and diagnose the issue.
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      description: Your OS name and version (e.g., Ubuntu 24.04, Arch Linux, Windows 11, macOS 15.1).
+      placeholder: "e.g., Ubuntu 24.04"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: package_format
+    attributes:
+      label: Package Format / Installation Method
+      description: How did you install or run Kotodama?
+      options:
+        - "Linux (.deb)"
+        - "Linux (.rpm)"
+        - "Linux (AppImage)"
+        - "Linux (Arch PKGBUILD)"
+        - "Windows (.msi / .exe)"
+        - "macOS (.dmg)"
+        - "Built from source (cargo)"
+        - "Other"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Kotodama Version
+      description: Release tag or commit hash (if known).
+      placeholder: "e.g., v0.1.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: anki_details
+    attributes:
+      label: Anki Note Type & Deck Details (if import-related)
+      description: If this bug involves importing or reading an Anki deck, include your Anki version, deck name/source, note type, field mapping, and audio format (e.g., .mp3, .ogg).
+      placeholder: |
+        - Anki version:
+        - Deck / note type:
+        - Mapped fields (expression, reading, audio, etc.):
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Clear step-by-step instructions to trigger the bug.
+      placeholder: |
+        1. Open Kotodama and go to...
+        2. Click on...
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: What actually happened instead, including any error messages, toasts, or logs.
+    validations:
+      required: true
