@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
 
-use super::*;
+use crate::ui::handlers::practice::{PracticeEvaluationInput, evaluate_practice_take};
 use crate::models::{
     AnkiCard, AnkiCollectionSummary, AnkiDeckSummary, AnkiNoteType, AnkiRawNote, AudioQualityIssue,
     CardPitchSummary, CtcLogitsMatrix, CsvExportReport, DEFAULT_MIC_INPUT_GAIN, DailyGoal,
@@ -800,17 +800,17 @@ fn practice_take_scoring_evaluates_synthetic_audio_across_all_modes() -> anyhow:
     let scorer = PhonemeCtcMoraScorer::new(TestUiCtcBackend);
 
     for mode in PracticeMode::ALL {
-        let eval = evaluate_practice_take(
-            &card,
+        let eval = evaluate_practice_take(PracticeEvaluationInput {
+            card: &card,
             mode,
-            PracticeTargetClip::Word,
-            user_audio.clone(),
-            Some(ref_audio.clone()),
-            None,
-            &thresholds,
-            500,
-            Some(&scorer),
-        )?;
+            target_clip: PracticeTargetClip::Word,
+            scored_audio: user_audio.clone(),
+            reference_audio: Some(ref_audio.clone()),
+            reference_path: None,
+            thresholds: &thresholds,
+            duration_ms: 500,
+            mora_scorer: Some(&scorer),
+        })?;
         assert_eq!(eval.card_id, 3);
         assert_eq!(eval.mode, mode);
         assert!(eval.breakdown.combined_score_percent.is_finite());
@@ -1150,32 +1150,32 @@ fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_on
     let thresholds = ScoreThresholds::default();
 
     // PitchAccent remains functional offline without the phoneme model.
-    let pitch_only = evaluate_practice_take(
-        &card,
-        PracticeMode::PitchAccent,
-        PracticeTargetClip::Word,
-        make_tone(200.0),
-        Some(make_tone(180.0)),
-        None,
-        &thresholds,
-        500,
-        None,
-    )?;
+    let pitch_only = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::PitchAccent,
+        target_clip: PracticeTargetClip::Word,
+        scored_audio: make_tone(200.0),
+        reference_audio: Some(make_tone(180.0)),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 500,
+        mora_scorer: None,
+    })?;
     assert!(pitch_only.pitch_analysis.is_some());
 
     // MoraPurity surfaces an actionable error when the phoneme model is unavailable.
     assert!(
-        evaluate_practice_take(
-            &card,
-            PracticeMode::MoraPurity,
-            PracticeTargetClip::Word,
-            make_tone(200.0),
-            None,
-            None,
-            &thresholds,
-            500,
-            None,
-        )
+        evaluate_practice_take(PracticeEvaluationInput {
+            card: &card,
+            mode: PracticeMode::MoraPurity,
+            target_clip: PracticeTargetClip::Word,
+            scored_audio: make_tone(200.0),
+            reference_audio: None,
+            reference_path: None,
+            thresholds: &thresholds,
+            duration_ms: 500,
+            mora_scorer: None,
+        })
         .is_err()
     );
 
@@ -1270,17 +1270,17 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
     let thresholds = ScoreThresholds::default();
 
     for mode in [PracticeMode::MoraPurity, PracticeMode::CombinedShadowing] {
-        let eval = evaluate_practice_take(
-            &card,
+        let eval = evaluate_practice_take(PracticeEvaluationInput {
+            card: &card,
             mode,
-            PracticeTargetClip::Sentence,
-            make_tone(205.0),
-            Some(make_tone(185.0)),
-            None,
-            &thresholds,
-            600,
-            Some(&scorer),
-        )?;
+            target_clip: PracticeTargetClip::Sentence,
+            scored_audio: make_tone(205.0),
+            reference_audio: Some(make_tone(185.0)),
+            reference_path: None,
+            thresholds: &thresholds,
+            duration_ms: 600,
+            mora_scorer: Some(&scorer),
+        })?;
         let mora_eval = eval
             .mora_evaluation
             .expect("mora evaluation should exist for sentence clip");
@@ -1294,17 +1294,17 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
     }
 
     card.sentence_kana = None;
-    let missing = evaluate_practice_take(
-        &card,
-        PracticeMode::MoraPurity,
-        PracticeTargetClip::Sentence,
-        make_tone(205.0),
-        None,
-        None,
-        &thresholds,
-        600,
-        Some(&scorer),
-    );
+    let missing = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::MoraPurity,
+        target_clip: PracticeTargetClip::Sentence,
+        scored_audio: make_tone(205.0),
+        reference_audio: None,
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 600,
+        mora_scorer: Some(&scorer),
+    });
     assert!(missing.is_err());
 
     Ok(())

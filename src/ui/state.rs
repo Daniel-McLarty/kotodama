@@ -400,6 +400,40 @@ impl KotodamaApp {
         ));
     }
 
+    pub(super) fn report_error_message(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        recovery_hint: Option<String>,
+    ) {
+        let id = self.allocate_toast_id();
+        self.toasts.push(AppErrorToast::error(
+            id,
+            title,
+            message,
+            recovery_hint,
+            Utc::now(),
+        ));
+    }
+
+    pub(super) fn resolve_db_path(&self) -> anyhow::Result<PathBuf> {
+        self.db_path
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Local database path is unavailable."))
+            .or_else(|_| storage::default_database_path())
+    }
+
+    pub(super) fn resolve_db_path_opt(&self) -> Option<PathBuf> {
+        self.db_path
+            .clone()
+            .or_else(|| storage::default_database_path().ok())
+    }
+
+    pub(super) fn sync_streak_state(&mut self, streak: DailyStreak) {
+        self.streak = streak;
+        self.dashboard_state.snapshot.streak = self.streak.clone();
+    }
+
     pub(super) fn allocate_toast_id(&mut self) -> u64 {
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
@@ -412,6 +446,14 @@ impl KotodamaApp {
         };
         self.deck_workspace
             .filter_active_cards(deck_name, &self.loaded_cards)
+    }
+
+    pub(super) fn active_card_count_for_active_deck(&self) -> usize {
+        let Some(deck_name) = self.active_or_selected_deck_name() else {
+            return 0;
+        };
+        self.deck_workspace
+            .active_card_count(deck_name, &self.loaded_cards)
     }
 
     pub(super) fn active_or_selected_deck_name(&self) -> Option<&str> {
