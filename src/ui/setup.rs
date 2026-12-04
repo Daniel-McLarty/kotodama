@@ -1224,3 +1224,500 @@ fn preview_kv<'a>(
     .style(theme::muted_card_style)
     .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+    use std::fs;
+    use std::path::Path;
+
+    use anyhow::Result;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::models::{AnkiDeckSummary, AnkiNoteType};
+
+    fn write_test_wav(path: &Path, sample_rate: u32, duration_ms: u64, amplitude: f32) -> Result<()> {
+        let total_frames = (u64::from(sample_rate) * duration_ms / 1000) as usize;
+        let data_bytes_len = (total_frames * 2) as u32;
+        let riff_size = 36_u32 + data_bytes_len;
+
+        let mut bytes = Vec::with_capacity(44 + data_bytes_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes_len.to_le_bytes());
+
+        for frame in 0..total_frames {
+            let t = frame as f32 / sample_rate as f32;
+            let sample = (TAU * 220.0 * t).sin() * amplitude;
+            let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+            bytes.extend_from_slice(&pcm.to_le_bytes());
+        }
+
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    fn sample_mapping() -> FieldMapping {
+        FieldMapping {
+            word_field: "Expression".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: Some("Sentence".to_string()),
+            sentence_kana_field: Some("SentenceKana".to_string()),
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: Some("SentenceAudio".to_string()),
+        }
+    }
+
+    fn sample_note(card_id: i64, word_audio: &str) -> AnkiRawNote {
+        let mut fields = BTreeMap::new();
+        fields.insert("Expression".to_string(), "水".to_string());
+        fields.insert("Reading".to_string(), "みず".to_string());
+        fields.insert("Sentence".to_string(), "水を飲む。".to_string());
+        fields.insert("SentenceKana".to_string(), "みずをのむ。".to_string());
+        fields.insert("WordAudio".to_string(), format!("[sound:{word_audio}]"));
+        fields.insert("SentenceAudio".to_string(), "[sound:sent.wav]".to_string());
+        fields.insert("ExtraNote".to_string(), "notes".to_string());
+
+        AnkiRawNote {
+            card_id,
+            note_id: card_id + 1000,
+            deck_name: "Core 2k".to_string(),
+            note_type_id: 10,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            fields,
+        }
+    }
+
+    fn sample_collection(source: DeckSource) -> AnkiCollectionSummary {
+        AnkiCollectionSummary {
+            source,
+            decks: vec![
+                AnkiDeckSummary {
+                    deck_id: 1,
+                    name: "Core 2k".to_string(),
+                    learned_card_count: 12,
+                    total_card_count: 20,
+                },
+                AnkiDeckSummary {
+                    deck_id: 2,
+                    name: "Kaishi 1.5k".to_string(),
+                    learned_card_count: 0,
+                    total_card_count: 0,
+                },
+            ],
+            note_types: vec![AnkiNoteType {
+                id: 10,
+                name: "Japanese Core".to_string(),
+                field_names: vec![
+                    "Expression".to_string(),
+                    "Reading".to_string(),
+                    "WordAudio".to_string(),
+                    "Sentence".to_string(),
+                    "SentenceKana".to_string(),
+                    "SentenceAudio".to_string(),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn setup_state_default_and_apply_workspace_restore_local_and_ankiconnect() {
+        let defaults = SetupState::default();
+        assert_eq!(defaults.source_mode, SetupSourceMode::LocalCollection);
+        assert_eq!(defaults.ankiconnect_url_input, DEFAULT_ANKICONNECT_URL);
+        assert!(defaults.collection_path_input.is_empty());
+        assert!(defaults.draft_mapping.word_field.is_empty());
+
+        let collection_path = PathBuf::from("/anki/User 1/collection.anki2");
+        let inferred_media = reader::infer_media_dir(&collection_path);
+        let mut local_ws = DeckWorkspaceConfig {
+            active_deck: Some(DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::LocalCollection {
+                    collection_path: collection_path.clone(),
+                    media_dir: PathBuf::new(),
+                },
+                field_mapping: sample_mapping(),
+                last_synced_at: None,
+                flagged_audio_count: 0,
+            }),
+            ..Default::default()
+        };
+
+        let mut state = SetupState::default();
+        state.apply_workspace(&local_ws);
+        assert_eq!(state.source_mode, SetupSourceMode::LocalCollection);
+        assert_eq!(
+            state.collection_path_input,
+            collection_path.display().to_string()
+        );
+        assert_eq!(state.media_dir_input, inferred_media.display().to_string());
+        assert_eq!(state.selected_deck_name.as_deref(), Some("Core 2k"));
+        assert_eq!(state.draft_mapping, sample_mapping());
+        assert!(state.available_fields.contains(&"Expression".to_string()));
+        assert!(state.available_fields.contains(&"SentenceKana".to_string()));
+
+        let explicit_media = PathBuf::from("/custom/media");
+        local_ws.active_deck = Some(DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::LocalCollection {
+                collection_path,
+                media_dir: explicit_media.clone(),
+            },
+            field_mapping: sample_mapping(),
+            last_synced_at: None,
+            flagged_audio_count: 0,
+        });
+        state.apply_workspace(&local_ws);
+        assert_eq!(state.media_dir_input, explicit_media.display().to_string());
+
+        let ac_media = PathBuf::from("/anki/ankiconnect_media");
+        let ac_ws = DeckWorkspaceConfig {
+            active_deck: Some(DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::AnkiConnect {
+                    endpoint_url: "http://127.0.0.1:8765".to_string(),
+                    media_dir: Some(ac_media.clone()),
+                },
+                field_mapping: sample_mapping(),
+                last_synced_at: None,
+                flagged_audio_count: 0,
+            }),
+            ..Default::default()
+        };
+        let mut ac_state = SetupState::default();
+        ac_state.apply_workspace(&ac_ws);
+        assert_eq!(ac_state.source_mode, SetupSourceMode::AnkiConnect);
+        assert_eq!(ac_state.ankiconnect_url_input, "http://127.0.0.1:8765");
+        assert_eq!(ac_state.media_dir_input, ac_media.display().to_string());
+
+        let ac_no_media_ws = DeckWorkspaceConfig {
+            active_deck: Some(DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::AnkiConnect {
+                    endpoint_url: "https://anki.local:8765".to_string(),
+                    media_dir: None,
+                },
+                field_mapping: sample_mapping(),
+                last_synced_at: None,
+                flagged_audio_count: 0,
+            }),
+            ..Default::default()
+        };
+        let mut ac_no_media_state = SetupState::default();
+        ac_no_media_state.apply_workspace(&ac_no_media_ws);
+        assert_eq!(ac_no_media_state.source_mode, SetupSourceMode::AnkiConnect);
+        assert_eq!(ac_no_media_state.ankiconnect_url_input, "https://anki.local:8765");
+        assert!(ac_no_media_state.media_dir_input.is_empty());
+    }
+
+    #[test]
+    fn build_deck_source_validates_local_and_ankiconnect_inputs() -> Result<()> {
+        let mut state = SetupState::default();
+        assert!(state.build_deck_source().is_err());
+
+        let col_path = PathBuf::from("/tmp/anki/collection.anki2");
+        state.collection_path_input = format!("  {}  ", col_path.display());
+        let expected_inferred = reader::infer_media_dir(&col_path);
+        assert_eq!(state.effective_media_dir(), Some(expected_inferred.clone()));
+        assert_eq!(
+            state.build_deck_source()?,
+            DeckSource::LocalCollection {
+                collection_path: col_path.clone(),
+                media_dir: expected_inferred,
+            }
+        );
+
+        let custom_media = PathBuf::from("/tmp/custom.media");
+        state.media_dir_input = custom_media.display().to_string();
+        assert_eq!(state.effective_media_dir(), Some(custom_media.clone()));
+        assert_eq!(
+            state.build_deck_source()?,
+            DeckSource::LocalCollection {
+                collection_path: col_path,
+                media_dir: custom_media.clone(),
+            }
+        );
+
+        state.source_mode = SetupSourceMode::AnkiConnect;
+        state.ankiconnect_url_input = "ftp://127.0.0.1:8765".to_string();
+        assert!(state.build_deck_source().is_err());
+
+        state.ankiconnect_url_input = "  http://127.0.0.1:8765  ".to_string();
+        assert_eq!(
+            state.build_deck_source()?,
+            DeckSource::AnkiConnect {
+                endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: Some(custom_media),
+            }
+        );
+
+        state.media_dir_input.clear();
+        assert_eq!(state.effective_media_dir(), None);
+        assert_eq!(
+            state.build_deck_source()?,
+            DeckSource::AnkiConnect {
+                endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn set_collection_auto_fills_media_dir_and_resets_missing_deck_selection() {
+        let discovered = PathBuf::from("/anki/discovered.media");
+        let summary = sample_collection(DeckSource::AnkiConnect {
+            endpoint_url: DEFAULT_ANKICONNECT_URL.to_string(),
+            media_dir: Some(discovered.clone()),
+        });
+
+        let mut state = SetupState {
+            source_mode: SetupSourceMode::AnkiConnect,
+            selected_deck_name: Some("Core 2k".to_string()),
+            sample_notes: vec![sample_note(1, "clean.wav")],
+            ..Default::default()
+        };
+        state.set_collection(summary.clone(), Some(discovered.clone()));
+        assert_eq!(state.media_dir_input, discovered.display().to_string());
+        assert_eq!(state.selected_deck_name.as_deref(), Some("Core 2k"));
+        assert_eq!(state.sample_notes.len(), 1);
+
+        state.selected_deck_name = Some("Deleted Deck".to_string());
+        state.sample_index = 2;
+        state.preview_audio_issues = vec![AudioQualityIssue::MissingFile];
+        state.set_collection(summary, None);
+        assert!(state.selected_deck_name.is_none());
+        assert!(state.sample_notes.is_empty());
+        assert_eq!(state.sample_index, 0);
+        assert!(state.preview_audio_issues.is_empty());
+    }
+
+    #[test]
+    fn set_sample_notes_collects_ordered_fields_and_applies_compatible_saved_mapping() {
+        let mut state = SetupState {
+            selected_deck_name: Some("Core 2k".to_string()),
+            collection: Some(sample_collection(DeckSource::AnkiConnect {
+                endpoint_url: DEFAULT_ANKICONNECT_URL.to_string(),
+                media_dir: None,
+            })),
+            ..Default::default()
+        };
+
+        let saved_ok = FieldMapping {
+            word_field: "Expression".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: None,
+            sentence_kana_field: None,
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: None,
+        };
+        let mut saved_mappings = BTreeMap::new();
+        saved_mappings.insert("Core 2k".to_string(), saved_ok.clone());
+
+        state.set_sample_notes(vec![sample_note(101, "mizu.wav")], &saved_mappings);
+        assert_eq!(
+            state.available_fields,
+            vec![
+                "Expression",
+                "Reading",
+                "WordAudio",
+                "Sentence",
+                "SentenceKana",
+                "SentenceAudio",
+                "ExtraNote",
+            ]
+        );
+        assert_eq!(state.draft_mapping, saved_ok);
+
+        let incompatible_saved = FieldMapping {
+            word_field: "MissingWordField".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: None,
+            sentence_kana_field: None,
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: None,
+        };
+        saved_mappings.insert("Core 2k".to_string(), incompatible_saved);
+        state.set_sample_notes(vec![sample_note(101, "mizu.wav")], &saved_mappings);
+        assert_eq!(state.draft_mapping.word_field, "Expression");
+        assert_eq!(state.draft_mapping.kana_field, "Reading");
+        assert_eq!(state.draft_mapping.word_audio_field, "WordAudio");
+    }
+
+    #[test]
+    fn refresh_preview_audio_issues_and_current_preview_card_detect_real_wav_issues() -> Result<()> {
+        let dir = TempDir::new()?;
+        let media_dir = dir.path().join("collection.media");
+        fs::create_dir_all(&media_dir)?;
+        write_test_wav(&media_dir.join("clean.wav"), 16_000, 500, 0.3)?;
+        write_test_wav(&media_dir.join("short.wav"), 16_000, 80, 0.3)?;
+        write_test_wav(&media_dir.join("sent.wav"), 16_000, 700, 0.3)?;
+
+        let mut state = SetupState {
+            media_dir_input: media_dir.display().to_string(),
+            draft_mapping: sample_mapping(),
+            sample_notes: vec![
+                sample_note(1, "clean.wav"),
+                sample_note(2, "short.wav"),
+                sample_note(3, "missing.wav"),
+            ],
+            ..Default::default()
+        };
+
+        state.refresh_preview_audio_issues();
+        assert!(state.preview_audio_issues.is_empty());
+        let preview = state.current_preview_card().expect("preview card exists");
+        assert_eq!(preview.word, "水");
+        assert_eq!(preview.kana, "みず");
+        assert!(preview.audio_issues.is_empty());
+
+        state.sample_index = 1;
+        state.refresh_preview_audio_issues();
+        assert!(matches!(
+            state.preview_audio_issues.as_slice(),
+            [AudioQualityIssue::TooShort { .. }]
+        ));
+        let short_preview = state.current_preview_card().expect("short preview exists");
+        assert_eq!(short_preview.audio_issues, state.preview_audio_issues);
+
+        state.sample_index = 2;
+        state.refresh_preview_audio_issues();
+        assert!(matches!(
+            state.preview_audio_issues.as_slice(),
+            [AudioQualityIssue::MissingFile]
+        ));
+
+        state.media_dir_input.clear();
+        state.refresh_preview_audio_issues();
+        assert!(state.preview_audio_issues.is_empty());
+
+        state.sample_notes.clear();
+        state.refresh_preview_audio_issues();
+        assert!(state.current_preview_card().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_field_options_and_deck_picker_display_format_correctly() {
+        let state = SetupState {
+            available_fields: vec!["Expression".to_string(), "Reading".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.optional_field_options(),
+            vec![
+                NONE_FIELD_OPTION.to_string(),
+                "Expression".to_string(),
+                "Reading".to_string(),
+            ]
+        );
+
+        let with_count = DeckPickerOption {
+            deck_name: "Core 2k".to_string(),
+            learned_card_count: Some(42),
+        };
+        let without_count = DeckPickerOption {
+            deck_name: "Kaishi 1.5k".to_string(),
+            learned_card_count: None,
+        };
+        assert_eq!(with_count.to_string(), "Core 2k (42 learned)");
+        assert_eq!(without_count.to_string(), "Kaishi 1.5k");
+    }
+
+    #[test]
+    fn setup_view_and_excluded_list_render_across_modes_and_themes() {
+        let mut state = SetupState {
+            source_mode: SetupSourceMode::LocalCollection,
+            collection_path_input: "/anki/collection.anki2".to_string(),
+            media_dir_input: "/anki/collection.media".to_string(),
+            collection: Some(sample_collection(DeckSource::LocalCollection {
+                collection_path: PathBuf::from("/anki/collection.anki2"),
+                media_dir: PathBuf::from("/anki/collection.media"),
+            })),
+            selected_deck_name: Some("Core 2k".to_string()),
+            available_fields: vec![
+                "Expression".to_string(),
+                "Reading".to_string(),
+                "WordAudio".to_string(),
+                "Sentence".to_string(),
+                "SentenceKana".to_string(),
+                "SentenceAudio".to_string(),
+            ],
+            draft_mapping: sample_mapping(),
+            sample_notes: vec![sample_note(501, "clean.wav")],
+            preview_audio_issues: vec![AudioQualityIssue::TooShort {
+                duration_ms: 90,
+            }],
+            audio_report: Some(DeckAudioReport {
+                total_cards: 2,
+                total_clips_checked: 2,
+                flagged_cards: 1,
+                missing_files: 0,
+                too_short_clips: 1,
+                clipped_clips: 0,
+                decode_failures: 0,
+            }),
+            show_excluded_list: true,
+            ..Default::default()
+        };
+
+        let mut workspace = DeckWorkspaceConfig {
+            active_deck: Some(DeckConfig {
+                deck_name: "Core 2k".to_string(),
+                source: DeckSource::LocalCollection {
+                    collection_path: PathBuf::from("/anki/collection.anki2"),
+                    media_dir: PathBuf::from("/anki/collection.media"),
+                },
+                field_mapping: sample_mapping(),
+                last_synced_at: None,
+                flagged_audio_count: 1,
+            }),
+            ..Default::default()
+        };
+        workspace.exclude_card("Core 2k", 502, Some("靴 (くつ)".to_string()));
+
+        let cards = vec![AnkiCard {
+            card_id: 501,
+            note_id: 1501,
+            deck_name: "Core 2k".to_string(),
+            word: "水".to_string(),
+            kana: "みず".to_string(),
+            sentence: Some("水を飲む。".to_string()),
+            sentence_kana: Some("みずをのむ。".to_string()),
+            word_audio: "clean.wav".to_string(),
+            sentence_audio: Some("sent.wav".to_string()),
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: state.preview_audio_issues.clone(),
+            last_pitch_error_percent: None,
+        }];
+
+        let _ = view(&state, &workspace, &cards, ResolvedTheme::Light);
+
+        state.source_mode = SetupSourceMode::AnkiConnect;
+        state.show_excluded_list = false;
+        state.preview_audio_issues.clear();
+        state.audio_report = Some(DeckAudioReport {
+            total_cards: 2,
+            total_clips_checked: 2,
+            flagged_cards: 0,
+            ..Default::default()
+        });
+        workspace.exclude_card("Core 2k", 501, Some("水 (みず)".to_string()));
+        let _ = view(&state, &workspace, &cards, ResolvedTheme::Dark);
+
+        let entries = workspace.excluded_entries_for_deck("Core 2k");
+        let _ = render_excluded_entries_list("Core 2k", &entries, theme::tokens(ResolvedTheme::Dark));
+    }
+}
