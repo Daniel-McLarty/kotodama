@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use iced::widget::{button, column, container, pick_list, row, space, text, text_input};
@@ -19,8 +21,7 @@ use crate::ui::theme::{self, ThemeTokens};
 /// Sentinel label representing an unset optional note field mapping.
 pub const NONE_FIELD_OPTION: &str = "(None)";
 
-/// Default local AnkiConnect HTTP endpoint URL.
-pub const DEFAULT_ANKICONNECT_URL: &str = "http://127.0.0.1:8765";
+const DEFAULT_ANKICONNECT_URL: &str = "http://127.0.0.1:8765";
 
 /// Active Anki connection mode selected in the Setup view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +33,9 @@ pub enum SetupSourceMode {
 }
 
 impl SetupSourceMode {
-    /// Ordered list of available Anki connection modes.
-    pub const ALL: [Self; 2] = [Self::LocalCollection, Self::AnkiConnect];
+    const ALL: [Self; 2] = [Self::LocalCollection, Self::AnkiConnect];
 
-    /// Display label for source mode toggle pills.
-    pub const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::LocalCollection => "Local collection.anki2",
             Self::AnkiConnect => "AnkiConnect (localhost:8765)",
@@ -44,13 +43,10 @@ impl SetupSourceMode {
     }
 }
 
-/// Displayable dropdown option for selecting an Anki deck.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeckPickerOption {
-    /// Exact deck name inside the Anki collection.
-    pub deck_name: String,
-    /// Optional count of unique learned (`queue = 2`) notes in the deck.
-    pub learned_card_count: Option<usize>,
+struct DeckPickerOption {
+    deck_name: String,
+    learned_card_count: Option<usize>,
 }
 
 impl fmt::Display for DeckPickerOption {
@@ -296,8 +292,7 @@ impl SetupState {
         Some(card)
     }
 
-    /// Returns field dropdown options prefixed with `"(None)"` for optional fields.
-    pub fn optional_field_options(&self) -> Vec<String> {
+    fn optional_field_options(&self) -> Vec<String> {
         let mut options = Vec::with_capacity(self.available_fields.len() + 1);
         options.push(NONE_FIELD_OPTION.to_string());
         options.extend(self.available_fields.iter().cloned());
@@ -327,7 +322,7 @@ impl SetupState {
 
     fn collect_available_fields(&self) -> Vec<String> {
         let mut ordered = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
 
         if let Some(first_note) = self.sample_notes.first()
             && let Some(collection) = &self.collection
@@ -337,7 +332,7 @@ impl SetupState {
                 .find(|nt| nt.id == first_note.note_type_id)
         {
             for name in &nt.field_names {
-                if seen.insert(name.clone()) {
+                if seen.insert(name.as_str()) {
                     ordered.push(name.clone());
                 }
             }
@@ -345,7 +340,7 @@ impl SetupState {
 
         for note in &self.sample_notes {
             for name in note.fields.keys() {
-                if seen.insert(name.clone()) {
+                if seen.insert(name.as_str()) {
                     ordered.push(name.clone());
                 }
             }
@@ -356,7 +351,7 @@ impl SetupState {
         {
             for nt in &collection.note_types {
                 for name in &nt.field_names {
-                    if seen.insert(name.clone()) {
+                    if seen.insert(name.as_str()) {
                         ordered.push(name.clone());
                     }
                 }
@@ -653,22 +648,11 @@ fn render_source_card<'a>(
             .spacing(10)
             .align_y(Alignment::Center);
 
-            let media_row = row![
-                text_input(
-                    "Path to collection.media folder...",
-                    &state.media_dir_input,
-                )
-                .on_input(Message::MediaDirChanged)
-                .padding([10, 12])
-                .style(theme::text_input_style)
-                .width(Length::Fill),
-                button(text("Browse Folder...").size(13))
-                    .padding([10, 16])
-                    .style(theme::secondary_button_style)
-                    .on_press_maybe((!state.is_busy).then_some(Message::BrowseMediaDir)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            let media_row = render_media_dir_row(
+                "Path to collection.media folder...",
+                &state.media_dir_input,
+                state.is_busy,
+            );
 
             let load_btn = button(text("Load Collection (Temp Copy)").size(14))
                 .padding([10, 18])
@@ -704,22 +688,11 @@ fn render_source_card<'a>(
             .spacing(10)
             .align_y(Alignment::Center);
 
-            let media_row = row![
-                text_input(
-                    "Path to collection.media folder (auto-detected on connect)...",
-                    &state.media_dir_input,
-                )
-                .on_input(Message::MediaDirChanged)
-                .padding([10, 12])
-                .style(theme::text_input_style)
-                .width(Length::Fill),
-                button(text("Browse Folder...").size(13))
-                    .padding([10, 16])
-                    .style(theme::secondary_button_style)
-                    .on_press_maybe((!state.is_busy).then_some(Message::BrowseMediaDir)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            let media_row = render_media_dir_row(
+                "Path to collection.media folder (auto-detected on connect)...",
+                &state.media_dir_input,
+                state.is_busy,
+            );
 
             column![
                 text("Ensure Anki is running locally with the AnkiConnect add-on enabled.")
@@ -755,6 +728,27 @@ fn render_source_card<'a>(
         .padding(20)
         .style(theme::card_style)
         .into()
+}
+
+fn render_media_dir_row<'a>(
+    placeholder: &'a str,
+    media_dir_input: &'a str,
+    is_busy: bool,
+) -> Element<'a, Message> {
+    row![
+        text_input(placeholder, media_dir_input)
+            .on_input(Message::MediaDirChanged)
+            .padding([10, 12])
+            .style(theme::text_input_style)
+            .width(Length::Fill),
+        button(text("Browse Folder...").size(13))
+            .padding([10, 16])
+            .style(theme::secondary_button_style)
+            .on_press_maybe((!is_busy).then_some(Message::BrowseMediaDir)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn render_field_mapper_card<'a>(
@@ -815,8 +809,8 @@ fn render_field_mapper_card<'a>(
         )
     };
 
-    let required_fields = state.available_fields.clone();
-    let optional_fields = state.optional_field_options();
+    let required_fields = state.available_fields.as_slice();
+    let optional_fields: Arc<[String]> = Arc::from(state.optional_field_options());
 
     let selected_word = (!state.draft_mapping.word_field.is_empty())
         .then_some(state.draft_mapping.word_field.clone());
@@ -867,7 +861,7 @@ fn render_field_mapper_card<'a>(
             deck_picker_row,
             field_picker_row(
                 "Target Word / Expression",
-                required_fields.clone(),
+                required_fields,
                 selected_word,
                 "Select word field...",
                 Message::MapWordField,
@@ -875,7 +869,7 @@ fn render_field_mapper_card<'a>(
             ),
             field_picker_row(
                 "Kana Reading",
-                required_fields.clone(),
+                required_fields,
                 selected_kana,
                 "Select kana field...",
                 Message::MapKanaField,
@@ -883,7 +877,7 @@ fn render_field_mapper_card<'a>(
             ),
             field_picker_row(
                 "Example Sentence (Optional)",
-                optional_fields.clone(),
+                Arc::clone(&optional_fields),
                 selected_sentence,
                 NONE_FIELD_OPTION,
                 Message::MapSentenceField,
@@ -891,7 +885,7 @@ fn render_field_mapper_card<'a>(
             ),
             field_picker_row(
                 "Sentence Kana / Furigana (Optional)",
-                optional_fields.clone(),
+                Arc::clone(&optional_fields),
                 selected_sentence_kana,
                 NONE_FIELD_OPTION,
                 Message::MapSentenceKanaField,
@@ -925,7 +919,7 @@ fn render_field_mapper_card<'a>(
 
 fn field_picker_row<'a, F>(
     label: &'a str,
-    options: Vec<String>,
+    options: impl Borrow<[String]> + 'a,
     selected: Option<String>,
     placeholder: &'a str,
     on_select: F,
@@ -982,8 +976,9 @@ fn render_preview_card<'a>(
 
     let sample_total = state.sample_notes.len();
     let sample_pos = state.sample_index + 1;
+    let card_id = card.card_id;
     let is_excluded = active_deck_name
-        .is_some_and(|deck| workspace.is_card_excluded(deck, card.card_id));
+        .is_some_and(|deck| workspace.is_card_excluded(deck, card_id));
 
     let mut nav_row = row![
         text("3. Live Sample Card Preview")
@@ -1027,15 +1022,19 @@ fn render_preview_card<'a>(
                 ),
         );
 
+    let has_warnings = card.has_audio_warnings();
+    let audio_issues = card.audio_issues;
+    let has_word_audio = !card.word_audio.is_empty();
+    let show_sentence_kana = card.sentence.as_deref() != card.sentence_kana.as_deref();
     let word_display = if card.word.is_empty() {
         "—".to_string()
     } else {
-        card.word.clone()
+        card.word
     };
     let kana_display = if card.kana.is_empty() {
         "—".to_string()
     } else {
-        card.kana.clone()
+        card.kana
     };
 
     let mut preview_body = column![
@@ -1047,31 +1046,29 @@ fn render_preview_card<'a>(
     ]
     .spacing(12);
 
-    if let Some(sentence) = &card.sentence {
+    if let Some(sentence) = card.sentence {
         preview_body = preview_body.push(preview_kv(
             "Example Sentence",
-            sentence.clone(),
+            sentence,
             15,
             colors,
         ));
     }
-    if let Some(sentence_kana) = &card.sentence_kana
-        && card.sentence.as_deref() != Some(sentence_kana.as_str())
-    {
+    if show_sentence_kana && let Some(sentence_kana) = card.sentence_kana {
         preview_body = preview_body.push(preview_kv(
             "Sentence Kana (Mora Target)",
-            sentence_kana.clone(),
+            sentence_kana,
             14,
             colors,
         ));
     }
 
-    let word_audio_label = if card.word_audio.is_empty() {
+    let word_audio_label = if !has_word_audio {
         "No [sound:...] tag found in mapped field".to_string()
     } else {
-        card.word_audio.clone()
+        card.word_audio
     };
-    let can_play_word = !state.is_playing_audio && !card.word_audio.is_empty();
+    let can_play_word = !state.is_playing_audio && has_word_audio;
 
     let mut audio_controls = row![
         container(
@@ -1103,14 +1100,14 @@ fn render_preview_card<'a>(
     ]
     .spacing(12);
 
-    if let Some(sentence_audio) = &card.sentence_audio {
+    if let Some(sentence_audio) = card.sentence_audio {
         let can_play_sentence = !state.is_playing_audio && !sentence_audio.is_empty();
         audio_controls = audio_controls.push(
             container(
                 row![
                     column![
                         text("Sentence Audio").size(12).color(colors.text_muted),
-                        text(sentence_audio.clone())
+                        text(sentence_audio)
                             .size(13)
                             .color(colors.text_primary),
                     ]
@@ -1135,9 +1132,8 @@ fn render_preview_card<'a>(
 
     preview_body = preview_body.push(audio_controls);
 
-    if card.has_audio_warnings() {
-        let warnings = card
-            .audio_issues
+    if has_warnings {
+        let warnings = audio_issues
             .iter()
             .fold(column![].spacing(4), |col, issue| {
                 col.push(
@@ -1159,7 +1155,7 @@ fn render_preview_card<'a>(
             .padding(12)
             .style(theme::gigo_banner_style),
         );
-    } else if !card.word_audio.is_empty() && state.effective_media_dir().is_some() {
+    } else if has_word_audio && state.effective_media_dir().is_some() {
         preview_body = preview_body.push(
             container(
                 text("Sample clip audio checks passed")
@@ -1178,7 +1174,7 @@ fn render_preview_card<'a>(
                 .style(theme::secondary_button_style)
                 .on_press(Message::RestoreCard {
                     deck_name: deck_name.to_string(),
-                    card_id: card.card_id,
+                    card_id,
                 })
         } else {
             button(text("Exclude Card").size(13))

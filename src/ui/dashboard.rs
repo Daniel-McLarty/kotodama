@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use chrono::{Local, Utc};
 use iced::alignment::Vertical;
@@ -15,8 +16,9 @@ use iced::{
 };
 
 use crate::models::{
-    CardPitchSummary, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange, KanaSortOrder,
-    KanaStats, MoraAttempt, NavTab, PitchErrorLogEntry, ResolvedTheme,
+    CardPitchSummary, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
+    KanaMistakeEntry, KanaSortOrder, KanaStats, MoraAttempt, NavTab, PitchErrorLogEntry,
+    ResolvedTheme,
 };
 use crate::scoring::mora::{mora_equivalence_rule, normalize_to_hiragana};
 use crate::ui::Message;
@@ -50,8 +52,7 @@ pub struct DashboardState {
 }
 
 impl DashboardState {
-    /// Returns per-kana clarity rows matching `kana_filter` and sorted by `kana_sort`.
-    pub fn filtered_kana_stats(&self) -> Vec<&KanaStats> {
+    fn filtered_kana_stats(&self) -> Vec<&KanaStats> {
         let raw_trimmed = self.kana_filter.trim();
         let query_lower = raw_trimmed.to_lowercase();
         let normalized_query = normalize_to_hiragana(raw_trimmed);
@@ -93,8 +94,7 @@ impl DashboardState {
         rows
     }
 
-    /// Returns per-card pitch error summaries matching `pitch_card_filter`.
-    pub fn filtered_card_pitch_summaries(&self) -> Vec<&CardPitchSummary> {
+    fn filtered_card_pitch_summaries(&self) -> Vec<&CardPitchSummary> {
         let raw_trimmed = self.pitch_card_filter.trim();
         if raw_trimmed.is_empty() {
             return self.snapshot.card_pitch_summaries.iter().collect();
@@ -115,8 +115,7 @@ impl DashboardState {
             .collect()
     }
 
-    /// Returns detailed pitch error review entries for `card_id` ordered newest first.
-    pub fn pitch_history_for_card(&self, card_id: i64) -> Vec<&PitchErrorLogEntry> {
+    fn pitch_history_for_card(&self, card_id: i64) -> Vec<&PitchErrorLogEntry> {
         self.snapshot
             .pitch_error_logs
             .iter()
@@ -125,8 +124,7 @@ impl DashboardState {
     }
 }
 
-/// Computes a clean upper Y-axis bound (`40`, `60`, `80`, or `100`%) for pitch error charts.
-pub fn compute_pitch_axis_max(values: &[f32]) -> f32 {
+fn compute_pitch_axis_max(values: &[f32]) -> f32 {
     let max_val = values
         .iter()
         .copied()
@@ -144,8 +142,7 @@ pub fn compute_pitch_axis_max(values: &[f32]) -> f32 {
     }
 }
 
-/// Maps chronological percentage values onto screen coordinates inside `plot`.
-pub fn map_trend_points(values: &[f32], plot: Rectangle, y_min: f32, y_max: f32) -> Vec<Point> {
+fn map_trend_points(values: &[f32], plot: Rectangle, y_min: f32, y_max: f32) -> Vec<Point> {
     if values.is_empty() || plot.width <= 0.0 || plot.height <= 0.0 {
         return Vec::new();
     }
@@ -169,8 +166,7 @@ pub fn map_trend_points(values: &[f32], plot: Rectangle, y_min: f32, y_max: f32)
         .collect()
 }
 
-/// Chooses non-overlapping X-axis tick indices for a time series of length `count`.
-pub fn select_x_tick_indices(count: usize) -> Vec<usize> {
+fn select_x_tick_indices(count: usize) -> Vec<usize> {
     match count {
         0 => Vec::new(),
         1 => vec![0],
@@ -180,9 +176,8 @@ pub fn select_x_tick_indices(count: usize) -> Vec<usize> {
     }
 }
 
-/// Cached GPU geometry state for [`TrendChartProgram`].
 #[derive(Default)]
-pub struct TrendCanvasState {
+struct TrendCanvasState {
     cache: canvas::Cache,
     last_key: Cell<u64>,
 }
@@ -208,18 +203,12 @@ fn trend_chart_cache_key(
     hasher.finish()
 }
 
-/// Iced `Canvas` program rendering a smooth line/area trend chart with percentage gridlines.
-pub struct TrendChartProgram {
-    /// Chronological `(label, percentage)` data points to plot.
-    pub points: Vec<(String, f32)>,
-    /// Upper Y-axis bound in percentage (`0..=y_max`).
-    pub y_max: f32,
-    /// Accent color for the line, area fill, and data markers.
-    pub accent: Color,
-    /// Friendly message displayed inside the chart when `points` is empty.
-    pub empty_message: &'static str,
-    /// Active Light or Dark appearance.
-    pub resolved_theme: ResolvedTheme,
+struct TrendChartProgram {
+    points: Vec<(String, f32)>,
+    y_max: f32,
+    accent: Color,
+    empty_message: &'static str,
+    resolved_theme: ResolvedTheme,
 }
 
 impl canvas::Program<Message> for TrendChartProgram {
@@ -610,14 +599,7 @@ fn render_streak_and_kpis<'a>(
 
     let goal_ratio = streak.goal_progress_ratio();
     let goal_pct = (goal_ratio * 100.0).round() as u32;
-    let goal_fraction = match streak.daily_goal {
-        DailyGoal::Cards(target) => {
-            format!("{} / {} cards", streak.cards_practiced_today, target)
-        }
-        DailyGoal::Minutes(target) => {
-            format!("{} / {} min", streak.minutes_practiced_today, target)
-        }
-    };
+    let goal_fraction = streak.goal_progress_label();
 
     let mut goal_header = row![
         text("Daily Goal Completion")
@@ -933,9 +915,10 @@ fn render_kana_breakdown_card<'a>(
     let mut list_col = column![].spacing(10);
     for stats in filtered.iter().take(MAX_KANA_ROWS) {
         let is_selected = state.selected_kana.as_deref() == Some(stats.kana.as_str());
-        list_col = list_col.push(render_kana_row(stats, is_selected, colors));
+        let top_mistakes = stats.top_mistakes(5);
+        list_col = list_col.push(render_kana_row(stats, &top_mistakes, is_selected, colors));
         if is_selected {
-            list_col = list_col.push(render_kana_detail_panel(stats, colors));
+            list_col = list_col.push(render_kana_detail_panel(stats, &top_mistakes, colors));
         }
     }
 
@@ -963,6 +946,7 @@ fn render_kana_breakdown_card<'a>(
 
 fn render_kana_row<'a>(
     stats: &'a KanaStats,
+    mistakes: &[KanaMistakeEntry],
     is_selected: bool,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -975,7 +959,6 @@ fn render_kana_row<'a>(
         (colors.danger, colors.danger_soft, colors.danger)
     };
 
-    let mistakes = stats.top_mistakes(5);
     let mut mistake_pills = row![].spacing(6).align_y(Alignment::Center);
     if mistakes.is_empty() {
         mistake_pills = mistake_pills.push(
@@ -984,7 +967,7 @@ fn render_kana_row<'a>(
                 .style(theme::badge_style(colors.sage_soft, colors.sage)),
         );
     } else {
-        for entry in &mistakes {
+        for entry in mistakes {
             mistake_pills = mistake_pills.push(
                 container(
                     text(format!(
@@ -1044,6 +1027,7 @@ fn render_kana_row<'a>(
 
 fn render_kana_detail_panel<'a>(
     stats: &'a KanaStats,
+    mistakes: &[KanaMistakeEntry],
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
     let rule = mora_equivalence_rule(&stats.kana);
@@ -1076,7 +1060,6 @@ fn render_kana_detail_panel<'a>(
     ]
     .spacing(10);
 
-    let mistakes = stats.top_mistakes(5);
     if mistakes.is_empty() {
         detail_col = detail_col.push(
             text("Every recorded attempt for this kana matched accepted native realizations.")
@@ -1507,35 +1490,38 @@ fn metric_card<'a>(
     .into()
 }
 
-fn sample_kana_breakdown() -> String {
-    let mut stats = KanaStats::new("つ");
-    let now = Utc::now();
-    for _ in 0..82 {
-        stats.record_attempt(&MoraAttempt {
-            card_id: 0,
-            expected_kana: "つ".to_string(),
-            heard_kana: Some("つ".to_string()),
-            confidence: 0.95,
-            recorded_at: now,
-        });
-    }
-    for (heard, count) in [
-        (Some("す"), 5),
-        (Some("ず"), 4),
-        (Some("すう"), 3),
-        (None, 6),
-    ] {
-        for _ in 0..count {
+fn sample_kana_breakdown() -> &'static str {
+    static SAMPLE: OnceLock<String> = OnceLock::new();
+    SAMPLE.get_or_init(|| {
+        let mut stats = KanaStats::new("つ");
+        let now = Utc::now();
+        for _ in 0..82 {
             stats.record_attempt(&MoraAttempt {
                 card_id: 0,
                 expected_kana: "つ".to_string(),
-                heard_kana: heard.map(str::to_string),
-                confidence: 0.4,
+                heard_kana: Some("つ".to_string()),
+                confidence: 0.95,
                 recorded_at: now,
             });
         }
-    }
-    stats.format_breakdown()
+        for (heard, count) in [
+            (Some("す"), 5),
+            (Some("ず"), 4),
+            (Some("すう"), 3),
+            (None, 6),
+        ] {
+            for _ in 0..count {
+                stats.record_attempt(&MoraAttempt {
+                    card_id: 0,
+                    expected_kana: "つ".to_string(),
+                    heard_kana: heard.map(str::to_string),
+                    confidence: 0.4,
+                    recorded_at: now,
+                });
+            }
+        }
+        stats.format_breakdown()
+    })
 }
 
 #[cfg(test)]

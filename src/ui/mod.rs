@@ -32,7 +32,7 @@ use crate::models::{
     NavTab, PracticeDeckStatus, PracticeMicViewState, ResolvedTheme, ThemePreference,
 };
 use crate::ui::handlers::practice::practice_keyboard_event;
-use crate::ui::practice::PracticePhase;
+use crate::ui::practice::{PracticePhase, PracticeViewContext};
 use crate::ui::theme::ThemeTokens;
 
 impl KotodamaApp {
@@ -125,17 +125,17 @@ impl KotodamaApp {
         let top_bar = self.render_top_bar(resolved_theme, colors);
 
         let active_content = match self.active_tab {
-            NavTab::Practice => practice::view(
-                &self.practice_state,
-                self.active_mode,
-                &self.settings,
-                &self.streak,
-                PracticeDeckStatus {
+            NavTab::Practice => practice::view(PracticeViewContext {
+                state: &self.practice_state,
+                active_mode: self.active_mode,
+                settings: &self.settings,
+                streak: &self.streak,
+                deck_info: PracticeDeckStatus {
                     has_deck: self.deck_workspace.active_deck.is_some(),
                     active_card_count: self.active_card_count_for_active_deck(),
                     excluded_card_count: self.excluded_count_for_active_deck(),
                 },
-                PracticeMicViewState {
+                mic_state: PracticeMicViewState {
                     is_recording: self.practice_recording.is_some(),
                     mic_level: self.practice_mic_level,
                     elapsed_ms: self
@@ -143,9 +143,9 @@ impl KotodamaApp {
                         .as_ref()
                         .map_or(0, RecordingSession::elapsed_ms),
                 },
-                &self.phoneme_model_status,
+                phoneme_model_status: &self.phoneme_model_status,
                 resolved_theme,
-            ),
+            }),
             NavTab::Dashboard => dashboard::view(
                 &self.dashboard_state,
                 &self.streak,

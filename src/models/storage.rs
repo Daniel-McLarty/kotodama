@@ -205,14 +205,38 @@ impl DailyStreak {
 
     /// Returns normalized daily goal completion ratio clamped to `0.0..=1.0`.
     pub fn goal_progress_ratio(&self) -> f32 {
+        self.goal_progress_ratio_with_minutes(self.minutes_practiced_today)
+    }
+
+    /// Returns normalized daily goal completion ratio using `minutes_practiced_today`
+    /// when tracking a time-based daily goal, clamped to `0.0..=1.0`.
+    pub fn goal_progress_ratio_with_minutes(&self, minutes_practiced_today: u32) -> f32 {
         let (done, target) = match self.daily_goal {
             DailyGoal::Cards(goal) => (self.cards_practiced_today, goal),
-            DailyGoal::Minutes(goal) => (self.minutes_practiced_today, goal),
+            DailyGoal::Minutes(goal) => (minutes_practiced_today, goal),
         };
         if target == 0 {
             return 1.0;
         }
         (done as f32 / target as f32).clamp(0.0, 1.0)
+    }
+
+    /// Formats today's daily goal fraction (e.g. `"4 / 10 cards"` or `"5 / 15 min"`).
+    pub fn goal_progress_label(&self) -> String {
+        self.goal_progress_label_with_minutes(self.minutes_practiced_today)
+    }
+
+    /// Formats today's daily goal fraction using `minutes_practiced_today` when tracking
+    /// a time-based daily goal.
+    pub fn goal_progress_label_with_minutes(&self, minutes_practiced_today: u32) -> String {
+        match self.daily_goal {
+            DailyGoal::Cards(target) => {
+                format!("{} / {} cards", self.cards_practiced_today, target)
+            }
+            DailyGoal::Minutes(target) => {
+                format!("{minutes_practiced_today} / {target} min")
+            }
+        }
     }
 
     /// Returns `true` when today's practice meets or exceeds `daily_goal`.

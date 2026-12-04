@@ -52,8 +52,7 @@ pub struct ThemeTokens {
     pub shadow_color: Color,
 }
 
-/// Warm cream and soft slate color tokens for Light mode.
-pub const LIGHT_TOKENS: ThemeTokens = ThemeTokens {
+const LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     canvas_bg: color!(0xFB, 0xF7, 0xF0),
     sidebar_bg: color!(0xF4, 0xED, 0xE2),
     top_bar_bg: color!(0xF8, 0xF2, 0xE8),
@@ -77,7 +76,7 @@ pub const LIGHT_TOKENS: ThemeTokens = ThemeTokens {
 };
 
 /// Warm charcoal and espresso color tokens for Dark mode.
-pub const DARK_TOKENS: ThemeTokens = ThemeTokens {
+pub(super) const DARK_TOKENS: ThemeTokens = ThemeTokens {
     canvas_bg: color!(0x1D, 0x19, 0x17),
     sidebar_bg: color!(0x24, 0x1F, 0x1C),
     top_bar_bg: color!(0x26, 0x21, 0x1E),
@@ -108,8 +107,7 @@ pub const fn tokens(mode: ResolvedTheme) -> &'static ThemeTokens {
     }
 }
 
-/// Resolves the matching [`ThemeTokens`] from an active Iced [`Theme`].
-pub fn tokens_for_theme(theme: &Theme) -> &'static ThemeTokens {
+fn tokens_for_theme(theme: &Theme) -> &'static ThemeTokens {
     if theme.palette().background == DARK_TOKENS.canvas_bg {
         &DARK_TOKENS
     } else {
@@ -365,8 +363,11 @@ pub fn secondary_button_style(theme: &Theme, status: button::Status) -> button::
     }
 }
 
-/// Solid crimson danger button style for verified destructive actions such as progress reset.
-pub fn danger_button_style(theme: &Theme, status: button::Status) -> button::Style {
+fn solid_danger_button_style(
+    theme: &Theme,
+    status: button::Status,
+    border_matches_disabled: bool,
+) -> button::Style {
     let colors = tokens_for_theme(theme);
     let background = match status {
         button::Status::Active => colors.danger,
@@ -382,20 +383,26 @@ pub fn danger_button_style(theme: &Theme, status: button::Status) -> button::Sty
         button::Status::Disabled => colors.text_muted,
         _ => colors.primary_button_text,
     };
+    let border_color = if border_matches_disabled && matches!(status, button::Status::Disabled) {
+        colors.border
+    } else {
+        colors.danger
+    };
     button::Style {
         background: Some(background.into()),
         text_color,
         border: Border {
-            color: if matches!(status, button::Status::Disabled) {
-                colors.border
-            } else {
-                colors.danger
-            },
+            color: border_color,
             width: 1.0,
             radius: 12.0.into(),
         },
         ..button::Style::default()
     }
+}
+
+/// Solid crimson danger button style for verified destructive actions such as progress reset.
+pub fn danger_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    solid_danger_button_style(theme, status, true)
 }
 
 /// Subtle borderless link-button style for version badges and external repository links.
@@ -574,31 +581,7 @@ pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
 
 /// Solid crimson button style used while actively recording microphone audio.
 pub fn recording_button_style(theme: &Theme, status: button::Status) -> button::Style {
-    let colors = tokens_for_theme(theme);
-    let background = match status {
-        button::Status::Active => colors.danger,
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgba(
-            colors.danger.r,
-            colors.danger.g,
-            colors.danger.b,
-            0.88,
-        ),
-        button::Status::Disabled => colors.border,
-    };
-    let text_color = match status {
-        button::Status::Disabled => colors.text_muted,
-        _ => colors.primary_button_text,
-    };
-    button::Style {
-        background: Some(background.into()),
-        text_color,
-        border: Border {
-            color: colors.danger,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..button::Style::default()
-    }
+    solid_danger_button_style(theme, status, false)
 }
 
 /// Returns an adaptive button style closure for FSRS rating buttons, highlighting the recommended rating.

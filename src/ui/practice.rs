@@ -11,12 +11,12 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::text::Alignment as TextAlignment;
 use iced::widget::{
-    button, canvas, column, container, progress_bar, row, space, text, toggler,
+    Column, button, canvas, column, container, progress_bar, row, space, text, toggler,
 };
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use crate::models::{
-    AnkiCard, AppSettings, DailyGoal, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
+    AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
     MoraAttempt, MoraChipTone, MoraTargetResolution, NavTab, PhonemeModelStatus, PlaybackSpeed,
     PracticeDeckStatus, PracticeEvaluationResult, PracticeMicViewState, PracticeMode,
     PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
@@ -209,42 +209,7 @@ impl PracticeState {
         }
     }
 
-    /// Resets per-card audio, contour, evaluation, and visibility state for the current queue item.
-    pub fn prepare_current_card(&mut self, mode: PracticeMode, blind_mode: bool) {
-        self.card_generation = self.card_generation.saturating_add(1);
-        self.take_generation = self.take_generation.saturating_add(1);
-        self.target_clip = preferred_clip_for_card(self.current_card(), mode);
-        self.text_revealed = !blind_mode;
-        self.selected_mora_index = self.current_card().and_then(|card| {
-            match resolve_card_mora_target(card, self.target_clip) {
-                MoraTargetResolution::Ready { kana, .. }
-                    if !segment_kana_into_morae(&kana).is_empty() =>
-                {
-                    Some(0)
-                }
-                _ => None,
-            }
-        });
-        self.awaiting_shadow_countdown = false;
-        self.countdown = None;
-        self.countdown_started_at = None;
-        self.reference_audio = None;
-        self.reference_contour = None;
-        self.is_decoding_reference = false;
-        self.reference_audio_error = None;
-        self.is_playing_reference = false;
-        self.is_playing_user_take = false;
-        self.is_scoring = false;
-        self.is_committing = false;
-        self.last_take = None;
-        self.last_evaluation = None;
-        self.current_fsrs_state = None;
-        self.preview_intervals_days = None;
-        self.card_started_at = Some(Instant::now());
-    }
-
-    /// Switches target clip (`Word` vs `Sentence`) on the active card and clears stale reference buffers.
-    pub fn switch_target_clip(&mut self, clip: PracticeTargetClip) {
+    fn reset_clip_buffers(&mut self, clip: PracticeTargetClip) {
         self.card_generation = self.card_generation.saturating_add(1);
         self.take_generation = self.take_generation.saturating_add(1);
         self.target_clip = clip;
@@ -269,6 +234,23 @@ impl PracticeState {
         self.is_scoring = false;
         self.last_take = None;
         self.last_evaluation = None;
+    }
+
+    /// Resets per-card audio, contour, evaluation, and visibility state for the current queue item.
+    pub fn prepare_current_card(&mut self, mode: PracticeMode, blind_mode: bool) {
+        let target_clip = preferred_clip_for_card(self.current_card(), mode);
+        self.reset_clip_buffers(target_clip);
+        self.text_revealed = !blind_mode;
+        self.is_playing_user_take = false;
+        self.is_committing = false;
+        self.current_fsrs_state = None;
+        self.preview_intervals_days = None;
+        self.card_started_at = Some(Instant::now());
+    }
+
+    /// Switches target clip (`Word` vs `Sentence`) on the active card and clears stale reference buffers.
+    pub fn switch_target_clip(&mut self, clip: PracticeTargetClip) {
+        self.reset_clip_buffers(clip);
     }
 
     /// Starts the 3-2-1 Combined Shadowing pre-recording visual countdown.
@@ -381,8 +363,7 @@ impl PracticeState {
     }
 }
 
-/// Chooses the default target clip (`Sentence` when available in Combined Shadowing, else `Word`).
-pub fn preferred_clip_for_card(card: Option<&AnkiCard>, mode: PracticeMode) -> PracticeTargetClip {
+fn preferred_clip_for_card(card: Option<&AnkiCard>, mode: PracticeMode) -> PracticeTargetClip {
     if mode == PracticeMode::CombinedShadowing
         && card.is_some_and(|c| {
             c.sentence_audio
@@ -424,8 +405,7 @@ pub fn map_key_to_shortcut(
     }
 }
 
-/// Computes padded semitone vertical bounds `(min_st, max_st)` spanning both contours and `0 st`.
-pub fn compute_semitone_bounds(reference: &[Option<f32>], user: &[Option<f32>]) -> (f32, f32) {
+fn compute_semitone_bounds(reference: &[Option<f32>], user: &[Option<f32>]) -> (f32, f32) {
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
 
@@ -445,8 +425,7 @@ pub fn compute_semitone_bounds(reference: &[Option<f32>], user: &[Option<f32>]) 
     (min_st, max_st)
 }
 
-/// Maps voiced contour samples onto `plot` canvas coordinates, splitting segments at unvoiced (`None`) gaps.
-pub fn map_contour_points(
+fn map_contour_points(
     contour: &[Option<f32>],
     plot: Rectangle,
     min_st: f32,
@@ -488,9 +467,8 @@ pub fn map_contour_points(
     segments
 }
 
-/// Cached GPU geometry state for [`PitchContourProgram`].
 #[derive(Default)]
-pub struct PitchCanvasState {
+struct PitchCanvasState {
     cache: canvas::Cache,
     last_key: Cell<u64>,
 }
@@ -513,14 +491,10 @@ fn pitch_contour_cache_key(
     hasher.finish()
 }
 
-/// Iced `Canvas` program rendering overlaid normalized reference and user `F0` pitch contours.
-pub struct PitchContourProgram<'a> {
-    /// Reference normalized semitone contour (`None` = unvoiced).
-    pub reference_semitones: &'a [Option<f32>],
-    /// User normalized semitone contour (`None` = unvoiced).
-    pub user_semitones: &'a [Option<f32>],
-    /// Active Light or Dark appearance.
-    pub resolved_theme: ResolvedTheme,
+struct PitchContourProgram<'a> {
+    reference_semitones: &'a [Option<f32>],
+    user_semitones: &'a [Option<f32>],
+    resolved_theme: ResolvedTheme,
 }
 
 impl canvas::Program<Message> for PitchContourProgram<'_> {
@@ -690,47 +664,36 @@ fn draw_contour_segments(
     frame.fill(&dots, color);
 }
 
-/// Renders the pronunciation Practice screen across Lobby, Loading, Active Card, and Session Summary phases.
-#[allow(clippy::too_many_arguments)]
-pub fn view<'a>(
-    state: &'a PracticeState,
-    active_mode: PracticeMode,
-    settings: &'a AppSettings,
-    streak: &'a DailyStreak,
-    deck_info: PracticeDeckStatus,
-    mic_state: PracticeMicViewState,
-    phoneme_model_status: &'a PhonemeModelStatus,
-    resolved_theme: ResolvedTheme,
-) -> Element<'a, Message> {
-    let colors = theme::tokens(resolved_theme);
+/// Borrowed view context passed to Practice screen rendering functions.
+pub(super) struct PracticeViewContext<'a> {
+    pub(super) state: &'a PracticeState,
+    pub(super) active_mode: PracticeMode,
+    pub(super) settings: &'a AppSettings,
+    pub(super) streak: &'a DailyStreak,
+    pub(super) deck_info: PracticeDeckStatus,
+    pub(super) mic_state: PracticeMicViewState,
+    pub(super) phoneme_model_status: &'a PhonemeModelStatus,
+    pub(super) resolved_theme: ResolvedTheme,
+}
 
-    match &state.phase {
+/// Renders the pronunciation Practice screen across Lobby, Loading, Active Card, and Session Summary phases.
+pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
+    let colors = theme::tokens(ctx.resolved_theme);
+
+    match &ctx.state.phase {
         PracticePhase::Lobby => render_lobby(
-            active_mode,
-            settings,
-            streak,
-            deck_info,
-            phoneme_model_status,
-            resolved_theme,
+            ctx.active_mode,
+            ctx.settings,
+            ctx.streak,
+            ctx.deck_info,
+            ctx.phoneme_model_status,
             colors,
         ),
         PracticePhase::Loading { label } => render_loading(label, colors),
-        PracticePhase::ActiveCard => render_active_card(
-            state,
-            active_mode,
-            settings,
-            streak,
-            mic_state,
-            phoneme_model_status,
-            resolved_theme,
-            colors,
-        ),
-        PracticePhase::SessionComplete { cap_reached } => render_session_complete(
-            state,
-            streak,
-            *cap_reached,
-            colors,
-        ),
+        PracticePhase::ActiveCard => render_active_card(&ctx, colors),
+        PracticePhase::SessionComplete { cap_reached } => {
+            render_session_complete(ctx.state, ctx.streak, *cap_reached, colors)
+        }
     }
 }
 
@@ -740,7 +703,6 @@ fn render_lobby<'a>(
     streak: &'a DailyStreak,
     deck_info: PracticeDeckStatus,
     phoneme_model_status: &'a PhonemeModelStatus,
-    _resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
     let mode_pills = PracticeMode::ALL.iter().fold(
@@ -771,11 +733,7 @@ fn render_lobby<'a>(
             .style(theme::badge_style(colors.amber_soft, colors.amber))
     };
 
-    let next_speed = if settings.playback_speed == PlaybackSpeed::Slow {
-        PlaybackSpeed::Normal
-    } else {
-        PlaybackSpeed::Slow
-    };
+    let next_speed = settings.playback_speed.toggled();
     let blind_label = if settings.blind_mode {
         "Blind Mode: On"
     } else {
@@ -838,7 +796,7 @@ fn render_lobby<'a>(
         .align_y(Alignment::Center)
     };
 
-    let goal_progress_text = format_daily_goal_progress(streak, streak.minutes_practiced_today);
+    let goal_progress_text = streak.goal_progress_label();
 
     let mode_card = container(
         column![
@@ -939,32 +897,32 @@ fn render_loading<'a>(label: &'a str, colors: &'static ThemeTokens) -> Element<'
     .into()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_active_card<'a>(
-    state: &'a PracticeState,
-    active_mode: PracticeMode,
-    settings: &'a AppSettings,
-    streak: &'a DailyStreak,
-    mic_state: PracticeMicViewState,
-    phoneme_model_status: &'a PhonemeModelStatus,
-    resolved_theme: ResolvedTheme,
+    ctx: &PracticeViewContext<'a>,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let Some(card) = state.current_card() else {
-        return render_session_complete(state, streak, false, colors);
+    let Some(card) = ctx.state.current_card() else {
+        return render_session_complete(ctx.state, ctx.streak, false, colors);
     };
 
-    let header_bar = render_session_header(state, active_mode, settings, streak, colors);
-    let prompt_card = render_prompt_card(state, card, settings, colors);
-    let mode_panel = match active_mode {
-        PracticeMode::MoraPurity => render_mora_panel(state, card, colors),
-        PracticeMode::PitchAccent => render_pitch_panel(state, resolved_theme, colors),
+    let header_bar =
+        render_session_header(ctx.state, ctx.active_mode, ctx.settings, ctx.streak, colors);
+    let prompt_card = render_prompt_card(ctx.state, card, ctx.settings, colors);
+    let mode_panel = match ctx.active_mode {
+        PracticeMode::MoraPurity => render_mora_panel(ctx.state, card, colors),
+        PracticeMode::PitchAccent => render_pitch_panel(ctx.state, ctx.resolved_theme, colors),
         PracticeMode::CombinedShadowing => {
-            render_shadowing_panel(state, card, resolved_theme, colors)
+            render_shadowing_panel(ctx.state, card, ctx.resolved_theme, colors)
         }
     };
-    let capture_bar = render_capture_bar(state, settings, mic_state, resolved_theme, colors);
-    let rating_bar = render_rating_bar(state, colors);
+    let capture_bar = render_capture_bar(
+        ctx.state,
+        ctx.settings,
+        ctx.mic_state,
+        ctx.resolved_theme,
+        colors,
+    );
+    let rating_bar = render_rating_bar(ctx.state, colors);
     let shortcut_strip = container(
         text("Shortcuts: Space Play Ref · R Record · T Play Take · 1–4 Rate · Enter Accept · B Blind · S 0.75x/1.0x · Esc Cancel")
             .size(12)
@@ -975,8 +933,8 @@ fn render_active_card<'a>(
     .style(theme::muted_card_style);
 
     let mut col = column![header_bar];
-    if active_mode != PracticeMode::PitchAccent
-        && let Some(banner) = render_phoneme_model_banner(phoneme_model_status, colors)
+    if ctx.active_mode != PracticeMode::PitchAccent
+        && let Some(banner) = render_phoneme_model_banner(ctx.phoneme_model_status, colors)
     {
         col = col.push(banner);
     }
@@ -1109,11 +1067,7 @@ fn render_session_header<'a>(
             )
         });
 
-    let next_speed = if settings.playback_speed == PlaybackSpeed::Slow {
-        PlaybackSpeed::Normal
-    } else {
-        PlaybackSpeed::Slow
-    };
+    let next_speed = settings.playback_speed.toggled();
     let speed_short = if settings.playback_speed == PlaybackSpeed::Slow {
         "0.75x"
     } else {
@@ -1128,23 +1082,8 @@ fn render_session_header<'a>(
     let elapsed_label = format_elapsed_mm_ss(state.session_elapsed_ms);
 
     let effective_minutes = state.effective_today_minutes(streak.minutes_practiced_today);
-    let goal_ratio = match streak.daily_goal {
-        DailyGoal::Cards(goal) => {
-            if goal == 0 {
-                1.0
-            } else {
-                (streak.cards_practiced_today as f32 / goal as f32).clamp(0.0, 1.0)
-            }
-        }
-        DailyGoal::Minutes(goal) => {
-            if goal == 0 {
-                1.0
-            } else {
-                (effective_minutes as f32 / goal as f32).clamp(0.0, 1.0)
-            }
-        }
-    };
-    let goal_text = format_daily_goal_progress(streak, effective_minutes);
+    let goal_ratio = streak.goal_progress_ratio_with_minutes(effective_minutes);
+    let goal_text = streak.goal_progress_label_with_minutes(effective_minutes);
 
     container(
         column![
@@ -1340,28 +1279,13 @@ fn render_mora_panel<'a>(
         .map(|m| m.attempts.as_slice());
 
     match resolution {
-        MoraTargetResolution::MissingSentenceKana { .. } => {
-            let content = column![
-                row![
-                    text("Mora Purity Breakdown")
-                        .size(17)
-                        .color(colors.text_primary),
-                    space().width(Length::Fill),
-                    text("Sentence Reading Needed")
-                        .size(13)
-                        .color(colors.amber),
-                ]
-                .align_y(Alignment::Center),
-                render_missing_sentence_kana_callout(colors),
-            ]
-            .spacing(12);
-
-            container(content)
-                .width(Length::Fill)
-                .padding(18)
-                .style(theme::card_style)
-                .into()
-        }
+        MoraTargetResolution::MissingSentenceKana { .. } => render_missing_sentence_kana_card(
+            "Mora Purity Breakdown",
+            17,
+            12,
+            18,
+            colors,
+        ),
         MoraTargetResolution::Ready { kana, is_sentence } => {
             let morae = segment_kana_into_morae(&kana);
             let scope_label = if is_sentence { "Sentence" } else { "Word" };
@@ -1464,21 +1388,7 @@ fn render_mora_panel<'a>(
                 );
             }
 
-            if let Some(mora_eval) = state
-                .last_evaluation
-                .as_ref()
-                .and_then(|eval| eval.mora_evaluation.as_ref())
-                && !mora_eval.recognized_phonemes.is_empty()
-            {
-                content = content.push(
-                    text(format!(
-                        "Heard phonemes: {}",
-                        mora_eval.recognized_phonemes.join(" ")
-                    ))
-                    .size(12)
-                    .color(colors.text_muted),
-                );
-            }
+            content = maybe_push_heard_phonemes(content, state, colors);
 
             container(content)
                 .width(Length::Fill)
@@ -1486,6 +1396,57 @@ fn render_mora_panel<'a>(
                 .style(theme::card_style)
                 .into()
         }
+    }
+}
+
+fn render_missing_sentence_kana_card<'a>(
+    title: &'a str,
+    title_size: u32,
+    spacing: u32,
+    padding: u16,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    container(
+        column![
+            row![
+                text(title).size(title_size).color(colors.text_primary),
+                space().width(Length::Fill),
+                text("Sentence Reading Needed")
+                    .size(13)
+                    .color(colors.amber),
+            ]
+            .align_y(Alignment::Center),
+            render_missing_sentence_kana_callout(colors),
+        ]
+        .spacing(spacing),
+    )
+    .width(Length::Fill)
+    .padding(padding)
+    .style(theme::card_style)
+    .into()
+}
+
+fn maybe_push_heard_phonemes<'a>(
+    col: Column<'a, Message>,
+    state: &'a PracticeState,
+    colors: &'static ThemeTokens,
+) -> Column<'a, Message> {
+    if let Some(mora_eval) = state
+        .last_evaluation
+        .as_ref()
+        .and_then(|eval| eval.mora_evaluation.as_ref())
+        && !mora_eval.recognized_phonemes.is_empty()
+    {
+        col.push(
+            text(format!(
+                "Heard phonemes: {}",
+                mora_eval.recognized_phonemes.join(" ")
+            ))
+            .size(12)
+            .color(colors.text_muted),
+        )
+    } else {
+        col
     }
 }
 
@@ -1708,26 +1669,14 @@ fn render_shadowing_panel<'a>(
         .map(|m| m.attempts.as_slice());
 
     let pitch_view = render_pitch_panel(state, resolved_theme, colors);
-    let mora_card = match resolve_card_mora_target(card, state.target_clip) {
-        MoraTargetResolution::MissingSentenceKana { .. } => container(
-            column![
-                row![
-                    text("Shadowing Mora Clarity")
-                        .size(16)
-                        .color(colors.text_primary),
-                    space().width(Length::Fill),
-                    text("Sentence Reading Needed")
-                        .size(13)
-                        .color(colors.amber),
-                ]
-                .align_y(Alignment::Center),
-                render_missing_sentence_kana_callout(colors),
-            ]
-            .spacing(10),
-        )
-        .width(Length::Fill)
-        .padding(16)
-        .style(theme::card_style),
+    let mora_card: Element<'_, Message> = match resolve_card_mora_target(card, state.target_clip) {
+        MoraTargetResolution::MissingSentenceKana { .. } => render_missing_sentence_kana_card(
+            "Shadowing Mora Clarity",
+            16,
+            10,
+            16,
+            colors,
+        ),
         MoraTargetResolution::Ready { kana, is_sentence } => {
             let morae = segment_kana_into_morae(&kana);
             let scope_label = if is_sentence { "Sentence" } else { "Word" };
@@ -1758,26 +1707,13 @@ fn render_shadowing_panel<'a>(
             ]
             .spacing(10);
 
-            if let Some(mora_eval) = state
-                .last_evaluation
-                .as_ref()
-                .and_then(|eval| eval.mora_evaluation.as_ref())
-                && !mora_eval.recognized_phonemes.is_empty()
-            {
-                mora_col = mora_col.push(
-                    text(format!(
-                        "Heard phonemes: {}",
-                        mora_eval.recognized_phonemes.join(" ")
-                    ))
-                    .size(12)
-                    .color(colors.text_muted),
-                );
-            }
+            mora_col = maybe_push_heard_phonemes(mora_col, state, colors);
 
             container(mora_col)
                 .width(Length::Fill)
                 .padding(16)
                 .style(theme::card_style)
+                .into()
         }
     };
 
@@ -2158,13 +2094,6 @@ fn format_elapsed_mm_ss(elapsed_ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
-}
-
-fn format_daily_goal_progress(streak: &DailyStreak, effective_minutes: u32) -> String {
-    match streak.daily_goal {
-        DailyGoal::Cards(goal) => format!("{} / {} cards", streak.cards_practiced_today, goal),
-        DailyGoal::Minutes(goal) => format!("{effective_minutes} / {goal} min"),
-    }
 }
 
 #[cfg(test)]
