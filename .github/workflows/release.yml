@@ -55,10 +55,26 @@ jobs:
       - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Package .deb and .AppImage
+      - name: Package .deb
+        run: cargo packager --release --formats deb
+
+      - name: Package .AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: cargo packager --release --formats deb,appimage
+        run: |
+          if ! cargo packager --release --formats appimage; then
+            chmod 755 "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+            if ! cargo packager --release --formats appimage; then
+              APPIMAGE_DIR="target/packager/.cargo-packager/appimage"
+              chmod -R a+rX "${APPIMAGE_DIR}/kotodama.AppDir"
+              chmod 755 "${APPIMAGE_DIR}/kotodama.AppDir/AppRun"
+              VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+              OUTPUT="${PWD}/target/packager/kotodama_${VERSION}_x86_64.AppImage"
+              (cd "${APPIMAGE_DIR}" && ARCH=x86_64 OUTPUT="${OUTPUT}" \
+                "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
+                --appimage-extract-and-run --appdir kotodama.AppDir --output appimage)
+            fi
+          fi
 
       - name: Package .rpm
         run: cargo generate-rpm
