@@ -1,4 +1,4 @@
-# Kotodama Build Roadmap (to v1.0.0)
+# Kotodama Build Roadmap (v1.0.0 → v2.0.0)
 
 Execute one phase at a time. Commit and push logically after each meaningful unit of work using Conventional Commits. At the end of each phase, run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo doc --no-deps`, update `CHANGELOG.md` and `README.md`, bump `Cargo.toml`, tag the version, and push with `--follow-tags`.
 
@@ -71,3 +71,36 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
     - Embed the window icon at runtime via `iced::window::icon` and configure `build.rs` (`winres`) plus `cargo-packager` / `.desktop` / `PKGBUILD` metadata so Windows `.exe`/`.msi`, macOS `.app`/`.dmg`, and Linux `.deb`/`.rpm`/`.AppImage`/`makepkg` builds all ship with the icon.
   - Finalize user-facing `README.md` (download & install instructions for Windows, macOS, `.deb`, `.rpm`, `AppImage`, and Arch `makepkg`, first-run onboarding guide, Anki sync workflow, mic calibration, keyboard shortcuts).
   - Finalize `CHANGELOG.md` for `1.0.0`, verify all local and CI checks pass, and push the signed `v1.0.0` tag to trigger the automated cross-platform release.
+
+- [ ] **Phase 11: Codebase Audit, Modularization & DRY Refactor (`v1.0.1`)**
+  - Produce a read-only audit of DRY violations, unnecessary `.clone()` hot paths, visibility leaks, and all `#[allow(dead_code)]` annotations across `src/`.
+  - Add characterization unit tests for `src/ui/setup.rs` before refactoring it.
+  - Split `src/models.rs` into domain-scoped submodules under `src/models/` with clean re-exports.
+  - Decompose `src/ui/mod.rs` into a thin coordinator + `state.rs`, `messages.rs`, `settings.rs`, and domain-scoped `handlers/`.
+  - Remove unjustified `#[allow(dead_code)]` items (wire `scoring/pitch.rs` cleanly or remove dead wrappers) and apply approved DRY cleanups without changing user-facing behavior.
+
+- [ ] **Phase 12: Shape-Aware & Mora-Aligned Pitch Scoring (`v1.1.0`)**
+  - Add variance / z-score normalization (with a minimum semitone floor so monotone speech doesn't amplify noise) to `src/audio/dsp.rs` so calm speakers aren't penalized against expressive voice actors.
+  - Add a Sakoe-Chiba warping band (e.g., 15–25% of contour length) and slope ($\Delta F_0$) weighting to `dtw_pitch_distance` so DTW rewards matching where pitch rises/drops and can't warp a wrong accent into a passing score.
+  - Add mora-aligned pitch evaluation by projecting HuBERT CTC forced-alignment frame spans from `src/scoring/mora.rs` onto the $F_0$ contour, comparing per-mora median pitch transitions (rise / flat / drop) between reference and user audio, and surfacing which mora dropped early or late in the Practice UI.
+  - Add synthetic and fixture-based unit tests verifying that (a) identical accent shapes at different expressiveness ranges score highly, and (b) swapped accent patterns (e.g., High-Low vs. Low-High) are decisively penalized.
+
+- [ ] **Phase 13: Cargo Workspace Extraction & Sync-Safe SQLite Schema (`v1.1.1`)**
+  - Convert the repo into a Cargo workspace: `crates/kotodama-core` (pure Rust library: `models`, `anki`, `dsp`, `scoring`, `storage`) and `crates/kotodama-desktop` (`ui`, `audio/capture`, `audio/playback`, packaging). Verify CI, `PKGBUILD`, and release workflows stay green.
+  - Add a backwards-compatible SQLite migration adding `event_id` (UUID), `device_id`, `updated_at_ms` + `deleted` tombstones on mutable tables, and `audio_sha256` on imported cards.
+  - Implement deterministic FSRS state replay from the append-only review log with migration and merge unit tests.
+
+- [ ] **Phase 14: Desktop Local WiFi Sync Server (`v1.2.0`)**
+  - Implement a local LAN sync module (`sync/` in `kotodama-core` + embedded HTTP host in `kotodama-desktop`) with mDNS discovery and one-time QR pairing token auth.
+  - Expose `GET /sync/manifest`, `GET /sync/audio/:sha256`, and `POST /sync/reviews` with idempotent `event_id` deduplication and deterministic FSRS merge.
+  - Add a "Local WiFi Sync" section in Desktop Settings (enable/disable toggle, QR code pairing modal, paired devices list, revoke button) plus end-to-end two-device sync integration tests.
+
+- [ ] **Phase 15: Android Companion App & Multi-Device Release (`v2.0.0`)**
+  - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, FSRS, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
+  - Build the Android companion app (`mobile/android`, Kotlin + Jetpack Compose):
+    - Native 16 kHz mono mic capture (`AudioRecord` / `Oboe`) and playback.
+    - On-device quantized HuBERT phoneme CTC inference (`model_q4.onnx`) and shape-aware pitch scoring via `kotodama-core`.
+    - Local WiFi discovery (`NsdManager` / mDNS), QR-code pairing with Kotodama Desktop, incremental card/audio sync, and offline review-log merging.
+    - Practice views (Mora Purity, Pitch Accent, Combined Shadowing) and Dashboard streaks/kana breakdown.
+  - Add Android build & unit-test jobs to `.github/workflows/ci.yml` and ship signed release `.apk` artifacts in `.github/workflows/release.yml` alongside desktop builds.
+  - Document the `kotodama-ffi` contract and an explicit *"Android is officially maintained; iOS/SwiftUI community PRs are welcome"* note in `README.md` and `CONTRIBUTING.md`.

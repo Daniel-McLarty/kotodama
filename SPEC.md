@@ -71,3 +71,15 @@
 - **Microphone Gain / Sensitivity Control:** Provide an input gain / sensitivity slider (`0.25x` – `3.0x` or dB boost) and VAD noise-floor threshold slider in Settings alongside the live mic meter, persisted across restarts and applied prior to VAD and scoring.
 - **No Debug Controls in Production UI:** Remove the `"Preview Recoverable Error Toast"` test button from Settings (keep error toast rendering tested via `#[cfg(test)]`).
 - **Strict Phoneme-Level Mora Scoring:** Reject non-Japanese speech and mismatched syllables decisively. Completely wrong utterances (e.g., speaking English words against Japanese target kana) must score near `0%` across morae rather than passing on syllable count or audio energy alone.
+
+## 5. Post-v1.0 Architecture & Companion Sync Readiness
+
+### A. Core / UI Separation (`kotodama-core`)
+- Extract all UI-independent domain logic (`models`, `anki`, `audio::dsp`, `scoring`, `storage`, and `sync`) into a pure Rust library crate (`kotodama-core`) with zero dependencies on `iced`, `cpal`, `rodio`, or `rfd`.
+- Audio DSP and scoring APIs accept/return raw PCM (`&[f32]` + sample rate) so desktop (`cpal`/`rodio`) and mobile (`AVAudioEngine`/`Oboe`) can share the exact same scoring and FSRS engine.
+
+### B. Conflict-Free Local WiFi Sync (Desktop as Host)
+- **Sync-Safe SQLite Schema:** Every review, mora attempt, and pitch log entry carries a client-generated UUID (`event_id`) and `device_id`. Reviews are stored as an append-only event log; per-card FSRS state is deterministically recomputed from merged review history to eliminate offline split-brain conflicts.
+- **Mutable Config & Exclusions:** Deck mappings, settings, and card exclusions store `updated_at_ms` and tombstone flags (`deleted`) for Last-Write-Wins (LWW) merging.
+- **Content-Addressed Audio:** Imported reference audio clips store a `sha256` hash so companion devices only download missing audio files.
+- **LAN Sync Host:** Optional toggle in Desktop Settings starts a local HTTP server advertised over mDNS/Zeroconf with one-time QR-code pairing (shared secret / token) exposing `/sync/manifest`, `/sync/audio/:sha256`, and `/sync/reviews`.
