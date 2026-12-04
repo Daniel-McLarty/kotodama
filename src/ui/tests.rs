@@ -1,0 +1,1427 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use chrono::{NaiveDate, Utc};
+
+use super::*;
+use crate::models::{
+    AnkiCard, AnkiCollectionSummary, AnkiDeckSummary, AnkiNoteType, AnkiRawNote, AudioQualityIssue,
+    CardPitchSummary, CtcLogitsMatrix, CsvExportReport, DEFAULT_MIC_INPUT_GAIN, DailyGoal,
+    DailyStreak, DashboardSnapshot, DashboardTimeRange, DecodedAudio, DeckAudioReport, DeckConfig,
+    DeckSource, DeckSyncReport, ErrorSeverity, FieldMapping, FsrsRating, InputDeviceInfo,
+    KanaSortOrder, KanaStats, MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, NavTab, PhonemeModelStatus,
+    PlaybackSpeed, PracticeMode, PracticeShortcutAction, PracticeTargetClip, ResolvedTheme,
+    ScoreThresholds, ThemePreference,
+};
+use crate::scoring::fsrs_bridge::FsrsScheduler;
+use crate::scoring::model_manager::ModelDownloadHandle;
+use crate::scoring::mora::{PhonemeCtcBackend, PhonemeCtcMoraScorer};
+use crate::scoring::pitch;
+use crate::storage::{self, db::KotodamaDb};
+use crate::ui::messages::{DeckSyncOutcome, Message, PreparedPracticeDeck};
+use crate::ui::practice::PracticePhase;
+use crate::ui::setup::{NONE_FIELD_OPTION, SetupSourceMode};
+use crate::ui::state::{KotodamaApp, SYSTEM_DEFAULT_MIC_OPTION};
+use crate::ui::theme;
+
+static UI_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn temp_config_paths(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let id = UI_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "kotodama_ui_test_{label}_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let settings = dir.join("settings.json");
+    let deck = dir.join("deck_config.json");
+    (dir, settings, deck)
+}
+
+fn make_tone(freq_hz: f32) -> DecodedAudio {
+    let rate = 16_000_u32;
+    let len = (rate / 2) as usize;
+    DecodedAudio {
+        samples: (0..len)
+            .map(|i| (std::f32::consts::TAU * freq_hz * i as f32 / rate as f32).sin() * 0.4)
+            .collect(),
+        sample_rate: rate,
+        channels: 1,
+    }
+}
+
+fn sample_practice_card(card_id: i64, word: &str, kana: &str) -> AnkiCard {
+    AnkiCard {
+        card_id,
+        note_id: card_id * 10,
+        deck_name: "Core 2k".to_string(),
+        word: word.to_string(),
+        kana: kana.to_string(),
+        sentence: Some(format!("{word}の例文")),
+        sentence_kana: Some(format!("{kana}のれいぶん")),
+        word_audio: format!("word_{card_id}.mp3"),
+        sentence_audio: Some(format!("sent_{card_id}.mp3")),
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        audio_issues: Vec::new(),
+        last_pitch_error_percent: None,
+    }
+}
+
+#[test]
+fn update_switches_tabs_modes_and_settings() {
+    let mut app = KotodamaApp::default();
+    assert_eq!(app.active_tab, NavTab::Dashboard);
+    assert_eq!(app.title(), "Kotodama — Dashboard");
+    assert!(app.show_setup_modal);
+
+    let _ = app.update(Message::CloseSetupModal);
+    assert!(!app.show_setup_modal);
+
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+    assert_eq!(app.active_tab, NavTab::Practice);
+    assert_eq!(app.title(), "Kotodama — Practice");
+
+    let _ = app.update(Message::SelectTab(NavTab::Settings));
+    assert_eq!(app.active_tab, NavTab::Settings);
+    assert_eq!(app.title(), "Kotodama — Settings");
+
+    let _ = app.update(Message::SelectPracticeMode(PracticeMode::PitchAccent));
+    assert_eq!(app.active_mode, PracticeMode::PitchAccent);
+
+    let _ = app.update(Message::ToggleAutoStopVad(false));
+    let _ = app.update(Message::ToggleBlindMode(true));
+    let _ = app.update(Message::SelectPlaybackSpeed(PlaybackSpeed::Slow));
+    let _ = app.update(Message::SetDailyGoalCards(20));
+
+    assert!(!app.settings.auto_stop_vad);
+    assert!(app.settings.blind_mode);
+    assert_eq!(app.settings.playback_speed, PlaybackSpeed::Slow);
+    assert_eq!(app.settings.daily_goal, DailyGoal::Cards(20));
+    assert_eq!(app.streak.daily_goal, DailyGoal::Cards(20));
+}
+
+#[test]
+fn system_theme_updates_follow_os_only_when_preference_is_system() {
+    let mut app = KotodamaApp::default();
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Light);
+
+    let _ = app.update(Message::SystemThemeChanged(iced::theme::Mode::Dark));
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Dark);
+    assert_eq!(
+        app.theme().palette().background,
+        theme::DARK_TOKENS.canvas_bg
+    );
+
+    let _ = app.update(Message::SetThemePreference(ThemePreference::Light));
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Light);
+
+    let _ = app.update(Message::SystemThemeChanged(iced::theme::Mode::Dark));
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Light);
+
+    let _ = app.update(Message::CycleThemePreference);
+    assert_eq!(app.settings.theme_preference, ThemePreference::Dark);
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Dark);
+
+    let _ = app.update(Message::CycleThemePreference);
+    assert_eq!(app.settings.theme_preference, ThemePreference::System);
+    assert_eq!(app.resolved_theme(), ResolvedTheme::Dark);
+}
+
+#[test]
+fn theme_preference_changes_persist_to_settings_file() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("theme");
+
+    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+    let _ = app.update(Message::SetThemePreference(ThemePreference::Dark));
+    assert!(app.toasts.is_empty());
+
+    let loaded = storage::load_settings(&settings_path)?;
+    assert_eq!(loaded.theme_preference, ThemePreference::Dark);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn setup_source_mode_infers_media_dir_and_updates_live_preview() {
+    let mut app = KotodamaApp::default();
+
+    let _ = app.update(Message::SelectSetupSourceMode(SetupSourceMode::AnkiConnect));
+    assert_eq!(app.setup_state.source_mode, SetupSourceMode::AnkiConnect);
+    let _ = app.update(Message::SelectSetupSourceMode(
+        SetupSourceMode::LocalCollection,
+    ));
+
+    let profile_dir = PathBuf::from("/home/user/.local/share/Anki2/User 1");
+    let collection_path = profile_dir.join("collection.anki2");
+    let expected_media_dir = profile_dir.join("collection.media");
+
+    let _ = app.update(Message::CollectionFilePicked(Ok(Some(
+        collection_path.clone(),
+    ))));
+    assert_eq!(
+        PathBuf::from(&app.setup_state.media_dir_input),
+        expected_media_dir
+    );
+
+    let summary = AnkiCollectionSummary {
+        source: DeckSource::LocalCollection {
+            collection_path,
+            media_dir: expected_media_dir,
+        },
+        decks: vec![AnkiDeckSummary {
+            deck_id: 10,
+            name: "Core 2k".to_string(),
+            learned_card_count: 2,
+            total_card_count: 5,
+        }],
+        note_types: vec![AnkiNoteType {
+            id: 20,
+            name: "Core".to_string(),
+            field_names: vec![
+                "Expression".to_string(),
+                "Reading".to_string(),
+                "AltReading".to_string(),
+                "WordAudio".to_string(),
+                "Sentence".to_string(),
+            ],
+        }],
+    };
+
+    let _ = app.update(Message::CollectionLoaded(Ok((summary, None))));
+    assert!(app.setup_state.collection.is_some());
+
+    app.setup_state.selected_deck_name = Some("Core 2k".to_string());
+    let notes = vec![
+        AnkiRawNote {
+            card_id: 1,
+            note_id: 100,
+            deck_name: "Core 2k".to_string(),
+            note_type_id: 20,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            fields: BTreeMap::from([
+                ("Expression".to_string(), "靴".to_string()),
+                ("Reading".to_string(), "くつ".to_string()),
+                ("AltReading".to_string(), "クツ".to_string()),
+                ("WordAudio".to_string(), "[sound:kutsu.mp3]".to_string()),
+                ("Sentence".to_string(), "新しい靴".to_string()),
+            ]),
+        },
+        AnkiRawNote {
+            card_id: 2,
+            note_id: 101,
+            deck_name: "Core 2k".to_string(),
+            note_type_id: 20,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            fields: BTreeMap::from([
+                ("Expression".to_string(), "水".to_string()),
+                ("Reading".to_string(), "みず".to_string()),
+                ("AltReading".to_string(), "ミズ".to_string()),
+                ("WordAudio".to_string(), "[sound:mizu.mp3]".to_string()),
+                ("Sentence".to_string(), "冷たい水".to_string()),
+            ]),
+        },
+    ];
+
+    let _ = app.update(Message::DeckSamplesLoaded(Ok(notes)));
+    let first_preview = app
+        .setup_state
+        .current_preview_card()
+        .expect("preview card should exist");
+    assert_eq!(first_preview.word, "靴");
+    assert_eq!(first_preview.kana, "くつ");
+    assert_eq!(first_preview.word_audio, "kutsu.mp3");
+
+    let _ = app.update(Message::MapKanaField("AltReading".to_string()));
+    let _ = app.update(Message::MapSentenceField(NONE_FIELD_OPTION.to_string()));
+    let updated_preview = app
+        .setup_state
+        .current_preview_card()
+        .expect("preview card should exist");
+    assert_eq!(updated_preview.kana, "クツ");
+    assert_eq!(updated_preview.sentence, None);
+
+    let _ = app.update(Message::NextPreviewCard);
+    assert_eq!(app.setup_state.sample_index, 1);
+    let second_preview = app
+        .setup_state
+        .current_preview_card()
+        .expect("second preview card should exist");
+    assert_eq!(second_preview.word, "水");
+    assert_eq!(second_preview.kana, "ミズ");
+
+    let _ = app.update(Message::PrevPreviewCard);
+    assert_eq!(app.setup_state.sample_index, 0);
+}
+
+#[test]
+fn deck_import_persists_workspace_and_surfaces_gigo_warning_toast() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("deck_import");
+    let mut app = KotodamaApp::with_config_paths(settings_path, deck_path.clone());
+
+    let mapping = FieldMapping {
+        word_field: "Expression".to_string(),
+        kana_field: "Reading".to_string(),
+        sentence_field: None,
+        sentence_kana_field: None,
+        word_audio_field: "WordAudio".to_string(),
+        sentence_audio_field: None,
+    };
+    let config = DeckConfig {
+        deck_name: "Core 2k".to_string(),
+        source: DeckSource::AnkiConnect {
+            endpoint_url: "http://127.0.0.1:8765".to_string(),
+            media_dir: None,
+        },
+        field_mapping: mapping.clone(),
+        last_synced_at: Some(Utc::now()),
+        flagged_audio_count: 1,
+    };
+    let card = AnkiCard {
+        card_id: 11,
+        note_id: 22,
+        deck_name: "Core 2k".to_string(),
+        word: "橋".to_string(),
+        kana: "はし".to_string(),
+        sentence: None,
+        sentence_kana: None,
+        word_audio: "hashi.mp3".to_string(),
+        sentence_audio: None,
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        audio_issues: vec![AudioQualityIssue::MissingFile],
+        last_pitch_error_percent: None,
+    };
+    let report = DeckAudioReport {
+        total_cards: 1,
+        total_clips_checked: 1,
+        flagged_cards: 1,
+        missing_files: 1,
+        too_short_clips: 0,
+        clipped_clips: 0,
+        decode_failures: 0,
+    };
+
+    let sync_report = DeckSyncReport {
+        deck_name: "Core 2k".to_string(),
+        added_cards: 1,
+        updated_cards: 0,
+        removed_cards: 0,
+        total_cards: 1,
+        preserved_exclusions: 0,
+        preserved_fsrs_states: 0,
+        audio_report: report,
+    };
+
+    let _ = app.update(Message::DeckImportCompleted(Ok((
+        config.clone(),
+        vec![card],
+        sync_report,
+    ))));
+
+    assert_eq!(app.deck_workspace.active_deck.as_ref(), Some(&config));
+    assert_eq!(app.loaded_cards.len(), 1);
+    assert_eq!(app.active_practice_cards().len(), 1);
+    assert!(app.show_setup_modal);
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
+
+    let persisted = storage::load_deck_workspace(&deck_path)?;
+    assert_eq!(persisted.active_deck, Some(config));
+    assert_eq!(persisted.saved_mappings.get("Core 2k"), Some(&mapping));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn card_exclusions_filter_practice_queue_and_persist_across_reloads() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("card_exclusions");
+    let mut app = KotodamaApp::with_config_paths(settings_path, deck_path.clone());
+
+    let mapping = FieldMapping {
+        word_field: "Expression".to_string(),
+        kana_field: "Reading".to_string(),
+        sentence_field: None,
+        sentence_kana_field: None,
+        word_audio_field: "WordAudio".to_string(),
+        sentence_audio_field: None,
+    };
+    let config = DeckConfig {
+        deck_name: "Core 2k".to_string(),
+        source: DeckSource::AnkiConnect {
+            endpoint_url: "http://127.0.0.1:8765".to_string(),
+            media_dir: None,
+        },
+        field_mapping: mapping,
+        last_synced_at: Some(Utc::now()),
+        flagged_audio_count: 1,
+    };
+    let clean_card = AnkiCard {
+        card_id: 10,
+        note_id: 100,
+        deck_name: "Core 2k".to_string(),
+        word: "水".to_string(),
+        kana: "みず".to_string(),
+        sentence: None,
+        sentence_kana: None,
+        word_audio: "mizu.mp3".to_string(),
+        sentence_audio: None,
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        audio_issues: Vec::new(),
+        last_pitch_error_percent: None,
+    };
+    let bad_card = AnkiCard {
+        card_id: 11,
+        note_id: 101,
+        deck_name: "Core 2k".to_string(),
+        word: "橋".to_string(),
+        kana: "はし".to_string(),
+        sentence: None,
+        sentence_kana: None,
+        word_audio: "missing.mp3".to_string(),
+        sentence_audio: None,
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        audio_issues: vec![AudioQualityIssue::MissingFile],
+        last_pitch_error_percent: None,
+    };
+    let report = DeckAudioReport {
+        total_cards: 2,
+        total_clips_checked: 2,
+        flagged_cards: 1,
+        missing_files: 1,
+        too_short_clips: 0,
+        clipped_clips: 0,
+        decode_failures: 0,
+    };
+
+    let sync_report = DeckSyncReport {
+        deck_name: "Core 2k".to_string(),
+        added_cards: 2,
+        updated_cards: 0,
+        removed_cards: 0,
+        total_cards: 2,
+        preserved_exclusions: 0,
+        preserved_fsrs_states: 0,
+        audio_report: report,
+    };
+
+    let _ = app.update(Message::DeckImportCompleted(Ok((
+        config,
+        vec![clean_card.clone(), bad_card],
+        sync_report,
+    ))));
+    assert_eq!(app.active_practice_cards().len(), 2);
+
+    let _ = app.update(Message::AutoExcludeInvalidAudioCards);
+    assert_eq!(app.excluded_count_for_active_deck(), 1);
+    assert_eq!(app.active_practice_cards(), vec![&clean_card]);
+
+    let reloaded = storage::load_deck_workspace(&deck_path)?;
+    assert!(reloaded.is_card_excluded("Core 2k", 11));
+    assert_eq!(reloaded.filter_active_cards("Core 2k", &app.loaded_cards).len(), 1);
+
+    app.setup_state.selected_deck_name = Some("Core 2k".to_string());
+    app.setup_state.sample_notes = vec![AnkiRawNote {
+        card_id: 10,
+        note_id: 100,
+        deck_name: "Core 2k".to_string(),
+        note_type_id: 1,
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        fields: BTreeMap::from([
+            ("Expression".to_string(), "水".to_string()),
+            ("Reading".to_string(), "みず".to_string()),
+            ("WordAudio".to_string(), "[sound:mizu.mp3]".to_string()),
+        ]),
+    }];
+    app.setup_state.draft_mapping = reloaded
+        .active_deck
+        .as_ref()
+        .expect("active deck should exist")
+        .field_mapping
+        .clone();
+
+    let _ = app.update(Message::ExcludePreviewCard);
+    assert_eq!(app.excluded_count_for_active_deck(), 2);
+    assert!(app.active_practice_cards().is_empty());
+
+    let _ = app.update(Message::RestoreCard {
+        deck_name: "Core 2k".to_string(),
+        card_id: 10,
+    });
+    assert_eq!(app.excluded_count_for_active_deck(), 1);
+    assert_eq!(app.active_practice_cards(), vec![&clean_card]);
+
+    let _ = app.update(Message::RestoreAllExcludedCards("Core 2k".to_string()));
+    assert_eq!(app.excluded_count_for_active_deck(), 0);
+    assert_eq!(app.active_practice_cards().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn recoverable_errors_create_render_and_dismiss_toasts_without_panicking() {
+    let mut app = KotodamaApp::default();
+    assert!(app.toasts.is_empty());
+
+    let err = anyhow::anyhow!("Missing audio file test.mp3");
+    app.report_error("Audio Missing", &err, Some("Pick another deck".to_string()));
+    let _ = app.update(Message::CollectionFilePicked(Err("Portal closed".to_string())));
+    let _ = app.update(Message::CollectionLoaded(Err("Bad SQLite".to_string())));
+    let _ = app.update(Message::AudioPlaybackFinished(Err("No device".to_string())));
+    let _ = app.update(Message::DeckSyncCompleted(Err("AnkiConnect offline".to_string())));
+    assert_eq!(app.toasts.len(), 5);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+
+    {
+        let _rendered_with_toasts = app.view();
+    }
+
+    let first_id = app.toasts[0].id;
+    let _ = app.update(Message::DismissToast(first_id));
+    assert_eq!(app.toasts.len(), 4);
+    assert_ne!(app.toasts[0].id, first_id);
+
+    let _ = app.update(Message::ClearAllToasts);
+    assert!(app.toasts.is_empty());
+}
+
+#[test]
+fn mic_calibration_settings_update_and_persist() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("mic_calibration");
+    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+
+    let _ = app.update(Message::SetVadRmsThreshold(0.045));
+    assert!((app.settings.vad_rms_threshold - 0.045).abs() < 1e-6);
+
+    let _ = app.update(Message::SetVadRmsThreshold(0.99));
+    assert!((app.settings.vad_rms_threshold - 0.15).abs() < 1e-6);
+
+    let _ = app.update(Message::SetVadSilenceMs(600));
+    assert_eq!(app.settings.vad_silence_ms, 600);
+
+    let _ = app.update(Message::SelectInputDevice("USB Podcast Mic".to_string()));
+    assert_eq!(
+        app.settings.preferred_input_device.as_deref(),
+        Some("USB Podcast Mic")
+    );
+
+    let _ = app.update(Message::SelectInputDevice(
+        SYSTEM_DEFAULT_MIC_OPTION.to_string(),
+    ));
+    assert_eq!(app.settings.preferred_input_device, None);
+
+    let _ = app.update(Message::InputDevicesLoaded(Ok(vec![InputDeviceInfo {
+        name: "Built-in Mic".to_string(),
+        is_default: true,
+    }])));
+    assert_eq!(app.input_devices.len(), 1);
+
+    let _ = app.update(Message::InputDevicesLoaded(Err(
+        "Audio daemon unavailable".to_string(),
+    )));
+    assert_eq!(app.toasts.len(), 1);
+
+    let persisted = storage::load_settings(&settings_path)?;
+    assert!((persisted.vad_rms_threshold - 0.15).abs() < 1e-6);
+    assert_eq!(persisted.vad_silence_ms, 600);
+    assert_eq!(persisted.preferred_input_device, None);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn fsrs_threshold_presets_update_and_validate() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("fsrs_thresholds");
+    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+
+    let _ = app.update(Message::SetScoreThresholds(ScoreThresholds::strict()));
+    assert_eq!(app.settings.score_thresholds, ScoreThresholds::strict());
+    assert!(app.toasts.is_empty());
+
+    let invalid = ScoreThresholds {
+        hard_min: 80.0,
+        good_min: 70.0,
+        easy_min: 90.0,
+    };
+    let _ = app.update(Message::SetScoreThresholds(invalid));
+    assert_eq!(app.settings.score_thresholds, ScoreThresholds::strict());
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+
+    let persisted = storage::load_settings(&settings_path)?;
+    assert_eq!(persisted.score_thresholds, ScoreThresholds::strict());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn export_completion_and_error_handlers_update_status_and_toasts() {
+    let mut app = KotodamaApp::default();
+
+    let _ = app.update(Message::CsvExportCompleted(Ok(None)));
+    assert!(app.last_export_status.is_none());
+    assert!(app.toasts.is_empty());
+
+    let report = CsvExportReport {
+        reviews_path: PathBuf::from("/tmp/exports/kotodama_review_history.csv"),
+        kana_confusion_path: PathBuf::from("/tmp/exports/kotodama_kana_confusion.csv"),
+        pitch_errors_path: PathBuf::from("/tmp/exports/kotodama_pitch_errors.csv"),
+        review_rows: 3,
+        kana_rows: 5,
+        pitch_rows: 2,
+    };
+    let _ = app.update(Message::CsvExportCompleted(Ok(Some(report))));
+    assert!(
+        app.last_export_status
+            .as_deref()
+            .is_some_and(|s| s.contains("3 reviews, 5 kana rows, 2 pitch rows"))
+    );
+
+    let _ = app.update(Message::JsonExportCompleted(Ok(Some(PathBuf::from(
+        "/tmp/exports/kotodama_export.json",
+    )))));
+    assert!(
+        app.last_export_status
+            .as_deref()
+            .is_some_and(|s| s.contains("kotodama_export.json"))
+    );
+
+    let _ = app.update(Message::CsvExportCompleted(Err("Permission denied".to_string())));
+    let _ = app.update(Message::JsonExportCompleted(Err("Disk full".to_string())));
+    assert_eq!(app.toasts.len(), 2);
+    assert!(app.toasts.iter().all(|t| t.severity == ErrorSeverity::Error));
+}
+
+#[test]
+fn practice_shortcuts_toggle_blind_speed_and_cancel_countdown() {
+    let mut app = KotodamaApp::default();
+    assert!(!app.settings.blind_mode);
+    assert_eq!(app.settings.playback_speed, PlaybackSpeed::Normal);
+
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::ToggleBlindMode,
+    ));
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::TogglePlaybackSpeed,
+    ));
+    assert!(app.settings.blind_mode);
+    assert_eq!(app.settings.playback_speed, PlaybackSpeed::Slow);
+
+    app.practice_state.begin_session(
+        vec![sample_practice_card(1, "水", "みず")],
+        PracticeMode::CombinedShadowing,
+        true,
+        false,
+        Some(1),
+    );
+    assert!(!app.practice_state.text_revealed);
+
+    app.practice_state.start_countdown(Instant::now());
+    assert!(app.practice_state.countdown.is_some());
+
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::CancelActive,
+    ));
+    assert!(app.practice_state.countdown.is_none());
+
+    let _ = app.update(Message::PracticeRevealText);
+    assert!(app.practice_state.text_revealed);
+
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::ToggleBlindMode,
+    ));
+    assert!(!app.settings.blind_mode);
+}
+
+#[test]
+fn practice_daily_goal_minutes_and_card_cap_enforce_and_allow_extra_override() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("practice_cap");
+    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+
+    let _ = app.update(Message::SetDailyGoalMinutes(5));
+    assert_eq!(app.settings.daily_goal, DailyGoal::Minutes(5));
+    assert_eq!(app.streak.daily_goal, DailyGoal::Minutes(5));
+    assert_eq!(storage::load_settings(&settings_path)?.daily_goal, DailyGoal::Minutes(5));
+
+    app.practice_state.begin_session(
+        vec![
+            sample_practice_card(1, "橋", "はし"),
+            sample_practice_card(2, "雨", "あめ"),
+        ],
+        PracticeMode::PitchAccent,
+        false,
+        false,
+        Some(2),
+    );
+    app.practice_state.session_elapsed_ms = 299_000;
+    let _ = app.update(Message::PracticeSessionTick);
+    assert_eq!(
+        app.practice_state.phase,
+        PracticePhase::SessionComplete { cap_reached: true }
+    );
+    assert!(app.practice_state.summary.daily_cap_reached);
+
+    let _ = app.update(Message::PracticeContinueExtra);
+    assert!(app.practice_state.cap_override_active);
+    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
+
+    let mut db = KotodamaDb::open_in_memory()?;
+    let scheduler = FsrsScheduler::default_scheduler()?;
+    let breakdown = pitch::combine_practice_score(
+        PracticeMode::PitchAccent,
+        None,
+        Some(12.0),
+        &app.settings.score_thresholds,
+    )?;
+    let card = sample_practice_card(1, "橋", "はし");
+    let (_id, outcome, mut streak) = scheduler.record_review_with_streak_minutes(
+        &mut db,
+        &card,
+        &breakdown,
+        &[],
+        &app.settings.score_thresholds,
+        Some(FsrsRating::Good),
+        Some(0.72),
+        3500,
+        0,
+        DailyGoal::Cards(1),
+        Utc::now(),
+    )?;
+    streak.daily_goal = DailyGoal::Cards(1);
+    app.streak.daily_goal = DailyGoal::Cards(1);
+    app.practice_state.cap_override_active = false;
+    let card_generation = app.practice_state.card_generation;
+    let _ = app.update(Message::PracticeReviewCommitted {
+        card_generation,
+        was_manual_override: false,
+        result: Ok((outcome, streak, Some(12.0))),
+    });
+    assert_eq!(
+        app.practice_state.phase,
+        PracticePhase::SessionComplete { cap_reached: true }
+    );
+    assert_eq!(app.practice_state.summary.cards_completed, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn practice_deck_prepared_and_error_paths_handle_missing_or_failed_inputs_gracefully() {
+    let mut app = KotodamaApp::default();
+
+    let _ = app.update(Message::PracticeStartSession { extra_study: false });
+    assert_eq!(app.practice_state.phase, PracticePhase::Lobby);
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
+
+    let _ = app.update(Message::ClearAllToasts);
+    app.setup_state.selected_deck_name = Some("Core 2k".to_string());
+    app.practice_state.phase = PracticePhase::Loading {
+        label: "Loading...".to_string(),
+    };
+    let card = sample_practice_card(10, "靴", "くつ");
+    let _ = app.update(Message::PracticeDeckPrepared(Ok(PreparedPracticeDeck {
+        cards: vec![card],
+        ordered_ids: vec![10],
+        latest_pitch: BTreeMap::from([(10, 14.5)]),
+        discovered_media: None,
+        first_fsrs: None,
+        first_previews: [1, 1, 2, 4],
+    })));
+    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
+    assert_eq!(
+        app.practice_state
+            .current_card()
+            .and_then(|c| c.last_pitch_error_percent),
+        Some(14.5)
+    );
+    assert!(app.practice_state.reference_audio_error.is_some());
+
+    let _ = app.update(Message::PracticePlayUserTake);
+    assert_eq!(app.toasts.len(), 1);
+
+    let take_gen = app.practice_state.take_generation;
+    let _ = app.update(Message::PracticeTakeEvaluated {
+        take_generation: take_gen,
+        result: Err("No voiced pitch frames detected".to_string()),
+    });
+    assert_eq!(app.toasts.len(), 2);
+    assert_eq!(app.toasts[1].severity, ErrorSeverity::Error);
+
+    let card_gen = app.practice_state.card_generation;
+    let _ = app.update(Message::PracticeReviewCommitted {
+        card_generation: card_gen,
+        was_manual_override: false,
+        result: Err("SQLite database locked".to_string()),
+    });
+    assert_eq!(app.toasts.len(), 3);
+    assert_eq!(app.toasts[2].severity, ErrorSeverity::Error);
+}
+
+#[test]
+fn practice_take_scoring_evaluates_synthetic_audio_across_all_modes() -> anyhow::Result<()> {
+    struct TestUiCtcBackend;
+    impl PhonemeCtcBackend for TestUiCtcBackend {
+        fn name(&self) -> &'static str {
+            "test-ui-ctc-backend"
+        }
+
+        fn infer_logits(&self, _mono_16khz: &[f32]) -> anyhow::Result<CtcLogitsMatrix> {
+            let vocab = vec![
+                "PAD".to_string(),
+                "i".to_string(),
+                "u".to_string(),
+                "m".to_string(),
+                "z".to_string(),
+            ];
+            let seq = [0_usize, 3, 3, 0, 1, 1, 0, 4, 4, 0, 2, 2, 0];
+            let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+            for (t, &tok) in seq.iter().enumerate() {
+                logits[t * vocab.len() + tok] = 6.0;
+            }
+            CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+        }
+    }
+
+    let ref_audio = make_tone(180.0);
+    let user_audio = make_tone(210.0);
+    let card = sample_practice_card(3, "水", "みず");
+    let thresholds = ScoreThresholds::default();
+    let scorer = PhonemeCtcMoraScorer::new(TestUiCtcBackend);
+
+    for mode in PracticeMode::ALL {
+        let eval = evaluate_practice_take(
+            &card,
+            mode,
+            PracticeTargetClip::Word,
+            user_audio.clone(),
+            Some(ref_audio.clone()),
+            None,
+            &thresholds,
+            500,
+            Some(&scorer),
+        )?;
+        assert_eq!(eval.card_id, 3);
+        assert_eq!(eval.mode, mode);
+        assert!(eval.breakdown.combined_score_percent.is_finite());
+    }
+    Ok(())
+}
+
+#[test]
+fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
+    let mut app = KotodamaApp::default();
+    app.settings.daily_goal = DailyGoal::Minutes(15);
+    app.dashboard_state.is_loading = true;
+    app.dashboard_state.selected_kana = Some("ぬ".to_string());
+    app.dashboard_state.selected_pitch_card_id = Some(999);
+
+    let snapshot = DashboardSnapshot {
+        streak: DailyStreak {
+            current_streak_days: 4,
+            longest_streak_days: 7,
+            total_sessions: 12,
+            cards_practiced_today: 5,
+            minutes_practiced_today: 8,
+            last_practice_date: Some(
+                NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN),
+            ),
+            daily_goal: DailyGoal::Cards(10),
+        },
+        total_reviews: 12,
+        overall_mora_accuracy_percent: Some(88.5),
+        overall_pitch_error_percent: Some(14.0),
+        tracked_kana_count: 1,
+        daily_series: Vec::new(),
+        kana_stats: vec![KanaStats::new("つ")],
+        card_pitch_summaries: vec![CardPitchSummary {
+            card_id: 42,
+            deck_name: "Core 2k".to_string(),
+            word: "橋".to_string(),
+            kana: "はし".to_string(),
+            review_count: 2,
+            latest_pitch_error_percent: 14.0,
+            average_pitch_error_percent: 16.0,
+            best_pitch_error_percent: 14.0,
+            latest_dtw_distance: 0.7,
+            last_reviewed_at: Utc::now(),
+            recent_errors: vec![18.0, 14.0],
+        }],
+        pitch_error_logs: Vec::new(),
+    };
+
+    let _ = app.update(Message::DashboardLoaded(Ok(snapshot)));
+    assert!(!app.dashboard_state.is_loading);
+    assert!(app.dashboard_state.has_loaded);
+    assert_eq!(app.streak.current_streak_days, 4);
+    assert_eq!(app.streak.daily_goal, DailyGoal::Minutes(15));
+    assert_eq!(
+        app.dashboard_state.snapshot.streak.daily_goal,
+        DailyGoal::Minutes(15)
+    );
+    assert_eq!(app.dashboard_state.selected_kana, None);
+    assert_eq!(app.dashboard_state.selected_pitch_card_id, None);
+
+    let _ = app.update(Message::DashboardSelectTimeRange(DashboardTimeRange::Last7Days));
+    let _ = app.update(Message::DashboardSelectKanaSort(KanaSortOrder::MostPracticed));
+    let _ = app.update(Message::DashboardKanaFilterChanged("つ".to_string()));
+    let _ = app.update(Message::DashboardSelectKana(Some("つ".to_string())));
+    let _ = app.update(Message::DashboardPitchCardFilterChanged("橋".to_string()));
+    let _ = app.update(Message::DashboardSelectPitchCard(Some(42)));
+
+    assert_eq!(app.dashboard_state.time_range, DashboardTimeRange::Last7Days);
+    assert_eq!(app.dashboard_state.kana_sort, KanaSortOrder::MostPracticed);
+    assert_eq!(app.dashboard_state.kana_filter, "つ");
+    assert_eq!(app.dashboard_state.selected_kana.as_deref(), Some("つ"));
+    assert_eq!(app.dashboard_state.pitch_card_filter, "橋");
+    assert_eq!(app.dashboard_state.selected_pitch_card_id, Some(42));
+
+    app.dashboard_state.is_loading = true;
+    let _ = app.update(Message::DashboardLoaded(Err("Database locked".to_string())));
+    assert!(!app.dashboard_state.is_loading);
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+}
+
+#[test]
+fn first_run_opens_setup_modal_and_clean_import_closes_it_while_persisting_sqlite() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("sqlite_restart");
+    let db_path = dir.join("kotodama.db");
+
+    {
+        let mut app = KotodamaApp::with_storage_paths(
+            settings_path.clone(),
+            deck_path.clone(),
+            db_path.clone(),
+        );
+        assert!(app.show_setup_modal);
+        assert_eq!(app.active_tab, NavTab::Dashboard);
+
+        let mapping = FieldMapping {
+            word_field: "Expression".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: Some("Sentence".to_string()),
+            sentence_kana_field: None,
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: None,
+        };
+        let config = DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::LocalCollection {
+                collection_path: PathBuf::from("/tmp/collection.anki2"),
+                media_dir: PathBuf::from("/tmp/collection.media"),
+            },
+            field_mapping: mapping,
+            last_synced_at: Some(Utc::now()),
+            flagged_audio_count: 0,
+        };
+        let cards = vec![
+            sample_practice_card(101, "水", "みず"),
+            sample_practice_card(102, "靴", "くつ"),
+        ];
+        let report = DeckAudioReport {
+            total_cards: 2,
+            total_clips_checked: 2,
+            ..DeckAudioReport::default()
+        };
+
+        let mut db = KotodamaDb::open(&db_path)?;
+        let sync_report = db.sync_imported_deck(&config, &cards, &report)?;
+        let _ = app.update(Message::DeckImportCompleted(Ok((config, cards, sync_report))));
+        assert!(!app.show_setup_modal);
+        assert_eq!(app.loaded_cards.len(), 2);
+        assert!(app.last_deck_sync_status.is_some());
+    }
+
+    let restarted = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+    assert!(!restarted.show_setup_modal);
+    assert_eq!(restarted.active_tab, NavTab::Dashboard);
+    assert_eq!(
+        restarted
+            .deck_workspace
+            .active_deck
+            .as_ref()
+            .map(|d| d.deck_name.as_str()),
+        Some("Core 2k")
+    );
+    assert_eq!(restarted.loaded_cards.len(), 2);
+    assert_eq!(restarted.active_practice_cards().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn deck_sync_completion_updates_cards_and_preserves_exclusions() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("deck_sync_ui");
+    let db_path = dir.join("kotodama.db");
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+
+    let config = DeckConfig {
+        deck_name: "Core 2k".to_string(),
+        source: DeckSource::AnkiConnect {
+            endpoint_url: "http://127.0.0.1:8765".to_string(),
+            media_dir: None,
+        },
+        field_mapping: FieldMapping {
+            word_field: "Expression".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: None,
+            sentence_kana_field: None,
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: None,
+        },
+        last_synced_at: Some(Utc::now()),
+        flagged_audio_count: 0,
+    };
+    let c1 = sample_practice_card(1, "水", "みず");
+    let c2 = sample_practice_card(2, "靴", "くつ");
+    app.deck_workspace.active_deck = Some(config.clone());
+    app.deck_workspace
+        .exclude_card("Core 2k", 2, Some(c2.display_label()));
+    app.loaded_cards = vec![c1.clone(), c2.clone()];
+
+    let c3 = sample_practice_card(3, "橋", "はし");
+    let sync_report = DeckSyncReport {
+        deck_name: "Core 2k".to_string(),
+        added_cards: 1,
+        updated_cards: 0,
+        removed_cards: 0,
+        total_cards: 3,
+        preserved_exclusions: 1,
+        preserved_fsrs_states: 1,
+        audio_report: DeckAudioReport {
+            total_cards: 3,
+            total_clips_checked: 3,
+            ..DeckAudioReport::default()
+        },
+    };
+
+    app.is_syncing_deck = true;
+    let _ = app.update(Message::DeckSyncCompleted(Ok(DeckSyncOutcome {
+        deck_config: config,
+        cards: vec![c1, c2, c3],
+        sync_report,
+        discovered_media: Some(PathBuf::from("/tmp/collection.media")),
+    })));
+    assert!(!app.is_syncing_deck);
+    assert_eq!(app.loaded_cards.len(), 3);
+    assert!(app.deck_workspace.is_card_excluded("Core 2k", 2));
+    assert_eq!(app.active_practice_cards().len(), 2);
+    assert!(
+        app.last_deck_sync_status
+            .as_deref()
+            .is_some_and(|s| s.contains("+1 new") && s.contains("1 exclusions preserved"))
+    );
+
+    app.is_syncing_deck = true;
+    let _ = app.update(Message::DeckSyncCompleted(Err("Connection refused".to_string())));
+    assert!(!app.is_syncing_deck);
+    assert_eq!(app.loaded_cards.len(), 3);
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mic_gain_slider_clamps_resets_and_persists_to_settings() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("mic_gain_ui");
+    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
+
+    let _ = app.update(Message::SetMicInputGain(2.25));
+    assert!((app.settings.mic_input_gain - 2.25).abs() < 1e-6);
+    assert!((storage::load_settings(&settings_path)?.mic_input_gain - 2.25).abs() < 1e-6);
+
+    let _ = app.update(Message::SetMicInputGain(9.0));
+    assert!((app.settings.mic_input_gain - MAX_MIC_INPUT_GAIN).abs() < 1e-6);
+
+    let _ = app.update(Message::SetMicInputGain(0.05));
+    assert!((app.settings.mic_input_gain - MIN_MIC_INPUT_GAIN).abs() < 1e-6);
+
+    let _ = app.update(Message::ResetMicInputGain);
+    assert!((app.settings.mic_input_gain - DEFAULT_MIC_INPUT_GAIN).abs() < 1e-6);
+
+    let _ = app.update(Message::ToggleAutoSyncOnLaunch(true));
+    assert!(storage::load_settings(&settings_path)?.auto_sync_deck_on_launch);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn local_date_rollover_resets_daily_goal_and_breaks_missed_streak_in_app_and_db() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("rollover_ui");
+    let db_path = dir.join("kotodama.db");
+    let day1 = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap_or(NaiveDate::MIN);
+    let day2 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
+    let day4 = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN);
+
+    {
+        let db = KotodamaDb::open(&db_path)?;
+        db.record_practice_activity(day1, 7, 4, DailyGoal::Cards(10))?;
+    }
+
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+    app.streak = DailyStreak {
+        current_streak_days: 3,
+        longest_streak_days: 5,
+        total_sessions: 10,
+        cards_practiced_today: 7,
+        minutes_practiced_today: 4,
+        last_practice_date: Some(day1),
+        daily_goal: DailyGoal::Cards(10),
+    };
+    KotodamaDb::open(&db_path)?.save_daily_streak(&app.streak)?;
+
+    app.reconcile_local_date_rollover(day2);
+    assert_eq!(app.streak.cards_practiced_today, 0);
+    assert_eq!(app.streak.minutes_practiced_today, 0);
+    assert_eq!(app.streak.current_streak_days, 3);
+    assert_eq!(
+        KotodamaDb::open(&db_path)?.load_daily_streak()?.cards_practiced_today,
+        0
+    );
+
+    app.reconcile_local_date_rollover(day4);
+    assert_eq!(app.streak.current_streak_days, 0);
+    assert_eq!(app.streak.longest_streak_days, 5);
+    assert_eq!(
+        KotodamaDb::open(&db_path)?.load_daily_streak()?.current_streak_days,
+        0
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_only_mode()
+-> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("phoneme_ui");
+    let db_path = dir.join("kotodama.db");
+    let models_dir = dir.join("models");
+    let mut app = KotodamaApp::boot_from_paths_with_models(
+        Some(settings_path),
+        Some(deck_path),
+        Some(db_path),
+        Some(models_dir),
+    );
+    assert_eq!(app.phoneme_model_status, PhonemeModelStatus::NotDownloaded);
+
+    let handle = Arc::new(ModelDownloadHandle::new());
+    app.phoneme_download_handle = Some(handle.clone());
+    app.phoneme_model_status = PhonemeModelStatus::Downloading(handle.snapshot());
+
+    let _ = app.update(Message::PhonemeModelDownloadTick);
+    assert!(app.phoneme_model_status.is_downloading());
+
+    let _ = app.update(Message::CancelPhonemeModelDownload);
+    assert!(handle.is_cancelled());
+    assert_eq!(app.phoneme_model_status, PhonemeModelStatus::NotDownloaded);
+    assert!(app.toasts.is_empty());
+
+    let _ = app.update(Message::PhonemeModelDownloadFinished(Err((
+        "Hugging Face unreachable".to_string(),
+        true,
+    ))));
+    assert!(matches!(
+        app.phoneme_model_status,
+        PhonemeModelStatus::Error {
+            is_offline: true,
+            ..
+        }
+    ));
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
+
+    let card = sample_practice_card(3, "水", "みず");
+    let thresholds = ScoreThresholds::default();
+
+    // PitchAccent remains functional offline without the phoneme model.
+    let pitch_only = evaluate_practice_take(
+        &card,
+        PracticeMode::PitchAccent,
+        PracticeTargetClip::Word,
+        make_tone(200.0),
+        Some(make_tone(180.0)),
+        None,
+        &thresholds,
+        500,
+        None,
+    )?;
+    assert!(pitch_only.pitch_analysis.is_some());
+
+    // MoraPurity surfaces an actionable error when the phoneme model is unavailable.
+    assert!(
+        evaluate_practice_take(
+            &card,
+            PracticeMode::MoraPurity,
+            PracticeTargetClip::Word,
+            make_tone(200.0),
+            None,
+            None,
+            &thresholds,
+            500,
+            None,
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ankiconnect_media_dir_persists_across_restart_and_resolves_audio() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("ankiconnect_media_persist");
+    let db_path = dir.join("kotodama.db");
+    let media_dir = dir.join("collection.media");
+    fs::create_dir_all(&media_dir)?;
+    fs::write(media_dir.join("word_1.mp3"), b"stub-audio")?;
+
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        let config = DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::AnkiConnect {
+                endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: Some(media_dir.clone()),
+            },
+            field_mapping: FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: Some("Sentence".to_string()),
+                sentence_kana_field: None,
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: Some("SentenceAudio".to_string()),
+            },
+            last_synced_at: Some(Utc::now()),
+            flagged_audio_count: 0,
+        };
+        let cards = vec![sample_practice_card(1, "水", "みず")];
+        let report = DeckAudioReport {
+            total_cards: 1,
+            total_clips_checked: 1,
+            ..DeckAudioReport::default()
+        };
+        let _ = db.sync_imported_deck(&config, &cards, &report)?;
+    }
+
+    let restarted = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+    assert_eq!(restarted.resolve_active_media_dir(), Some(media_dir.clone()));
+    assert_eq!(
+        restarted.setup_state.effective_media_dir(),
+        Some(media_dir.clone())
+    );
+
+    let card = sample_practice_card(1, "水", "みず");
+    let resolved = restarted.resolve_practice_card_audio_path(&card, PracticeTargetClip::Word)?;
+    assert_eq!(resolved, media_dir.join("word_1.mp3"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> anyhow::Result<()> {
+    struct SentenceCtcBackend;
+    impl PhonemeCtcBackend for SentenceCtcBackend {
+        fn name(&self) -> &'static str {
+            "sentence-ctc-backend"
+        }
+
+        fn infer_logits(&self, _mono_16khz: &[f32]) -> anyhow::Result<CtcLogitsMatrix> {
+            let vocab = vec![
+                "PAD".to_string(),
+                "m".to_string(),
+                "i".to_string(),
+                "z".to_string(),
+                "u".to_string(),
+                "o".to_string(),
+                "n".to_string(),
+            ];
+            // Target sentence kana: みずをのむ -> m i z u o n o m u
+            let seq = [0_usize, 1, 2, 0, 3, 4, 0, 5, 0, 6, 5, 0, 1, 4, 0];
+            let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+            for (t, &tok) in seq.iter().enumerate() {
+                logits[t * vocab.len() + tok] = 6.0;
+            }
+            CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+        }
+    }
+
+    let mut card = sample_practice_card(5, "水", "みず");
+    card.sentence = Some("水を飲む".to_string());
+    card.sentence_kana = Some("みずをのむ".to_string());
+
+    let scorer = PhonemeCtcMoraScorer::new(SentenceCtcBackend);
+    let thresholds = ScoreThresholds::default();
+
+    for mode in [PracticeMode::MoraPurity, PracticeMode::CombinedShadowing] {
+        let eval = evaluate_practice_take(
+            &card,
+            mode,
+            PracticeTargetClip::Sentence,
+            make_tone(205.0),
+            Some(make_tone(185.0)),
+            None,
+            &thresholds,
+            600,
+            Some(&scorer),
+        )?;
+        let mora_eval = eval
+            .mora_evaluation
+            .expect("mora evaluation should exist for sentence clip");
+        let scored_morae: String = mora_eval
+            .attempts
+            .iter()
+            .map(|a| a.expected_kana.as_str())
+            .collect();
+        assert_eq!(scored_morae, "みずをのむ");
+        assert_eq!(mora_eval.attempts.len(), 5);
+    }
+
+    card.sentence_kana = None;
+    let missing = evaluate_practice_take(
+        &card,
+        PracticeMode::MoraPurity,
+        PracticeTargetClip::Sentence,
+        make_tone(205.0),
+        None,
+        None,
+        &thresholds,
+        600,
+        Some(&scorer),
+    );
+    assert!(missing.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn about_modal_opens_copies_link_and_closes() {
+    let mut app = KotodamaApp::default();
+    let _ = app.update(Message::CloseSetupModal);
+    assert!(!app.show_about_modal);
+    assert!(!app.about_link_copied);
+
+    let _ = app.update(Message::OpenAboutModal);
+    assert!(app.show_about_modal);
+
+    let _ = app.update(Message::CopyReleasesUrl);
+    assert!(app.about_link_copied);
+
+    {
+        let _view_with_about = app.view();
+    }
+
+    let _ = app.update(Message::CloseAboutModal);
+    assert!(!app.show_about_modal);
+    assert!(!app.about_link_copied);
+}
+
+#[test]
+fn progress_reset_requires_verification_and_clears_progress_while_keeping_deck() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("progress_reset_ui");
+    let db_path = dir.join("kotodama.db");
+
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        let config = DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::AnkiConnect {
+                endpoint_url: "http://127.0.0.1:8765".to_string(),
+                media_dir: Some(dir.join("collection.media")),
+            },
+            field_mapping: FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: None,
+                sentence_kana_field: None,
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: None,
+            },
+            last_synced_at: Some(Utc::now()),
+            flagged_audio_count: 0,
+        };
+        let card = sample_practice_card(7, "水", "みず");
+        let report = DeckAudioReport {
+            total_cards: 1,
+            total_clips_checked: 1,
+            ..DeckAudioReport::default()
+        };
+        let _ = db.sync_imported_deck(&config, std::slice::from_ref(&card), &report)?;
+
+        let scheduler = FsrsScheduler::default_scheduler()?;
+        let breakdown = pitch::combine_practice_score(
+            PracticeMode::PitchAccent,
+            None,
+            Some(12.0),
+            &ScoreThresholds::default(),
+        )?;
+        let _ = scheduler.record_review_with_streak_minutes(
+            &mut db,
+            &card,
+            &breakdown,
+            &[],
+            &ScoreThresholds::default(),
+            Some(FsrsRating::Good),
+            Some(0.6),
+            1500,
+            1,
+            DailyGoal::Cards(10),
+            Utc::now(),
+        )?;
+    }
+
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+    assert_eq!(app.streak.total_sessions, 1);
+
+    let _ = app.update(Message::OpenResetProgressModal);
+    assert!(app.show_reset_progress_modal);
+
+    // Wrong verification phrase should be ignored.
+    let _ = app.update(Message::ResetConfirmInputChanged("clear".to_string()));
+    let _ = app.update(Message::ConfirmResetProgress);
+    assert!(app.show_reset_progress_modal);
+    assert!(!app.is_resetting_progress);
+    assert_eq!(KotodamaDb::open(&db_path)?.list_review_logs(None)?.len(), 1);
+
+    // Verified phrase allows reset and clears DB + UI progress while preserving deck.
+    let _ = app.update(Message::ResetConfirmInputChanged("RESET".to_string()));
+    {
+        let _rendered_modal = app.view();
+    }
+    let fresh_streak = KotodamaDb::open(&db_path)?.reset_all_progress(app.settings.daily_goal)?;
+    let _ = app.update(Message::ResetProgressCompleted(Ok(fresh_streak)));
+
+    assert!(!app.show_reset_progress_modal);
+    assert!(app.reset_confirm_input.is_empty());
+    assert_eq!(app.streak.total_sessions, 0);
+    assert_eq!(app.streak.current_streak_days, 0);
+    assert_eq!(app.dashboard_state.snapshot.total_reviews, 0);
+    assert!(app.last_reset_status.is_some());
+    assert!(app.deck_workspace.active_deck.is_some());
+    assert_eq!(app.loaded_cards.len(), 1);
+    assert!(app.loaded_cards[0].last_pitch_error_percent.is_none());
+
+    let db = KotodamaDb::open(&db_path)?;
+    assert!(db.list_review_logs(None)?.is_empty());
+    assert!(db.get_fsrs_state(7)?.is_none());
+    assert_eq!(db.load_imported_cards("Core 2k")?.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
