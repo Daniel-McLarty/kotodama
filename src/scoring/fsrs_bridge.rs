@@ -458,7 +458,6 @@ mod tests {
             card_id: card.card_id,
             target_kana_sequence: card.kana.clone(),
             user_audio: user_audio.clone(),
-            reference_audio: Some(ref_audio.clone()),
             recorded_at: now,
         })?;
 

@@ -399,7 +399,6 @@ mod integration_tests {
             card_id: mizu_card.card_id,
             target_kana_sequence: mizu_card.kana.clone(),
             user_audio: user_word,
-            reference_audio: Some(ref_word),
             recorded_at: day1_ts,
         })?;
         assert_eq!(word_mora.attempts.len(), 2);
@@ -414,7 +413,6 @@ mod integration_tests {
             card_id: mizu_card.card_id,
             target_kana_sequence: sent_kana,
             user_audio: user_sentence,
-            reference_audio: Some(ref_sentence),
             recorded_at: day1_ts,
         })?;
         assert_eq!(sent_mora.attempts.len(), 5);

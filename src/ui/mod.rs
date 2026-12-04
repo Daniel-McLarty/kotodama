@@ -1165,11 +1165,7 @@ impl KotodamaApp {
                     );
                     return Task::none();
                 };
-                let audio = if take.trimmed_audio.samples.is_empty() {
-                    take.raw_audio.clone()
-                } else {
-                    take.trimmed_audio.clone()
-                };
+                let audio = take.playable_audio().clone();
                 if audio.samples.is_empty() {
                     self.report_warning(
                         "Empty Test Recording",
@@ -1682,11 +1678,7 @@ impl KotodamaApp {
                     );
                     return Task::none();
                 };
-                let audio = if take.trimmed_audio.samples.is_empty() {
-                    take.raw_audio.clone()
-                } else {
-                    take.trimmed_audio.clone()
-                };
+                let audio = take.playable_audio().clone();
                 if audio.samples.is_empty() {
                     self.report_warning(
                         "Empty Recording",
@@ -2775,11 +2767,7 @@ impl KotodamaApp {
                     self.practice_state.take_generation.saturating_add(1);
                 let take_generation = self.practice_state.take_generation;
 
-                let scored_audio = if take.trimmed_audio.samples.is_empty() {
-                    take.raw_audio.clone()
-                } else {
-                    take.trimmed_audio.clone()
-                };
+                let scored_audio = take.playable_audio().clone();
                 self.practice_state.last_take = Some(take.clone());
 
                 if !take.speech_detected || scored_audio.samples.is_empty() {
@@ -3004,12 +2992,9 @@ impl KotodamaApp {
                 return self.update(Message::ToggleBlindMode(!self.settings.blind_mode));
             }
             PracticeShortcutAction::TogglePlaybackSpeed => {
-                let next_speed = if self.settings.playback_speed == PlaybackSpeed::Slow {
-                    PlaybackSpeed::Normal
-                } else {
-                    PlaybackSpeed::Slow
-                };
-                return self.update(Message::SelectPlaybackSpeed(next_speed));
+                return self.update(Message::SelectPlaybackSpeed(
+                    self.settings.playback_speed.toggled(),
+                ));
             }
             _ => {}
         }
@@ -4241,8 +4226,7 @@ impl KotodamaApp {
             let total_cards = self.loaded_cards.len();
             let active_cards = self
                 .deck_workspace
-                .filter_active_cards(&active.deck_name, &self.loaded_cards)
-                .len();
+                .active_card_count(&active.deck_name, &self.loaded_cards);
             let excluded_count = self
                 .deck_workspace
                 .excluded_count_for_deck(&active.deck_name);
@@ -4939,7 +4923,6 @@ fn evaluate_practice_take(
                 card_id: card.card_id,
                 target_kana_sequence: target_kana,
                 user_audio: scored_audio.clone(),
-                reference_audio: reference.clone(),
                 recorded_at: now,
             })?)
         }

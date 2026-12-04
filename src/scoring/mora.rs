@@ -1940,7 +1940,6 @@ mod tests {
                 sample_rate: 16_000,
                 channels: 1,
             },
-            reference_audio: None,
             recorded_at: now_ts(),
         };
 
@@ -1984,7 +1983,6 @@ mod tests {
                 sample_rate: 48_000,
                 channels: 1,
             },
-            reference_audio: None,
             recorded_at: now_ts(),
         })?;
 
@@ -2186,7 +2184,6 @@ mod tests {
                 sample_rate,
                 channels: 1,
             },
-            reference_audio: None,
             recorded_at: now_ts(),
         })?;
         assert!(

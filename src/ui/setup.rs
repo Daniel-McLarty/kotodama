@@ -390,7 +390,7 @@ pub fn view<'a>(
         .or_else(|| workspace.active_deck.as_ref().map(|deck| deck.deck_name.as_str()));
 
     let active_card_count = active_deck_name
-        .map(|name| workspace.filter_active_cards(name, loaded_cards).len())
+        .map(|name| workspace.active_card_count(name, loaded_cards))
         .unwrap_or(0);
 
     let gigo_banner = render_gigo_banner(

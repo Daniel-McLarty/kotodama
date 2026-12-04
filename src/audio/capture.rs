@@ -469,7 +469,7 @@ impl RecordingSession {
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop_flag);
         let thread_finished = Arc::clone(&finished_flag);
-        let worker_vad = vad_config.clone();
+        let worker_vad = vad_config;
 
         let join_handle = thread::Builder::new()
             .name("kotodama-mic-capture".to_string())
@@ -484,7 +484,7 @@ impl RecordingSession {
                         bail!("Microphone '{device_name}' reported an invalid 0 Hz sample rate");
                     }
 
-                    let mut tracker = VadAutoStopTracker::new(sample_rate, worker_vad.clone());
+                    let mut tracker = VadAutoStopTracker::new(sample_rate, worker_vad);
                     let cb_state = Arc::clone(&thread_state);
                     let cb_stop = Arc::clone(&thread_stop);
                     let cb_finished = Arc::clone(&thread_finished);
