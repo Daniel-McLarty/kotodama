@@ -1,7 +1,7 @@
 # Maintainer: Daniel McLarty <https://github.com/Daniel-McLarty>
 
 pkgname=kotodama
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="A local-first, gamified Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS"
 arch=('x86_64')

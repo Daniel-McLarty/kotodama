@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-04
+
+### Added
+- **Setup View Characterization Tests (`src/ui/setup.rs`)**: Added 7 unit tests covering default state, workspace restoration, deck source building, collection media inference, sample note field collection, preview audio issues, and view rendering before refactoring.
+
+### Changed
+- **Domain-Scoped `models/` Architecture (`src/models/`)**: Split `src/models.rs` into cohesive submodules (`src/models/{mod,anki,audio,scoring,storage,ui}.rs`), derived `Copy` on `VadConfig`, changed `DecodedAudio::to_mono()` to `Cow<'_, [f32]>`, removed unread `MoraScoreRequest.reference_audio`, and added shared helpers (`DailyStreak::goal_progress_label`, `DailyStreak::goal_progress_label_with_minutes`, `DailyStreak::goal_progress_ratio_with_minutes`, `PlaybackSpeed::toggled`, `RecordedTake::playable_audio`, `DeckWorkspaceConfig::active_card_count`, `AppErrorToast::new`, `format_card_display_label`).
+- **Modularized UI Architecture (`src/ui/`)**: Decomposed `src/ui/mod.rs` into a thin application coordinator plus `src/ui/{state,messages,modals,settings,tests}.rs` and domain-scoped `ControlFlow` message handlers under `src/ui/handlers/{mod,audio,dashboard,practice,settings,setup}.rs`, introduced `PracticeViewContext` and `PracticeEvaluationInput`, eliminated all UI `#[allow(clippy::...)]` attributes, cached Dashboard's static example preview with `OnceLock`, and eliminated repeated per-frame view clones across `setup.rs`, `dashboard.rs`, `practice.rs`, and `theme.rs`.
+- **Scoring, Audio, Storage & Anki Cleanups**: Removed all `#[allow(dead_code)]` annotations across `src/`, gated test-only helpers behind `#[cfg(test)]`, tightened internal item visibility, converted `dtw_pitch_distance` (`src/audio/dsp.rs`) to `O(M)` two-row DP buffers, removed per-chunk `gained_scratch` copies in `src/audio/capture.rs`, skipped `time_stretch_preserve_pitch` for `PlaybackSpeed::Normal` (`src/audio/playback.rs`), optimized `KotodamaDb::latest_pitch_errors_by_card` and `list_all_kana_stats` (`src/storage/db.rs`), shared storage parent-directory creation and JSON saving helpers, and removed intermediate `serde_json::Value` clones in `src/anki/reader.rs`.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added

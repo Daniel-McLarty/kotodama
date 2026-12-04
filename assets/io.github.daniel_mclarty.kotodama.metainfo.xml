@@ -28,6 +28,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.0.1" date="2026-12-04">
+      <description>
+        <p>Codebase audit, domain-scoped models and UI handler modularization, DRY cleanups, and hot-path optimizations with unchanged user behavior.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-29">
       <description>
         <p>Production v1.0.0 release with cross-platform installers, desktop integration, and complete pronunciation training pipeline.</p>

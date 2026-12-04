@@ -72,12 +72,12 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - Finalize user-facing `README.md` (download & install instructions for Windows, macOS, `.deb`, `.rpm`, `AppImage`, and Arch `makepkg`, first-run onboarding guide, Anki sync workflow, mic calibration, keyboard shortcuts).
   - Finalize `CHANGELOG.md` for `1.0.0`, verify all local and CI checks pass, and push the signed `v1.0.0` tag to trigger the automated cross-platform release.
 
-- [ ] **Phase 11: Codebase Audit, Modularization & DRY Refactor (`v1.0.1`)**
-  - Produce a read-only audit of DRY violations, unnecessary `.clone()` hot paths, visibility leaks, and all `#[allow(dead_code)]` annotations across `src/`.
-  - Add characterization unit tests for `src/ui/setup.rs` before refactoring it.
-  - Split `src/models.rs` into domain-scoped submodules under `src/models/` with clean re-exports.
-  - Decompose `src/ui/mod.rs` into a thin coordinator + `state.rs`, `messages.rs`, `settings.rs`, and domain-scoped `handlers/`.
-  - Remove unjustified `#[allow(dead_code)]` items (wire `scoring/pitch.rs` cleanly or remove dead wrappers) and apply approved DRY cleanups without changing user-facing behavior.
+- [x] **Phase 11: Codebase Audit, Modularization & DRY Refactor (`v1.0.1`)**
+  - [x] Produce a read-only audit of DRY violations, unnecessary `.clone()` hot paths, visibility leaks, and all `#[allow(dead_code)]` annotations across `src/`.
+  - [x] Add characterization unit tests for `src/ui/setup.rs` before refactoring it.
+  - [x] Split `src/models.rs` into domain-scoped submodules under `src/models/` with clean re-exports.
+  - [x] Decompose `src/ui/mod.rs` into a thin coordinator + `state.rs`, `messages.rs`, `settings.rs`, and domain-scoped `handlers/`.
+  - [x] Remove unjustified `#[allow(dead_code)]` items (wire `scoring/pitch.rs` cleanly or remove dead wrappers) and apply approved DRY cleanups without changing user-facing behavior.
 
 - [ ] **Phase 12: Shape-Aware & Mora-Aligned Pitch Scoring (`v1.1.0`)**
   - Add variance / z-score normalization (with a minimum semitone floor so monotone speech doesn't amplify noise) to `src/audio/dsp.rs` so calm speakers aren't penalized against expressive voice actors.
