@@ -4,12 +4,11 @@ use anyhow::{Result, bail};
 
 use crate::audio::dsp::analyze_pitch_contour;
 use crate::models::{
-    CombinedScoreBreakdown, DecodedAudio, PitchAnalysis, PitchErrorLogEntry, PitchExtractionConfig,
-    PracticeMode, ScoreThresholds,
+    CombinedScoreBreakdown, DecodedAudio, PitchAnalysis, PitchExtractionConfig, PracticeMode,
+    ScoreThresholds,
 };
 
 /// Evaluates user pitch contour against reference audio using YIN `F0` and semitone DTW.
-#[allow(dead_code)]
 pub fn score_pitch(
     reference: &DecodedAudio,
     user: &DecodedAudio,
@@ -18,15 +17,9 @@ pub fn score_pitch(
     analyze_pitch_contour(reference, user, config)
 }
 
-/// Returns pitch contour accuracy (`100.0 - pitch_error_percent`) clamped to `0.0..=100.0`.
-#[allow(dead_code)]
-pub fn pitch_accuracy_percent(analysis: &PitchAnalysis) -> f32 {
-    analysis.accuracy_percent()
-}
-
 /// Computes the mean pitch accent error percentage across `logs`, or `None` when empty.
-#[allow(dead_code)]
-pub fn average_pitch_error_percent(logs: &[PitchErrorLogEntry]) -> Option<f32> {
+#[cfg(test)]
+fn average_pitch_error_percent(logs: &[crate::models::PitchErrorLogEntry]) -> Option<f32> {
     if logs.is_empty() {
         return None;
     }
@@ -38,7 +31,6 @@ pub fn average_pitch_error_percent(logs: &[PitchErrorLogEntry]) -> Option<f32> {
 }
 
 /// Combines mora clarity and pitch contour metrics into a weighted score and FSRS rating.
-#[allow(dead_code)]
 pub fn combine_practice_score(
     mode: PracticeMode,
     mora_accuracy_percent: Option<f32>,
@@ -92,7 +84,7 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::models::FsrsRating;
+    use crate::models::{FsrsRating, PitchErrorLogEntry};
 
     #[test]
     fn combine_practice_score_handles_all_three_modes_and_validates_inputs() -> Result<()> {

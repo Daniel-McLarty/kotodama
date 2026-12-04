@@ -186,7 +186,7 @@ fn play_on_persistent_sink(
 }
 
 /// Time-stretches `audio` to the requested [`PlaybackSpeed`] while preserving vocal pitch via WSOLA.
-pub fn time_stretch_preserve_pitch(
+pub(super) fn time_stretch_preserve_pitch(
     audio: &DecodedAudio,
     speed: PlaybackSpeed,
 ) -> Result<DecodedAudio> {
@@ -339,7 +339,10 @@ fn find_best_wsola_offset(
 
 /// Plays an in-memory [`DecodedAudio`] buffer at the requested [`PlaybackSpeed`] on the persistent output sink.
 pub fn play_decoded_audio(decoded: DecodedAudio, speed: PlaybackSpeed) -> Result<()> {
-    let stretched = time_stretch_preserve_pitch(&decoded, speed)?;
+    let stretched = match speed {
+        PlaybackSpeed::Normal => decoded,
+        PlaybackSpeed::Slow => time_stretch_preserve_pitch(&decoded, speed)?,
+    };
     let _ = validate_playback_params(&stretched)?;
 
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -367,12 +370,6 @@ pub fn play_decoded_audio(decoded: DecodedAudio, speed: PlaybackSpeed) -> Result
 pub fn play_audio_file_at_speed(path: &Path, speed: PlaybackSpeed) -> Result<()> {
     let decoded = decode_audio_file(path)?;
     play_decoded_audio(decoded, speed)
-}
-
-/// Decodes and plays an audio clip at normal (`1.0x`) speed on a persistent system output sink.
-#[allow(dead_code)]
-pub fn play_audio_file(path: &Path) -> Result<()> {
-    play_audio_file_at_speed(path, PlaybackSpeed::Normal)
 }
 
 #[cfg(test)]

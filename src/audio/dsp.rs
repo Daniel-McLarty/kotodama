@@ -166,8 +166,7 @@ pub fn normalize_to_semitones(f0_hz: &[Option<f32>]) -> Result<(Vec<Option<f32>>
     Ok((semitones, median_hz))
 }
 
-/// Computes path-normalized Dynamic Time Warping distance (in semitones) between voiced pitch contours.
-pub fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Result<f32> {
+fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Result<f32> {
     let ref_voiced: Vec<f32> = reference
         .iter()
         .filter_map(|&val| val.filter(|v| v.is_finite()))
@@ -187,7 +186,7 @@ pub fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Re
     const MAX_DTW_CELLS: usize = 4_000_000;
     let n = ref_voiced.len();
     let m = user_voiced.len();
-    let total_cells = n
+    let _total_cells = n
         .checked_mul(m)
         .filter(|&cells| cells <= MAX_DTW_CELLS)
         .ok_or_else(|| {
@@ -195,56 +194,52 @@ pub fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Re
                 "Pitch contour DTW grid ({n} x {m}) exceeds safe processing limit"
             )
         })?;
-    let mut cost = vec![f32::INFINITY; total_cells];
-    let mut steps = vec![0_usize; total_cells];
+    let mut prev_cost = vec![f32::INFINITY; m];
+    let mut curr_cost = vec![f32::INFINITY; m];
+    let mut prev_steps = vec![0_usize; m];
+    let mut curr_steps = vec![0_usize; m];
 
-    cost[0] = (ref_voiced[0] - user_voiced[0]).abs();
-    steps[0] = 1;
-
-    for i in 1..n {
-        let idx = i * m;
-        let local = (ref_voiced[i] - user_voiced[0]).abs();
-        cost[idx] = cost[(i - 1) * m] + local;
-        steps[idx] = steps[(i - 1) * m] + 1;
-    }
+    prev_cost[0] = (ref_voiced[0] - user_voiced[0]).abs();
+    prev_steps[0] = 1;
 
     for j in 1..m {
         let local = (ref_voiced[0] - user_voiced[j]).abs();
-        cost[j] = cost[j - 1] + local;
-        steps[j] = steps[j - 1] + 1;
+        prev_cost[j] = prev_cost[j - 1] + local;
+        prev_steps[j] = prev_steps[j - 1] + 1;
     }
 
-    for (i, &r_val) in ref_voiced.iter().enumerate().skip(1) {
-        for (j, &u_val) in user_voiced.iter().enumerate().skip(1) {
-            let local = (r_val - u_val).abs();
-            let diag_idx = (i - 1) * m + (j - 1);
-            let up_idx = (i - 1) * m + j;
-            let left_idx = i * m + (j - 1);
+    for &r_val in ref_voiced.iter().skip(1) {
+        let first_local = (r_val - user_voiced[0]).abs();
+        curr_cost[0] = prev_cost[0] + first_local;
+        curr_steps[0] = prev_steps[0] + 1;
 
-            let mut best_cost = cost[diag_idx];
-            let mut best_steps = steps[diag_idx];
+        for j in 1..m {
+            let local = (r_val - user_voiced[j]).abs();
+            let mut best_cost = prev_cost[j - 1];
+            let mut best_steps = prev_steps[j - 1];
 
-            if cost[up_idx] < best_cost {
-                best_cost = cost[up_idx];
-                best_steps = steps[up_idx];
+            if prev_cost[j] < best_cost {
+                best_cost = prev_cost[j];
+                best_steps = prev_steps[j];
             }
-            if cost[left_idx] < best_cost {
-                best_cost = cost[left_idx];
-                best_steps = steps[left_idx];
+            if curr_cost[j - 1] < best_cost {
+                best_cost = curr_cost[j - 1];
+                best_steps = curr_steps[j - 1];
             }
 
-            let idx = i * m + j;
-            cost[idx] = best_cost + local;
-            steps[idx] = best_steps + 1;
+            curr_cost[j] = best_cost + local;
+            curr_steps[j] = best_steps + 1;
         }
+
+        std::mem::swap(&mut prev_cost, &mut curr_cost);
+        std::mem::swap(&mut prev_steps, &mut curr_steps);
     }
 
-    let total_steps = steps[n * m - 1].max(1) as f32;
-    Ok(cost[n * m - 1] / total_steps)
+    let total_steps = prev_steps[m - 1].max(1) as f32;
+    Ok(prev_cost[m - 1] / total_steps)
 }
 
-/// Converts a mean semitone DTW distance into an intuitive `0.0..=100.0` pitch error percentage.
-pub fn dtw_distance_to_error_percent(dtw_distance_semitones: f32) -> f32 {
+fn dtw_distance_to_error_percent(dtw_distance_semitones: f32) -> f32 {
     if !dtw_distance_semitones.is_finite() {
         return 100.0;
     }
@@ -324,7 +319,6 @@ pub fn pad_silence(samples: &[f32], sample_rate: u32, pad_ms: u64) -> Vec<f32> {
 }
 
 /// Compares reference and user audio buffers to produce a complete [`PitchAnalysis`].
-#[allow(dead_code)]
 pub fn analyze_pitch_contour(
     reference: &DecodedAudio,
     user: &DecodedAudio,

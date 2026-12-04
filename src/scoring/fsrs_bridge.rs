@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use fsrs::{FSRS, MemoryState};
 
 use crate::models::{
@@ -10,19 +10,15 @@ use crate::models::{
 };
 use crate::storage::db::KotodamaDb;
 
-/// Default target recall probability used by Kotodama's independent FSRS scheduler.
-#[allow(dead_code)]
-pub const DEFAULT_DESIRED_RETENTION: f32 = 0.90;
+const DEFAULT_DESIRED_RETENTION: f32 = 0.90;
 
 /// Independent FSRS scheduler translating pronunciation scores into local spaced-repetition intervals.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FsrsScheduler {
     engine: FSRS,
     desired_retention: f32,
 }
 
-#[allow(dead_code)]
 impl FsrsScheduler {
     /// Creates an [`FsrsScheduler`] configured with `desired_retention` in `0.70..=0.99`.
     pub fn new(desired_retention: f32) -> Result<Self> {
@@ -35,7 +31,7 @@ impl FsrsScheduler {
         })
     }
 
-    /// Creates an [`FsrsScheduler`] with [`DEFAULT_DESIRED_RETENTION`] (`0.90`).
+    /// Creates an [`FsrsScheduler`] with the default desired retention (`0.90`).
     pub fn default_scheduler() -> Result<Self> {
         Self::new(DEFAULT_DESIRED_RETENTION)
     }
@@ -143,9 +139,9 @@ impl FsrsScheduler {
         })
     }
 
-    /// Evaluates FSRS scheduling for `card` and commits review log, mora stats, FSRS state, and streak atomically.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn record_review_and_update_fsrs(
+    fn record_review_and_update_fsrs(
         &self,
         db: &mut KotodamaDb,
         card: &AnkiCard,
@@ -174,9 +170,9 @@ impl FsrsScheduler {
         )
     }
 
-    /// Evaluates FSRS scheduling for `card`, recording exact `duration_ms` while adding `streak_minutes_to_add` to daily streak minutes for the local calendar date.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn record_review_with_streak_minutes(
+    pub(crate) fn record_review_with_streak_minutes(
         &self,
         db: &mut KotodamaDb,
         card: &AnkiCard,
@@ -190,7 +186,7 @@ impl FsrsScheduler {
         daily_goal: DailyGoal,
         now: DateTime<Utc>,
     ) -> Result<(i64, FsrsSchedulingOutcome, DailyStreak)> {
-        let local_date = now.with_timezone(&Local).date_naive();
+        let local_date = now.with_timezone(&chrono::Local).date_naive();
         self.record_review_with_streak_minutes_on_date(
             db,
             card,

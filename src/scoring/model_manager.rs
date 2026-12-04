@@ -21,19 +21,13 @@ use crate::models::{
 };
 use crate::scoring::mora::PhonemeCtcBackend;
 
-/// Hugging Face repository identifier for the default quantized Japanese HuBERT phoneme CTC model.
-pub const DEFAULT_PHONEME_MODEL_ID: &str = "air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX";
-/// Base Hugging Face resolve URL for fetching model weights and tokenizer metadata.
-pub const DEFAULT_PHONEME_MODEL_BASE_URL: &str =
+const DEFAULT_PHONEME_MODEL_ID: &str = "air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX";
+const DEFAULT_PHONEME_MODEL_BASE_URL: &str =
     "https://huggingface.co/air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX/resolve/main";
-/// Subdirectory name inside Kotodama's local model cache for the active phoneme model.
-pub const DEFAULT_PHONEME_MODEL_CACHE_DIR_NAME: &str = "japanese-hubert-base-phoneme-ctc-v4";
-/// Local filename of the quantized ONNX phoneme CTC graph.
-pub const MODEL_ONNX_FILENAME: &str = "model_q4.onnx";
-/// Local filename of the OpenJTalk phoneme vocabulary map.
-pub const MODEL_VOCAB_FILENAME: &str = "vocab.json";
-/// Local filename of the Wav2Vec2 feature-extractor configuration.
-pub const MODEL_PREPROCESSOR_FILENAME: &str = "preprocessor_config.json";
+const DEFAULT_PHONEME_MODEL_CACHE_DIR_NAME: &str = "japanese-hubert-base-phoneme-ctc-v4";
+const MODEL_ONNX_FILENAME: &str = "model_q4.onnx";
+const MODEL_VOCAB_FILENAME: &str = "vocab.json";
+const MODEL_PREPROCESSOR_FILENAME: &str = "preprocessor_config.json";
 
 const REMOTE_MODEL_FILES: [(&str, &str); 3] = [
     ("preprocessor_config.json", MODEL_PREPROCESSOR_FILENAME),
@@ -135,11 +129,17 @@ struct PreprocessorConfig {
     do_normalize: bool,
 }
 
+fn model_cache_paths(cache_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        cache_dir.join(MODEL_ONNX_FILENAME),
+        cache_dir.join(MODEL_VOCAB_FILENAME),
+        cache_dir.join(MODEL_PREPROCESSOR_FILENAME),
+    )
+}
+
 /// Inspects `cache_dir` and returns [`PhonemeModelStatus::Ready`] when all model assets are valid.
 pub fn inspect_cached_model(cache_dir: &Path) -> PhonemeModelStatus {
-    let onnx_path = cache_dir.join(MODEL_ONNX_FILENAME);
-    let vocab_path = cache_dir.join(MODEL_VOCAB_FILENAME);
-    let preproc_path = cache_dir.join(MODEL_PREPROCESSOR_FILENAME);
+    let (onnx_path, vocab_path, preproc_path) = model_cache_paths(cache_dir);
 
     let mut total_bytes = 0_u64;
     for path in [&onnx_path, &vocab_path, &preproc_path] {
@@ -390,8 +390,7 @@ pub fn delete_cached_model(cache_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` when a `ureq::Error` reflects an offline, DNS, timeout, or unreachable-network condition.
-pub fn is_offline_ureq_error(err: &ureq::Error) -> bool {
+fn is_offline_ureq_error(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) => true,
         ureq::Error::Io(io_err) => is_offline_io_error(io_err),
@@ -422,9 +421,7 @@ impl fmt::Debug for OrtPhonemeCtcBackend {
 impl OrtPhonemeCtcBackend {
     /// Loads the cached ONNX graph, `vocab.json`, and `preprocessor_config.json` from `cache_dir`.
     pub fn load_from_dir(cache_dir: &Path) -> Result<Self> {
-        let onnx_path = cache_dir.join(MODEL_ONNX_FILENAME);
-        let vocab_path = cache_dir.join(MODEL_VOCAB_FILENAME);
-        let preproc_path = cache_dir.join(MODEL_PREPROCESSOR_FILENAME);
+        let (onnx_path, vocab_path, preproc_path) = model_cache_paths(cache_dir);
 
         if !onnx_path.is_file() {
             bail!(
@@ -614,19 +611,19 @@ fn load_vocab_from_file(path: &Path) -> Result<(Vec<String>, usize)> {
     if map.is_empty() {
         bail!("Phoneme vocabulary at {} is empty", path.display());
     }
+    let blank_id = map.get("PAD").copied().unwrap_or(0);
     let max_id = map.values().copied().max().unwrap_or(0);
     let vocab_size = max_id.saturating_add(1);
     let mut vocab = vec![String::new(); vocab_size];
-    for (token, id) in &map {
-        if *id >= vocab.len() {
+    for (token, id) in map {
+        if id >= vocab.len() {
             bail!("Vocabulary ID {id} out of range in {}", path.display());
         }
-        vocab[*id] = token.clone();
+        vocab[id] = token;
     }
     if vocab.iter().any(String::is_empty) {
         bail!("Phoneme vocabulary at {} contains missing token indices", path.display());
     }
-    let blank_id = map.get("PAD").copied().unwrap_or(0);
     Ok((vocab, blank_id))
 }
 

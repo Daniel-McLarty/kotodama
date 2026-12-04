@@ -14,23 +14,26 @@ use crate::models::{
     MicLevelSnapshot, RecordedTake, VadConfig,
 };
 
-/// Converts a linear microphone gain multiplier (`0.25..=3.0`) into decibels.
-pub fn gain_to_db(gain: f32) -> f32 {
-    let clamped = if gain.is_finite() {
+fn sanitize_input_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
         gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
     } else {
         1.0
-    };
+    }
+}
+
+fn frames_for_ms(sample_rate: u32, ms: u64) -> usize {
+    ((u64::from(sample_rate) * ms) / 1000) as usize
+}
+
+/// Converts a linear microphone gain multiplier (`0.25..=3.0`) into decibels.
+pub fn gain_to_db(gain: f32) -> f32 {
+    let clamped = sanitize_input_gain(gain);
     20.0 * clamped.max(1e-6).log10()
 }
 
-/// Scales mono PCM `samples` in place by clamped `gain`, sanitizing non-finite values and clamping to `[-1.0, 1.0]`.
-pub fn apply_input_gain_in_place(samples: &mut [f32], gain: f32) {
-    let safe_gain = if gain.is_finite() {
-        gain.clamp(MIN_MIC_INPUT_GAIN, MAX_MIC_INPUT_GAIN)
-    } else {
-        1.0
-    };
+fn apply_input_gain_in_place(samples: &mut [f32], gain: f32) {
+    let safe_gain = sanitize_input_gain(gain);
     for sample in samples {
         if sample.is_finite() {
             *sample = (*sample * safe_gain).clamp(-1.0, 1.0);
@@ -40,16 +43,15 @@ pub fn apply_input_gain_in_place(samples: &mut [f32], gain: f32) {
     }
 }
 
-/// Returns a copy of `samples` scaled by `gain` and clamped to `[-1.0, 1.0]`.
-#[allow(dead_code)]
-pub fn apply_input_gain(samples: &[f32], gain: f32) -> Vec<f32> {
+#[cfg(test)]
+fn apply_input_gain(samples: &[f32], gain: f32) -> Vec<f32> {
     let mut scaled = samples.to_vec();
     apply_input_gain_in_place(&mut scaled, gain);
     scaled
 }
 
 /// Computes root-mean-square amplitude and peak absolute sample level for `samples`.
-pub fn compute_rms_and_peak(samples: &[f32]) -> (f32, f32) {
+pub(super) fn compute_rms_and_peak(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
         return (0.0, 0.0);
     }
@@ -79,8 +81,7 @@ pub fn rms_to_dbfs(rms: f32) -> f32 {
     (20.0 * rms.max(1e-6).log10()).clamp(-60.0, 0.0)
 }
 
-/// Maps a decibel value (`-60.0..=0.0 dBFS`) onto a normalized `0.0..=1.0` meter ratio.
-pub fn dbfs_to_meter_ratio(dbfs: f32) -> f32 {
+fn dbfs_to_meter_ratio(dbfs: f32) -> f32 {
     if !dbfs.is_finite() {
         return 0.0;
     }
@@ -92,8 +93,7 @@ pub fn vad_threshold_to_meter_ratio(rms_threshold: f32) -> f32 {
     dbfs_to_meter_ratio(rms_to_dbfs(rms_threshold))
 }
 
-/// Trims leading and trailing silence from `audio` using frame RMS Voice Activity Detection.
-pub fn trim_silence_vad(audio: &DecodedAudio, config: &VadConfig) -> (DecodedAudio, bool) {
+fn trim_silence_vad(audio: &DecodedAudio, config: &VadConfig) -> (DecodedAudio, bool) {
     let mono = audio.to_mono();
     if mono.is_empty() || audio.sample_rate == 0 {
         return (
@@ -106,8 +106,7 @@ pub fn trim_silence_vad(audio: &DecodedAudio, config: &VadConfig) -> (DecodedAud
         );
     }
 
-    let frame_samples =
-        ((u64::from(audio.sample_rate) * config.frame_ms.max(1)) / 1000).max(1) as usize;
+    let frame_samples = frames_for_ms(audio.sample_rate, config.frame_ms.max(1)).max(1);
 
     let mut first_active_frame: Option<usize> = None;
     let mut last_active_frame: Option<usize> = None;
@@ -133,8 +132,7 @@ pub fn trim_silence_vad(audio: &DecodedAudio, config: &VadConfig) -> (DecodedAud
         );
     };
 
-    let padding_samples =
-        ((u64::from(audio.sample_rate) * config.padding_ms) / 1000) as usize;
+    let padding_samples = frames_for_ms(audio.sample_rate, config.padding_ms);
     let speech_start = first_frame.saturating_mul(frame_samples);
     let speech_end = last_frame
         .saturating_add(1)
@@ -193,10 +191,10 @@ struct VadAutoStopTracker {
 
 impl VadAutoStopTracker {
     fn new(sample_rate: u32, config: VadConfig) -> Self {
-        let frame_samples =
-            ((u64::from(sample_rate.max(1)) * config.frame_ms.max(1)) / 1000).max(1) as usize;
+        let safe_rate = sample_rate.max(1);
+        let frame_samples = frames_for_ms(safe_rate, config.frame_ms.max(1)).max(1);
         Self {
-            sample_rate: sample_rate.max(1),
+            sample_rate: safe_rate,
             config,
             frame_samples,
             pending: Vec::with_capacity(frame_samples * 2),
@@ -308,7 +306,6 @@ impl MicMonitorHandle {
 
                     let cb_state = Arc::clone(&thread_state);
                     let err_state = Arc::clone(&thread_state);
-                    let mut gained_scratch = Vec::<f32>::with_capacity(2048);
                     let stream = build_mono_input_stream_with_err(
                         &device,
                         &supported,
@@ -316,11 +313,9 @@ impl MicMonitorHandle {
                             if let Ok(mut guard) = cb_state.lock() {
                                 let threshold = guard.vad_threshold;
                                 let gain = guard.input_gain;
-                                gained_scratch.clear();
-                                gained_scratch.extend_from_slice(mono_chunk);
-                                apply_input_gain_in_place(&mut gained_scratch, gain);
+                                apply_input_gain_in_place(mono_chunk, gain);
                                 guard.latest_snapshot =
-                                    MicLevelSnapshot::from_samples(&gained_scratch, threshold);
+                                    MicLevelSnapshot::from_samples(mono_chunk, threshold);
                             }
                         },
                         move |err_msg| {
@@ -492,7 +487,6 @@ impl RecordingSession {
                     let err_stop = Arc::clone(&thread_stop);
                     let err_finished = Arc::clone(&thread_finished);
                     let input_gain = worker_vad.input_gain;
-                    let mut gained_scratch = Vec::<f32>::with_capacity(2048);
 
                     let stream = build_mono_input_stream_with_err(
                         &device,
@@ -501,17 +495,15 @@ impl RecordingSession {
                             if cb_stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            gained_scratch.clear();
-                            gained_scratch.extend_from_slice(mono_chunk);
-                            apply_input_gain_in_place(&mut gained_scratch, input_gain);
+                            apply_input_gain_in_place(mono_chunk, input_gain);
 
                             let snapshot = MicLevelSnapshot::from_samples(
-                                &gained_scratch,
+                                mono_chunk,
                                 worker_vad.rms_threshold,
                             );
-                            let maybe_stop = tracker.push_samples(&gained_scratch);
+                            let maybe_stop = tracker.push_samples(mono_chunk);
                             if let Ok(mut guard) = cb_state.lock() {
-                                guard.samples.extend_from_slice(&gained_scratch);
+                                guard.samples.extend_from_slice(mono_chunk);
                                 guard.latest_snapshot = snapshot;
                                 if let Some(reason) = maybe_stop {
                                     guard.stop_reason = Some(reason);
@@ -689,7 +681,7 @@ fn build_mono_input_stream_with_err<F, E>(
     on_error: E,
 ) -> Result<cpal::Stream>
 where
-    F: FnMut(&[f32]) + Send + 'static,
+    F: FnMut(&mut [f32]) + Send + 'static,
     E: FnMut(String) + Send + 'static,
 {
     let channels = usize::from(supported_config.channels()).max(1);
@@ -732,7 +724,7 @@ fn build_typed_mono_stream<T, F, E>(
 where
     T: SizedSample,
     f32: FromSample<T>,
-    F: FnMut(&[f32]) + Send + 'static,
+    F: FnMut(&mut [f32]) + Send + 'static,
     E: FnMut(String) + Send + 'static,
 {
     let mut mono_scratch = Vec::<f32>::with_capacity(2048);
@@ -752,7 +744,7 @@ where
                     }
                 }
                 if !mono_scratch.is_empty() {
-                    on_mono_chunk(&mono_scratch);
+                    on_mono_chunk(&mut mono_scratch);
                 }
             },
             move |err| {

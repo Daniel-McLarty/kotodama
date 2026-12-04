@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Result, bail};
@@ -8,10 +10,11 @@ use chrono::{DateTime, Utc};
 
 use crate::anki::reader::{contains_kanji, extract_kana_reading_from_anki_text};
 use crate::audio::dsp;
+#[cfg(test)]
+use crate::models::{KanaMistakeEntry, KanaStats};
 use crate::models::{
-    AnkiCard, CtcLogitsMatrix, KanaMistakeEntry, KanaStats, MoraAttempt, MoraEquivalenceRule,
-    MoraEvaluation, MoraScoreRequest, MoraTargetResolution, PhoneticRealization,
-    PracticeTargetClip,
+    AnkiCard, CtcLogitsMatrix, MoraAttempt, MoraEquivalenceRule, MoraEvaluation, MoraScoreRequest,
+    MoraTargetResolution, PhoneticRealization, PracticeTargetClip,
 };
 
 const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -29,7 +32,6 @@ const MIN_UTTERANCE_MATCH_RATIO_FOR_ISOLATED_MORA: f32 = 0.35;
 /// Pluggable boundary for Japanese mora pronunciation classifiers (CTC ONNX or test backends).
 pub trait MoraScorer: Send + Sync {
     /// Returns a human-readable identifier for this scorer backend.
-    #[allow(dead_code)]
     fn name(&self) -> &'static str;
 
     /// Evaluates a user audio recording against the target kana sequence.
@@ -64,9 +66,8 @@ impl<B: PhonemeCtcBackend> PhonemeCtcMoraScorer<B> {
         Self { backend }
     }
 
-    /// Returns a reference to the underlying [`PhonemeCtcBackend`].
-    #[allow(dead_code)]
-    pub fn backend(&self) -> &B {
+    #[cfg(test)]
+    fn backend(&self) -> &B {
         &self.backend
     }
 }
@@ -96,12 +97,12 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         let padded = dsp::pad_silence(&mono_16k, TARGET_SAMPLE_RATE_HZ, EDGE_SILENCE_PAD_MS);
         let logits = self.backend.infer_logits(&padded)?;
 
-        score_ctc_logits_for_morae(
+        score_ctc_logits_for_segmented_morae(
             request.card_id,
-            &request.target_kana_sequence,
+            &morae,
             &logits,
             request.recorded_at,
-            self.backend.name(),
+            self.name(),
         )
     }
 }
@@ -192,10 +193,25 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
     }
 }
 
-/// Evaluates precomputed CTC logits against `target_kana_sequence` with allophone and GOP scoring.
-pub fn score_ctc_logits_for_morae(
+#[cfg(test)]
+pub(crate) fn score_ctc_logits_for_morae(
     card_id: i64,
     target_kana_sequence: &str,
+    matrix: &CtcLogitsMatrix,
+    recorded_at: DateTime<Utc>,
+    scorer_name: &str,
+) -> Result<MoraEvaluation> {
+    let morae = segment_kana_into_morae(target_kana_sequence);
+    if morae.is_empty() {
+        bail!("Target kana sequence contains no scorable morae");
+    }
+
+    score_ctc_logits_for_segmented_morae(card_id, &morae, matrix, recorded_at, scorer_name)
+}
+
+fn score_ctc_logits_for_segmented_morae(
+    card_id: i64,
+    morae: &[String],
     matrix: &CtcLogitsMatrix,
     recorded_at: DateTime<Utc>,
     scorer_name: &str,
@@ -227,13 +243,12 @@ pub fn score_ctc_logits_for_morae(
         );
     }
 
-    let morae = segment_kana_into_morae(target_kana_sequence);
     if morae.is_empty() {
         bail!("Target kana sequence contains no scorable morae");
     }
 
     let token_index = build_token_index(&matrix.vocab);
-    let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index)?;
+    let (units, mora_plans) = build_target_phoneme_plan(morae, &token_index)?;
     let (log_probs, probs) = compute_frame_log_softmax(matrix);
     let recognized_phonemes = greedy_ctc_decode(matrix, &probs);
 
@@ -450,8 +465,7 @@ pub fn segment_kana_into_morae(reading: &str) -> Vec<String> {
     morae
 }
 
-/// Returns `true` when `expected` and `heard` represent equivalent Japanese morae (including `じ`/`ぢ` and `ず`/`づ`).
-pub fn are_kana_equivalent(expected: &str, heard: &str) -> bool {
+fn are_kana_equivalent(expected: &str, heard: &str) -> bool {
     let left = normalize_to_hiragana(expected.trim());
     let right = normalize_to_hiragana(heard.trim());
     if left == right {
@@ -578,8 +592,7 @@ pub fn mora_equivalence_rule(kana: &str) -> MoraEquivalenceRule {
     }
 }
 
-/// Returns `true` when `morae[index]` occupies a valid Japanese high-vowel devoicing context.
-pub fn is_devoicing_environment(morae: &[String], index: usize) -> bool {
+fn is_devoicing_environment(morae: &[String], index: usize) -> bool {
     let Some(current) = morae.get(index) else {
         return false;
     };
@@ -593,9 +606,8 @@ pub fn is_devoicing_environment(morae: &[String], index: usize) -> bool {
     }
 }
 
-/// Returns `true` when a devoiced mora realization holds a full mora beat with audible voiceless energy.
-#[allow(dead_code)]
-pub fn accepts_devoiced_realization(
+#[cfg(test)]
+fn accepts_devoiced_realization(
     morae: &[String],
     index: usize,
     segment_duration_ms: f32,
@@ -616,9 +628,8 @@ pub fn accepts_devoiced_realization(
     segment_duration_ms >= expected_mora_duration_ms * 0.65 && unvoiced_rms >= 0.008
 }
 
-/// Checks whether `realization_ipa` is a valid realization for `expected_kana` given optional `next_mora`.
-#[allow(dead_code)]
-pub fn accepts_phonetic_realization(
+#[cfg(test)]
+fn accepts_phonetic_realization(
     expected_kana: &str,
     realization_ipa: &str,
     next_mora: Option<&str>,
@@ -646,8 +657,7 @@ pub fn accepts_phonetic_realization(
     is_devoicing_environment(&morae, 0)
 }
 
-/// Normalizes katakana to hiragana and canonicalizes yotsugana equivalences in a [`MoraAttempt`].
-pub fn normalize_mora_attempt(mut attempt: MoraAttempt) -> MoraAttempt {
+fn normalize_mora_attempt(mut attempt: MoraAttempt) -> MoraAttempt {
     attempt.expected_kana = normalize_to_hiragana(attempt.expected_kana.trim());
     if let Some(heard) = attempt.heard_kana.take() {
         let norm_heard = normalize_to_hiragana(heard.trim());
@@ -660,9 +670,8 @@ pub fn normalize_mora_attempt(mut attempt: MoraAttempt) -> MoraAttempt {
     attempt
 }
 
-/// Aggregates normalized [`MoraAttempt`] records into per-kana [`KanaStats`] keyed by canonical kana.
-#[allow(dead_code)]
-pub fn aggregate_kana_stats(attempts: &[MoraAttempt]) -> BTreeMap<String, KanaStats> {
+#[cfg(test)]
+fn aggregate_kana_stats(attempts: &[MoraAttempt]) -> BTreeMap<String, KanaStats> {
     let mut map: BTreeMap<String, KanaStats> = BTreeMap::new();
     for attempt in attempts {
         let normalized = normalize_mora_attempt(attempt.clone());
@@ -674,20 +683,17 @@ pub fn aggregate_kana_stats(attempts: &[MoraAttempt]) -> BTreeMap<String, KanaSt
     map
 }
 
-/// Returns up to the 5 most frequent mistakes for a single kana's [`KanaStats`].
-#[allow(dead_code)]
-pub fn top_mistakes_for_kana(stats: &KanaStats) -> Vec<KanaMistakeEntry> {
+#[cfg(test)]
+fn top_mistakes_for_kana(stats: &KanaStats) -> Vec<KanaMistakeEntry> {
     stats.top_mistakes(5)
 }
 
-/// Formats a user-facing clarity and top-5 mistake breakdown string for `stats`.
-#[allow(dead_code)]
-pub fn format_kana_breakdown(stats: &KanaStats) -> String {
+#[cfg(test)]
+fn format_kana_breakdown(stats: &KanaStats) -> String {
     stats.format_breakdown()
 }
 
-/// Maps a single normalized Japanese kana mora to its primary OpenJTalk phoneme sequence.
-pub fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]> {
+fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]> {
     let slice: &'static [&'static str] = match kana {
         "あ" => &["a"],
         "い" => &["i"],
@@ -843,8 +849,7 @@ pub fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]>
     Some(slice)
 }
 
-/// Maps an observed OpenJTalk phoneme sequence back to a representative hiragana mora, if valid.
-pub fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
+fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
     match phonemes {
         ["a"] => Some("あ"),
         ["i"] | ["I"] => Some("い"),
@@ -962,17 +967,17 @@ pub fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
     }
 }
 
-fn build_token_index(vocab: &[String]) -> HashMap<String, usize> {
+fn build_token_index(vocab: &[String]) -> HashMap<&str, usize> {
     vocab
         .iter()
         .enumerate()
-        .map(|(idx, sym)| (sym.clone(), idx))
+        .map(|(idx, sym)| (sym.as_str(), idx))
         .collect()
 }
 
 fn build_target_phoneme_plan(
     morae: &[String],
-    token_index: &HashMap<String, usize>,
+    token_index: &HashMap<&str, usize>,
 ) -> Result<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
     let mut units = Vec::new();
     let mut plans = Vec::with_capacity(morae.len());
@@ -1073,11 +1078,11 @@ fn build_target_phoneme_plan(
 
 fn resolve_token_ids(
     symbols: &[String],
-    token_index: &HashMap<String, usize>,
+    token_index: &HashMap<&str, usize>,
 ) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
     for sym in symbols {
-        if let Some(&id) = token_index.get(sym) {
+        if let Some(&id) = token_index.get(sym.as_str()) {
             ids.push(id);
         }
     }
@@ -1158,20 +1163,25 @@ fn compute_frame_log_softmax(matrix: &CtcLogitsMatrix) -> (Vec<f32>, Vec<f32>) {
     (log_probs, probs)
 }
 
+fn argmax_prob(row: &[f32], default_id: usize) -> (usize, f32) {
+    let mut best_id = default_id;
+    let mut best_prob = -1.0_f32;
+    for (id, &p) in row.iter().enumerate() {
+        if p > best_prob {
+            best_prob = p;
+            best_id = id;
+        }
+    }
+    (best_id, best_prob)
+}
+
 fn greedy_ctc_decode(matrix: &CtcLogitsMatrix, probs: &[f32]) -> Vec<String> {
     let mut decoded = Vec::new();
     let mut prev_id: Option<usize> = None;
 
     for t in 0..matrix.frames {
         let row = &probs[t * matrix.vocab_size..(t + 1) * matrix.vocab_size];
-        let mut best_id = matrix.blank_id;
-        let mut best_prob = -1.0_f32;
-        for (id, &p) in row.iter().enumerate() {
-            if p > best_prob {
-                best_prob = p;
-                best_id = id;
-            }
-        }
+        let (best_id, _) = argmax_prob(row, matrix.blank_id);
 
         if best_id != matrix.blank_id && Some(best_id) != prev_id {
             let sym = matrix.vocab[best_id].as_str();
@@ -1338,7 +1348,7 @@ fn evaluate_unit_span(
     let mut peak_gop = 0.0_f32;
     let mut peak_frame = start_frame;
     let mut active_frames = 0_usize;
-    let mut best_symbol: Option<String> = None;
+    let mut best_symbol: Option<&str> = None;
 
     for t in start_frame..=end_frame {
         let row = &probs[t * vocab_size..(t + 1) * vocab_size];
@@ -1377,7 +1387,7 @@ fn evaluate_unit_span(
         if gop >= peak_gop {
             peak_gop = gop;
             peak_frame = t;
-            best_symbol = best_target_sym.map(str::to_string);
+            best_symbol = best_target_sym;
         }
         if target_prob > peak_target_prob {
             peak_target_prob = target_prob;
@@ -1398,7 +1408,7 @@ fn evaluate_unit_span(
         active_frames,
         peak_target_prob,
         gop_score: peak_gop,
-        best_symbol,
+        best_symbol: best_symbol.map(str::to_string),
         passed,
     }
 }
@@ -1439,7 +1449,7 @@ fn evaluate_mora_preliminary(
     vocab_size: usize,
     blank_id: usize,
     vocab: &[String],
-    token_index: &HashMap<String, usize>,
+    token_index: &HashMap<&str, usize>,
 ) -> (bool, bool) {
     if slice_units.is_empty() || slice_units.len() != slice_stats.len() {
         return (false, false);
@@ -1543,14 +1553,7 @@ fn has_intervening_foreign_phoneme(
 
     for t in (consonant_peak_frame + 1)..vowel_peak_frame {
         let row = &probs[t * vocab_size..(t + 1) * vocab_size];
-        let mut best_id = blank_id;
-        let mut best_prob = 0.0_f32;
-        for (id, &p) in row.iter().enumerate() {
-            if p > best_prob {
-                best_prob = p;
-                best_id = id;
-            }
-        }
+        let (best_id, best_prob) = argmax_prob(row, blank_id);
         if best_id != blank_id
             && !is_non_speech_symbol(&vocab[best_id])
             && !consonant_ids.contains(&best_id)
@@ -1569,7 +1572,7 @@ fn max_conflicting_vowel_prob(
     allowed_vowel_ids: &[usize],
     vocab_size: usize,
     probs: &[f32],
-    token_index: &HashMap<String, usize>,
+    token_index: &HashMap<&str, usize>,
 ) -> f32 {
     let all_vowels = ["a", "i", "u", "e", "o", "I", "U"];
     let conflicting_ids: Vec<usize> = all_vowels
