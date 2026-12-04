@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -139,22 +138,14 @@ CREATE TABLE IF NOT EXISTS excluded_cards (
 "#;
 
 /// Local SQLite store managing independent FSRS scheduling, streaks, review history, and kana stats.
-#[allow(dead_code)]
 pub struct KotodamaDb {
     conn: Connection,
 }
 
-#[allow(dead_code)]
 impl KotodamaDb {
     /// Opens or creates a file-backed Kotodama SQLite database at `path` and ensures schema readiness.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create database directory at {}", parent.display())
-            })?;
-        }
+        super::ensure_parent_dir(path, "database")?;
 
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open Kotodama database at {}", path.display()))?;
@@ -163,8 +154,8 @@ impl KotodamaDb {
         Ok(db)
     }
 
-    /// Opens an isolated in-memory SQLite database initialized with Kotodama's schema.
-    pub fn open_in_memory() -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()
             .context("Failed to open in-memory Kotodama SQLite database")?;
         let db = Self { conn };
@@ -185,54 +176,40 @@ impl KotodamaDb {
             .execute_batch(SCHEMA_SQL)
             .context("Failed to initialize Kotodama SQLite schema")?;
 
-        self.ensure_stability_fast_column()?;
-        self.ensure_imported_cards_sentence_kana_column()?;
+        self.ensure_column_exists(
+            "fsrs_card_states",
+            "stability_fast",
+            "ALTER TABLE fsrs_card_states ADD COLUMN stability_fast REAL NOT NULL DEFAULT 0.0",
+        )?;
+        self.ensure_column_exists(
+            "imported_cards",
+            "sentence_kana",
+            "ALTER TABLE imported_cards ADD COLUMN sentence_kana TEXT",
+        )?;
         Ok(())
     }
 
-    fn ensure_stability_fast_column(&self) -> Result<()> {
+    fn ensure_column_exists(&self, table: &str, column: &str, alter_sql: &str) -> Result<()> {
         let mut stmt = self
             .conn
-            .prepare("PRAGMA table_info(fsrs_card_states)")
-            .context("Failed to inspect fsrs_card_states columns")?;
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .with_context(|| format!("Failed to inspect {table} columns"))?;
         let columns = stmt
             .query_map([], |row| row.get::<_, String>(1))
-            .context("Failed to read fsrs_card_states column names")?
+            .with_context(|| format!("Failed to read {table} column names"))?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to collect fsrs_card_states column names")?;
+            .with_context(|| format!("Failed to collect {table} column names"))?;
 
-        if !columns.iter().any(|col| col == "stability_fast") {
+        if !columns.iter().any(|col| col == column) {
             self.conn
-                .execute(
-                    "ALTER TABLE fsrs_card_states ADD COLUMN stability_fast REAL NOT NULL DEFAULT 0.0",
-                    [],
-                )
-                .context("Failed to add stability_fast column to fsrs_card_states")?;
+                .execute(alter_sql, [])
+                .with_context(|| format!("Failed to add {column} column to {table}"))?;
         }
         Ok(())
     }
 
-    fn ensure_imported_cards_sentence_kana_column(&self) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare("PRAGMA table_info(imported_cards)")
-            .context("Failed to inspect imported_cards columns")?;
-        let columns = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .context("Failed to read imported_cards column names")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to collect imported_cards column names")?;
-
-        if !columns.iter().any(|col| col == "sentence_kana") {
-            self.conn
-                .execute("ALTER TABLE imported_cards ADD COLUMN sentence_kana TEXT", [])
-                .context("Failed to add sentence_kana column to imported_cards")?;
-        }
-        Ok(())
-    }
-
-    /// Loads the persisted [`DailyStreak`] and active daily goal configuration.
-    pub fn load_daily_streak(&self) -> Result<DailyStreak> {
+    #[cfg(test)]
+    pub(crate) fn load_daily_streak(&self) -> Result<DailyStreak> {
         load_daily_streak_conn(&self.conn)
     }
 
@@ -598,8 +575,8 @@ impl KotodamaDb {
         })
     }
 
-    /// Records completed practice activity for `date`, updating and persisting the daily streak.
-    pub fn record_practice_activity(
+    #[cfg(test)]
+    pub(crate) fn record_practice_activity(
         &self,
         date: NaiveDate,
         cards_completed: u32,
@@ -631,13 +608,12 @@ impl KotodamaDb {
         row.transpose()
     }
 
-    /// Inserts or updates a card's independent [`FsrsCardState`].
-    pub fn upsert_fsrs_state(&self, state: &FsrsCardState) -> Result<()> {
+    #[cfg(test)]
+    fn upsert_fsrs_state(&self, state: &FsrsCardState) -> Result<()> {
         upsert_fsrs_state_conn(&self.conn, state)
     }
 
-    /// Returns all persisted [`FsrsCardState`] rows ordered by `due_at` ascending, then `card_id`.
-    pub fn list_fsrs_states(&self) -> Result<Vec<FsrsCardState>> {
+    fn list_fsrs_states(&self) -> Result<Vec<FsrsCardState>> {
         let mut stmt = self
             .conn
             .prepare(
@@ -703,11 +679,6 @@ impl KotodamaDb {
         Ok(ordered)
     }
 
-    /// Inserts a [`ReviewLogEntry`] and returns the assigned SQLite row ID.
-    pub fn insert_review_log(&self, entry: &ReviewLogEntry) -> Result<i64> {
-        insert_review_log_conn(&self.conn, entry)
-    }
-
     /// Lists review logs ordered chronologically from newest to oldest, optionally capped by `limit`.
     pub fn list_review_logs(&self, limit: Option<usize>) -> Result<Vec<ReviewLogEntry>> {
         let sql = "SELECT id, card_id, deck_name, word, kana, practice_mode,
@@ -744,8 +715,8 @@ impl KotodamaDb {
         Ok(logs)
     }
 
-    /// Returns pitch error history for a specific Anki `card_id` ordered newest first.
-    pub fn list_card_pitch_history(&self, card_id: i64) -> Result<Vec<PitchErrorLogEntry>> {
+    #[cfg(test)]
+    fn list_card_pitch_history(&self, card_id: i64) -> Result<Vec<PitchErrorLogEntry>> {
         let mut stmt = self
             .conn
             .prepare(
@@ -775,8 +746,7 @@ impl KotodamaDb {
         Ok(entries)
     }
 
-    /// Lists all review records that include pitch accent error scores, newest first.
-    pub fn list_pitch_error_logs(&self) -> Result<Vec<PitchErrorLogEntry>> {
+    fn list_pitch_error_logs(&self) -> Result<Vec<PitchErrorLogEntry>> {
         let mut stmt = self
             .conn
             .prepare(
@@ -808,27 +778,47 @@ impl KotodamaDb {
 
     /// Returns each card's most recent pitch error percentage keyed by `card_id`.
     pub fn latest_pitch_errors_by_card(&self) -> Result<BTreeMap<i64, f32>> {
-        let mut latest: BTreeMap<i64, f32> = BTreeMap::new();
-        for entry in self.list_pitch_error_logs()? {
-            latest.entry(entry.card_id).or_insert(entry.pitch_error_percent);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT card_id, pitch_error_percent
+                 FROM review_logs
+                 WHERE pitch_error_percent IS NOT NULL
+                 ORDER BY reviewed_at ASC, id ASC",
+            )
+            .context("Failed to prepare latest pitch error query")?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let card_id: i64 = row.get(0)?;
+                let pitch_error_percent = row.get::<_, f64>(1)? as f32;
+                Ok((card_id, pitch_error_percent))
+            })
+            .context("Failed to query latest pitch errors by card")?;
+
+        let mut latest = BTreeMap::new();
+        for row in rows {
+            let (card_id, pitch_error_percent) =
+                row.context("Failed to read latest pitch error row")?;
+            latest.insert(card_id, pitch_error_percent);
         }
         Ok(latest)
     }
 
-    /// Aggregates daily average mora accuracy, pitch error, and combined score sorted chronologically.
-    pub fn daily_accuracy_series(&self) -> Result<Vec<DailyAccuracyPoint>> {
+    #[cfg(test)]
+    fn daily_accuracy_series(&self) -> Result<Vec<DailyAccuracyPoint>> {
         let reviews = self.list_review_logs(None)?;
         Ok(aggregate_daily_accuracy_series(&reviews))
     }
 
-    /// Aggregates per-card pitch accent error summaries sorted by highest recent pitch error first.
-    pub fn list_card_pitch_summaries(&self) -> Result<Vec<CardPitchSummary>> {
+    #[cfg(test)]
+    fn list_card_pitch_summaries(&self) -> Result<Vec<CardPitchSummary>> {
         let logs = self.list_pitch_error_logs()?;
         Ok(summarize_card_pitch_logs(&logs))
     }
 
-    /// Loads streaks, daily accuracy trends, per-kana stats, and per-card pitch error history for the Dashboard.
-    pub fn load_dashboard_snapshot(&self) -> Result<DashboardSnapshot> {
+    #[cfg(test)]
+    fn load_dashboard_snapshot(&self) -> Result<DashboardSnapshot> {
         self.load_dashboard_snapshot_for_date(Local::now().date_naive())
     }
 
@@ -872,8 +862,8 @@ impl KotodamaDb {
         })
     }
 
-    /// Atomically persists mora attempts and updates cumulative per-kana confusion counts.
-    pub fn record_mora_attempts(
+    #[cfg(test)]
+    fn record_mora_attempts(
         &mut self,
         review_id: Option<i64>,
         attempts: &[MoraAttempt],
@@ -891,8 +881,8 @@ impl KotodamaDb {
         Ok(())
     }
 
-    /// Loads aggregated clarity and confusion statistics for a single target `kana`.
-    pub fn get_kana_stats(&self, kana: &str) -> Result<Option<KanaStats>> {
+    #[cfg(test)]
+    pub(crate) fn get_kana_stats(&self, kana: &str) -> Result<Option<KanaStats>> {
         let mut stmt = self
             .conn
             .prepare(
@@ -918,13 +908,7 @@ impl KotodamaDb {
 
         let mut stats = KanaStats::new(kana);
         for (heard_label, count) in rows {
-            stats.total_attempts = stats.total_attempts.saturating_add(count);
-            if heard_label == kana {
-                stats.correct_attempts = stats.correct_attempts.saturating_add(count);
-            } else if count > 0 {
-                let entry = stats.mistake_counts.entry(heard_label).or_insert(0);
-                *entry = entry.saturating_add(count);
-            }
+            apply_confusion_row(&mut stats, heard_label, count);
         }
 
         Ok(Some(stats))
@@ -954,15 +938,12 @@ impl KotodamaDb {
         for row in rows {
             let (expected_kana, heard_label, count) =
                 row.context("Failed to read kana confusion row")?;
-            let stats = by_kana
-                .entry(expected_kana.clone())
-                .or_insert_with(|| KanaStats::new(&expected_kana));
-            stats.total_attempts = stats.total_attempts.saturating_add(count);
-            if heard_label == expected_kana {
-                stats.correct_attempts = stats.correct_attempts.saturating_add(count);
-            } else if count > 0 {
-                let entry = stats.mistake_counts.entry(heard_label).or_insert(0);
-                *entry = entry.saturating_add(count);
+            if let Some(stats) = by_kana.get_mut(&expected_kana) {
+                apply_confusion_row(stats, heard_label, count);
+            } else {
+                let mut stats = KanaStats::new(&expected_kana);
+                apply_confusion_row(&mut stats, heard_label, count);
+                by_kana.insert(expected_kana, stats);
             }
         }
 
@@ -1032,8 +1013,7 @@ impl KotodamaDb {
         Ok(fresh_streak)
     }
 
-    /// Collects streaks, review history, kana stats, pitch logs, and FSRS states into an [`ExportBundle`].
-    pub fn build_export_bundle(&self) -> Result<ExportBundle> {
+    pub(crate) fn build_export_bundle(&self) -> Result<ExportBundle> {
         Ok(ExportBundle {
             exported_at: Utc::now(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1621,6 +1601,16 @@ fn load_imported_cards_conn(
     }
 
     Ok(cards)
+}
+
+fn apply_confusion_row(stats: &mut KanaStats, heard_label: String, count: u64) {
+    stats.total_attempts = stats.total_attempts.saturating_add(count);
+    if heard_label == stats.kana {
+        stats.correct_attempts = stats.correct_attempts.saturating_add(count);
+    } else if count > 0 {
+        let entry = stats.mistake_counts.entry(heard_label).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
 }
 
 fn imported_card_content_changed(existing: &AnkiCard, incoming: &AnkiCard) -> bool {

@@ -6,14 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use crate::audio::playback::decode_audio_file;
 use crate::models::{AnkiCard, AudioQualityIssue, DeckAudioReport};
 
-/// Minimum usable clip duration in milliseconds before flagging GIGO short-audio warnings.
-pub const MIN_AUDIO_DURATION_MS: u64 = 200;
+const MIN_AUDIO_DURATION_MS: u64 = 200;
 
-/// Peak sample magnitude threshold considered digital clipping.
-pub const CLIPPING_PEAK_THRESHOLD: f32 = 0.99;
+const CLIPPING_PEAK_THRESHOLD: f32 = 0.99;
 
-/// Minimum count of samples at or above [`CLIPPING_PEAK_THRESHOLD`] to flag clipping.
-pub const MIN_CLIPPED_SAMPLES: usize = 4;
+const MIN_CLIPPED_SAMPLES: usize = 4;
 
 /// Safely resolves an Anki media filename within `media_dir`, rejecting empty or traversal paths.
 pub fn resolve_media_path(media_dir: &Path, filename: &str) -> Option<PathBuf> {
@@ -34,8 +31,7 @@ pub fn resolve_media_path(media_dir: &Path, filename: &str) -> Option<PathBuf> {
     Some(media_dir.join(candidate))
 }
 
-/// Validates a single reference audio clip for missing files, ultra-short duration, clipping, and decode errors.
-pub fn validate_audio_clip(media_dir: &Path, filename: &str) -> Vec<AudioQualityIssue> {
+fn validate_audio_clip(media_dir: &Path, filename: &str) -> Vec<AudioQualityIssue> {
     let Some(path) = resolve_media_path(media_dir, filename) else {
         return vec![AudioQualityIssue::MissingFile];
     };

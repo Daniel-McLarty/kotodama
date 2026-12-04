@@ -89,13 +89,11 @@ pub fn clean_anki_field_text(raw_field: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Returns `true` when `text` contains any CJK kanji character (including iteration mark `々`).
-pub fn contains_kanji(text: &str) -> bool {
+pub(crate) fn contains_kanji(text: &str) -> bool {
     text.chars().any(is_kanji_char)
 }
 
-/// Extracts a clean kana reading from an Anki field that may contain `<ruby>` tags, `[furigana]`, or `（ふりがな）`.
-pub fn extract_kana_reading_from_anki_text(raw: &str) -> String {
+pub(crate) fn extract_kana_reading_from_anki_text(raw: &str) -> String {
     let without_sound = strip_sound_tags(raw);
     let with_breaks = replace_html_line_breaks(&without_sound);
     let with_ruby = strip_ruby_tags_keeping_rt(&with_breaks);
@@ -364,8 +362,7 @@ pub fn build_anki_card(note: &AnkiRawNote, mapping: &FieldMapping) -> AnkiCard {
     }
 }
 
-/// Inspects a local `collection.anki2` database via a safe temporary copy.
-pub fn inspect_local_collection(
+pub(crate) fn inspect_local_collection(
     collection_path: &Path,
     media_dir: &Path,
 ) -> Result<AnkiCollectionSummary> {
@@ -374,8 +371,8 @@ pub fn inspect_local_collection(
     let note_types = load_sqlite_note_types(&conn)?;
 
     let deck_names_by_id: HashMap<i64, String> = raw_decks.iter().cloned().collect();
-    let mut learned_notes_by_deck: HashMap<String, HashSet<i64>> = HashMap::new();
-    let mut total_cards_by_deck: HashMap<String, usize> = HashMap::new();
+    let mut learned_notes_by_deck: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut total_cards_by_deck: HashMap<i64, usize> = HashMap::new();
 
     let mut stmt = conn
         .prepare("SELECT did, nid, queue FROM cards")
@@ -392,12 +389,12 @@ pub fn inspect_local_collection(
 
     for row in rows {
         let (did, nid, queue) = row.context("Failed to read card row from Anki database")?;
-        if let Some(deck_name) = deck_names_by_id.get(&did) {
-            let total = total_cards_by_deck.entry(deck_name.clone()).or_insert(0);
+        if deck_names_by_id.contains_key(&did) {
+            let total = total_cards_by_deck.entry(did).or_insert(0);
             *total = total.saturating_add(1);
             if queue == AnkiCard::LEARNED_QUEUE {
                 learned_notes_by_deck
-                    .entry(deck_name.clone())
+                    .entry(did)
                     .or_default()
                     .insert(nid);
             }
@@ -410,13 +407,17 @@ pub fn inspect_local_collection(
             let mut learned_nids = HashSet::new();
             let mut total_card_count = 0_usize;
 
-            for (candidate_name, count) in &total_cards_by_deck {
-                if deck_matches_or_is_subdeck(candidate_name, &name) {
+            for (&candidate_id, count) in &total_cards_by_deck {
+                if let Some(candidate_name) = deck_names_by_id.get(&candidate_id)
+                    && deck_matches_or_is_subdeck(candidate_name, &name)
+                {
                     total_card_count = total_card_count.saturating_add(*count);
                 }
             }
-            for (candidate_name, nids) in &learned_notes_by_deck {
-                if deck_matches_or_is_subdeck(candidate_name, &name) {
+            for (&candidate_id, nids) in &learned_notes_by_deck {
+                if let Some(candidate_name) = deck_names_by_id.get(&candidate_id)
+                    && deck_matches_or_is_subdeck(candidate_name, &name)
+                {
                     learned_nids.extend(nids.iter().copied());
                 }
             }
@@ -446,8 +447,7 @@ pub fn inspect_local_collection(
     })
 }
 
-/// Loads graduated (`queue = 2`) raw notes for `deck_name` from a local `collection.anki2` copy.
-pub fn load_local_learned_notes(
+fn load_local_learned_notes(
     collection_path: &Path,
     deck_name: &str,
     limit: Option<usize>,
@@ -525,68 +525,39 @@ pub fn load_local_learned_notes(
     Ok(notes)
 }
 
-/// Imports graduated (`queue = 2`) [`AnkiCard`] items from a local `collection.anki2` file.
-pub fn import_local_learned_cards(
-    collection_path: &Path,
-    deck_name: &str,
-    mapping: &FieldMapping,
-) -> Result<Vec<AnkiCard>> {
-    mapping.validate()?;
-    let notes = load_local_learned_notes(collection_path, deck_name, None)?;
-    Ok(notes
-        .iter()
-        .map(|note| build_anki_card(note, mapping))
-        .collect())
+fn connect_ankiconnect(endpoint_url: &str) -> Result<(String, ureq::Agent)> {
+    let normalized_url = normalize_endpoint_url(endpoint_url)?;
+    let agent = build_ankiconnect_agent();
+    let version: u8 = post_ankiconnect(&agent, &normalized_url, "version", Value::Null)
+        .context("Could not reach AnkiConnect; verify Anki is open with AnkiConnect installed")?;
+    if version < ANKICONNECT_API_VERSION {
+        bail!("AnkiConnect API version {version} is too old (version 6 or newer is required)");
+    }
+    Ok((normalized_url, agent))
+}
+
+fn query_ankiconnect_media_dir(agent: &ureq::Agent, normalized_url: &str) -> Option<PathBuf> {
+    post_ankiconnect::<Value, String>(agent, normalized_url, "getMediaDirPath", Value::Null)
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Fetches Anki's `collection.media` directory path from a running AnkiConnect endpoint.
 pub fn fetch_ankiconnect_media_dir(endpoint_url: &str) -> Result<Option<PathBuf>> {
-    let normalized_url = normalize_endpoint_url(endpoint_url)?;
-    let agent = build_ankiconnect_agent();
-    let version: u8 = post_ankiconnect(&agent, &normalized_url, "version", Value::Null)
-        .context("Could not reach AnkiConnect; verify Anki is open with AnkiConnect installed")?;
-    if version < ANKICONNECT_API_VERSION {
-        bail!("AnkiConnect API version {version} is too old (version 6 or newer is required)");
-    }
-    let media_dir = post_ankiconnect::<Value, String>(
-        &agent,
-        &normalized_url,
-        "getMediaDirPath",
-        Value::Null,
-    )
-    .ok()
-    .map(|raw| raw.trim().to_string())
-    .filter(|raw| !raw.is_empty())
-    .map(PathBuf::from);
-    Ok(media_dir)
+    let (normalized_url, agent) = connect_ankiconnect(endpoint_url)?;
+    Ok(query_ankiconnect_media_dir(&agent, &normalized_url))
 }
 
-/// Inspects a running AnkiConnect HTTP endpoint and discovers decks and media folder location.
-pub fn inspect_ankiconnect(endpoint_url: &str) -> Result<(AnkiCollectionSummary, Option<PathBuf>)> {
-    let normalized_url = normalize_endpoint_url(endpoint_url)?;
-    let agent = build_ankiconnect_agent();
-
-    let version: u8 = post_ankiconnect(&agent, &normalized_url, "version", Value::Null)
-        .context("Could not reach AnkiConnect; verify Anki is open with AnkiConnect installed")?;
-    if version < ANKICONNECT_API_VERSION {
-        bail!("AnkiConnect API version {version} is too old (version 6 or newer is required)");
-    }
+fn inspect_ankiconnect(endpoint_url: &str) -> Result<(AnkiCollectionSummary, Option<PathBuf>)> {
+    let (normalized_url, agent) = connect_ankiconnect(endpoint_url)?;
 
     let deck_map: BTreeMap<String, i64> =
         post_ankiconnect(&agent, &normalized_url, "deckNamesAndIds", Value::Null)
             .context("Failed to fetch deck list from AnkiConnect")?;
 
-    let media_dir = post_ankiconnect::<Value, String>(
-        &agent,
-        &normalized_url,
-        "getMediaDirPath",
-        Value::Null,
-    )
-    .ok()
-    .map(|raw| raw.trim().to_string())
-    .filter(|raw| !raw.is_empty())
-    .map(PathBuf::from);
-
+    let media_dir = query_ankiconnect_media_dir(&agent, &normalized_url);
     let note_types = fetch_ankiconnect_note_types(&agent, &normalized_url).unwrap_or_default();
 
     let mut decks: Vec<AnkiDeckSummary> = deck_map
@@ -613,8 +584,7 @@ pub fn inspect_ankiconnect(endpoint_url: &str) -> Result<(AnkiCollectionSummary,
     ))
 }
 
-/// Loads graduated (`queue = 2`) raw notes for `deck_name` from AnkiConnect.
-pub fn load_ankiconnect_learned_notes(
+fn load_ankiconnect_learned_notes(
     endpoint_url: &str,
     deck_name: &str,
     limit: Option<usize>,
@@ -636,7 +606,7 @@ pub fn load_ankiconnect_learned_notes(
     let mut seen_notes = HashSet::new();
 
     for chunk in card_ids.chunks(ANKICONNECT_BATCH_SIZE) {
-        let info_values: Vec<Value> = post_ankiconnect(
+        let info_items: Vec<AnkiConnectCardInfo> = post_ankiconnect(
             &agent,
             &normalized_url,
             "cardsInfo",
@@ -644,8 +614,7 @@ pub fn load_ankiconnect_learned_notes(
         )
         .context("Failed to fetch card details from AnkiConnect")?;
 
-        let parsed = parse_ankiconnect_cards_info(&info_values)?;
-        for note in parsed {
+        for note in build_ankiconnect_notes(info_items) {
             if note.anki_queue != AnkiCard::LEARNED_QUEUE || !seen_notes.insert(note.note_id) {
                 continue;
             }
@@ -657,20 +626,6 @@ pub fn load_ankiconnect_learned_notes(
     }
 
     Ok(notes)
-}
-
-/// Imports graduated (`queue = 2`) [`AnkiCard`] items from AnkiConnect.
-pub fn import_ankiconnect_learned_cards(
-    endpoint_url: &str,
-    deck_name: &str,
-    mapping: &FieldMapping,
-) -> Result<Vec<AnkiCard>> {
-    mapping.validate()?;
-    let notes = load_ankiconnect_learned_notes(endpoint_url, deck_name, None)?;
-    Ok(notes
-        .iter()
-        .map(|note| build_anki_card(note, mapping))
-        .collect())
 }
 
 /// Inspects either a local SQLite collection or an AnkiConnect server.
@@ -709,14 +664,12 @@ pub fn import_learned_cards(
     deck_name: &str,
     mapping: &FieldMapping,
 ) -> Result<Vec<AnkiCard>> {
-    match source {
-        DeckSource::LocalCollection {
-            collection_path, ..
-        } => import_local_learned_cards(collection_path, deck_name, mapping),
-        DeckSource::AnkiConnect { endpoint_url, .. } => {
-            import_ankiconnect_learned_cards(endpoint_url, deck_name, mapping)
-        }
-    }
+    mapping.validate()?;
+    let notes = load_learned_notes(source, deck_name, None)?;
+    Ok(notes
+        .iter()
+        .map(|note| build_anki_card(note, mapping))
+        .collect())
 }
 
 fn open_temp_collection(collection_path: &Path) -> Result<(TempDir, Connection)> {
@@ -1040,12 +993,9 @@ fn fetch_ankiconnect_note_types(
     Ok(note_types)
 }
 
-fn parse_ankiconnect_cards_info(values: &[Value]) -> Result<Vec<AnkiRawNote>> {
-    let mut notes = Vec::with_capacity(values.len());
-    for value in values {
-        let info: AnkiConnectCardInfo = serde_json::from_value(value.clone())
-            .context("Failed to parse card item from AnkiConnect cardsInfo response")?;
-
+fn build_ankiconnect_notes(items: Vec<AnkiConnectCardInfo>) -> Vec<AnkiRawNote> {
+    let mut notes = Vec::with_capacity(items.len());
+    for info in items {
         let mut ordered_fields: Vec<(usize, String, String)> = info
             .fields
             .into_iter()
@@ -1072,7 +1022,7 @@ fn parse_ankiconnect_cards_info(values: &[Value]) -> Result<Vec<AnkiRawNote>> {
             fields,
         });
     }
-    Ok(notes)
+    notes
 }
 
 fn strip_sound_tags(input: &str) -> String {
@@ -1518,7 +1468,11 @@ mod tests {
             Some("SentenceAudio")
         );
 
-        let cards = import_local_learned_cards(&db_path, "Core 2k", &mapping)?;
+        let source = DeckSource::LocalCollection {
+            collection_path: db_path.clone(),
+            media_dir: media_dir.clone(),
+        };
+        let cards = import_learned_cards(&source, "Core 2k", &mapping)?;
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].word, "靴");
         assert_eq!(cards[0].kana, "くつ");
@@ -1567,7 +1521,7 @@ mod tests {
 
     #[test]
     fn ankiconnect_cards_info_parser_maps_ordered_fields() -> Result<()> {
-        let payload = vec![serde_json::json!({
+        let payload = serde_json::json!([{
             "cardId": 77,
             "note": 88,
             "deckName": "Immersion",
@@ -1578,9 +1532,10 @@ mod tests {
                 "Expression": { "value": "水", "order": 0 },
                 "Reading": { "value": "みず", "order": 1 }
             }
-        })];
+        }]);
 
-        let parsed = parse_ankiconnect_cards_info(&payload)?;
+        let info_items: Vec<AnkiConnectCardInfo> = serde_json::from_value(payload)?;
+        let parsed = build_ankiconnect_notes(info_items);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].card_id, 77);
         assert_eq!(parsed[0].note_id, 88);

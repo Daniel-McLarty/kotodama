@@ -9,16 +9,10 @@ use chrono::SecondsFormat;
 use crate::models::{
     CsvExportReport, ExportBundle, KanaStats, PitchErrorLogEntry, ReviewLogEntry,
 };
-use crate::storage::db::KotodamaDb;
+use crate::storage::{db::KotodamaDb, ensure_parent_dir, save_json_pretty};
 
-/// Writes a serialized [`ExportBundle`] snapshot as pretty-printed JSON to `path`.
-pub fn export_bundle_to_json(bundle: &ExportBundle, path: &Path) -> Result<()> {
-    ensure_parent_dir(path, "JSON export")?;
-    let serialized = serde_json::to_string_pretty(bundle)
-        .context("Failed to serialize Kotodama export bundle to JSON")?;
-    fs::write(path, serialized)
-        .with_context(|| format!("Failed to write JSON export file at {}", path.display()))?;
-    Ok(())
+fn export_bundle_to_json(bundle: &ExportBundle, path: &Path) -> Result<()> {
+    save_json_pretty(path, bundle, "export bundle")
 }
 
 /// Builds a full snapshot from `db` and exports it as pretty-printed JSON to `path`.
@@ -28,15 +22,8 @@ pub fn export_db_to_json(db: &KotodamaDb, path: &Path) -> Result<ExportBundle> {
     Ok(bundle)
 }
 
-/// Writes review session history rows to a UTF-8 CSV file at `path`, returning row count.
-pub fn export_review_history_csv(reviews: &[ReviewLogEntry], path: &Path) -> Result<usize> {
-    ensure_parent_dir(path, "review history CSV")?;
-    let mut writer = csv::Writer::from_path(path).with_context(|| {
-        format!(
-            "Failed to create review history CSV file at {}",
-            path.display()
-        )
-    })?;
+fn export_review_history_csv(reviews: &[ReviewLogEntry], path: &Path) -> Result<usize> {
+    let mut writer = open_csv_writer(path, "review history CSV")?;
 
     writer
         .write_record([
@@ -106,15 +93,8 @@ pub fn export_review_history_csv(reviews: &[ReviewLogEntry], path: &Path) -> Res
     Ok(reviews.len())
 }
 
-/// Writes per-kana clarity and confusion pairs to a UTF-8 CSV file at `path`, returning row count.
-pub fn export_kana_confusion_csv(kana_stats: &[KanaStats], path: &Path) -> Result<usize> {
-    ensure_parent_dir(path, "kana confusion CSV")?;
-    let mut writer = csv::Writer::from_path(path).with_context(|| {
-        format!(
-            "Failed to create kana confusion CSV file at {}",
-            path.display()
-        )
-    })?;
+fn export_kana_confusion_csv(kana_stats: &[KanaStats], path: &Path) -> Result<usize> {
+    let mut writer = open_csv_writer(path, "kana confusion CSV")?;
 
     writer
         .write_record([
@@ -177,15 +157,8 @@ pub fn export_kana_confusion_csv(kana_stats: &[KanaStats], path: &Path) -> Resul
     Ok(rows_written)
 }
 
-/// Writes pitch accent error log rows to a UTF-8 CSV file at `path`, returning row count.
-pub fn export_pitch_errors_csv(pitch_logs: &[PitchErrorLogEntry], path: &Path) -> Result<usize> {
-    ensure_parent_dir(path, "pitch errors CSV")?;
-    let mut writer = csv::Writer::from_path(path).with_context(|| {
-        format!(
-            "Failed to create pitch errors CSV file at {}",
-            path.display()
-        )
-    })?;
+fn export_pitch_errors_csv(pitch_logs: &[PitchErrorLogEntry], path: &Path) -> Result<usize> {
+    let mut writer = open_csv_writer(path, "pitch errors CSV")?;
 
     writer
         .write_record([
@@ -256,18 +229,10 @@ pub fn export_db_to_csv_directory(db: &KotodamaDb, output_dir: &Path) -> Result<
     })
 }
 
-fn ensure_parent_dir(path: &Path, label: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create parent directory for {label} at {}",
-                parent.display()
-            )
-        })?;
-    }
-    Ok(())
+fn open_csv_writer(path: &Path, label: &str) -> Result<csv::Writer<fs::File>> {
+    ensure_parent_dir(path, label)?;
+    csv::Writer::from_path(path)
+        .with_context(|| format!("Failed to create {label} file at {}", path.display()))
 }
 
 #[cfg(test)]

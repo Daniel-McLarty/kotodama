@@ -26,20 +26,13 @@ pub fn default_deck_config_path() -> Result<PathBuf> {
 }
 
 /// Resolves the platform-specific SQLite database path for Kotodama's local FSRS and analytics store.
-#[allow(dead_code)]
 pub fn default_database_path() -> Result<PathBuf> {
-    let data_root = dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .context("Could not determine the system data directory for Kotodama database")?;
-    Ok(data_root.join("kotodama").join("kotodama.db"))
+    Ok(kotodama_data_dir("database")?.join("kotodama.db"))
 }
 
 /// Resolves the platform-specific directory used to cache local ONNX phoneme models.
 pub fn default_models_dir() -> Result<PathBuf> {
-    let data_root = dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .context("Could not determine the system data directory for Kotodama models")?;
-    Ok(data_root.join("kotodama").join("models"))
+    Ok(kotodama_data_dir("models")?.join("models"))
 }
 
 /// Loads persisted [`AppSettings`] from `path`, returning defaults when no file exists yet.
@@ -60,6 +53,26 @@ pub fn load_deck_workspace(path: &Path) -> Result<DeckWorkspaceConfig> {
 /// Persists [`DeckWorkspaceConfig`] as pretty-printed JSON at `path`, creating parent directories as needed.
 pub fn save_deck_workspace(path: &Path, workspace: &DeckWorkspaceConfig) -> Result<()> {
     save_json_pretty(path, workspace, "deck workspace")
+}
+
+fn kotodama_data_dir(purpose: &str) -> Result<PathBuf> {
+    let data_root = dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .with_context(|| {
+            format!("Could not determine the system data directory for Kotodama {purpose}")
+        })?;
+    Ok(data_root.join("kotodama"))
+}
+
+pub(crate) fn ensure_parent_dir(path: &Path, label: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create {label} directory at {}", parent.display())
+        })?;
+    }
+    Ok(())
 }
 
 fn kotodama_config_dir(purpose: &str) -> Result<PathBuf> {
@@ -88,17 +101,8 @@ fn load_json_or_default<T: Default + DeserializeOwned>(path: &Path, label: &str)
     })
 }
 
-fn save_json_pretty<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create {label} directory at {}",
-                parent.display()
-            )
-        })?;
-    }
+pub(crate) fn save_json_pretty<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
+    ensure_parent_dir(path, label)?;
 
     let serialized = serde_json::to_string_pretty(value)
         .with_context(|| format!("Failed to serialize Kotodama {label} to JSON"))?;
