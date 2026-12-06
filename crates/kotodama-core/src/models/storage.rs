@@ -6,7 +6,8 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::scoring::{FsrsRating, KanaStats, PracticeMode};
+use super::anki::FieldMapping;
+use super::scoring::{FsrsRating, KanaStats, MoraAttempt, PracticeMode};
 
 /// Independent FSRS scheduling state stored locally per Anki card ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +254,12 @@ impl DailyStreak {
 pub struct ReviewLogEntry {
     /// SQLite row identifier (`None` before insertion).
     pub id: Option<i64>,
+    /// Client-generated UUID identifying this review event across synced devices.
+    #[serde(default)]
+    pub event_id: Option<String>,
+    /// Persistent UUID of the device that recorded this review.
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// Associated Anki card ID.
     pub card_id: i64,
     /// Name of the Anki deck containing this card.
@@ -288,6 +295,12 @@ pub struct ReviewLogEntry {
 pub struct PitchErrorLogEntry {
     /// Identifier of the parent [`ReviewLogEntry`].
     pub review_id: i64,
+    /// Client-generated UUID of the parent [`ReviewLogEntry`].
+    #[serde(default)]
+    pub event_id: Option<String>,
+    /// Persistent UUID of the device that recorded the parent review.
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// Associated Anki card ID.
     pub card_id: i64,
     /// Name of the Anki deck containing this card.
@@ -416,6 +429,80 @@ impl CardPitchSummary {
     }
 }
 
+/// Bundle combining an append-only review log entry and its associated mora attempts for sync.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncReviewEvent {
+    /// Parent review log record carrying a client-generated `event_id` and `device_id`.
+    pub review: ReviewLogEntry,
+    /// Child mora attempts belonging to `review`.
+    pub mora_attempts: Vec<MoraAttempt>,
+}
+
+/// Summary report returned after idempotently merging remote review events into SQLite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewMergeReport {
+    /// Number of new review log events inserted.
+    pub inserted_reviews: usize,
+    /// Number of incoming review events skipped because their `event_id` was already present.
+    pub duplicate_reviews_skipped: usize,
+    /// Number of new mora attempt events inserted.
+    pub inserted_mora_attempts: usize,
+    /// Number of incoming mora attempts skipped because their `event_id` was already present.
+    pub duplicate_attempts_skipped: usize,
+    /// Number of distinct Anki cards whose FSRS states were deterministically replayed.
+    pub replayed_cards: usize,
+}
+
+/// Last-Write-Wins (LWW) sync record for a per-deck card exclusion or tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LwwExclusionRecord {
+    /// Owning Anki deck name.
+    pub deck_name: String,
+    /// Excluded (or restored when `deleted` is `true`) Anki card ID.
+    pub card_id: i64,
+    /// Cached display label for the excluded card.
+    pub display_label: String,
+    /// Millisecond Unix timestamp of the last local modification.
+    pub updated_at_ms: i64,
+    /// Tombstone flag (`true` means the card exclusion was removed/restored).
+    pub deleted: bool,
+}
+
+/// Last-Write-Wins (LWW) sync record for a per-deck field mapping or tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LwwFieldMappingRecord {
+    /// Owning Anki deck name.
+    pub deck_name: String,
+    /// Mapped Anki note fields for `deck_name`.
+    pub field_mapping: FieldMapping,
+    /// Millisecond Unix timestamp of the last local modification.
+    pub updated_at_ms: i64,
+    /// Tombstone flag (`true` means the saved mapping was deleted).
+    pub deleted: bool,
+}
+
+/// Last-Write-Wins (LWW) sync record for a persisted key-value application setting or tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LwwSettingRecord {
+    /// Unique setting key identifier.
+    pub setting_key: String,
+    /// JSON-serialized setting payload.
+    pub value_json: String,
+    /// Millisecond Unix timestamp of the last local modification.
+    pub updated_at_ms: i64,
+    /// Tombstone flag (`true` means the setting entry was deleted).
+    pub deleted: bool,
+}
+
+/// Summary of an LWW table merge operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LwwMergeOutcome {
+    /// Number of incoming records applied because they were new or newer.
+    pub applied: usize,
+    /// Number of incoming records ignored because local state was newer or equal.
+    pub skipped_stale: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +602,8 @@ mod tests {
             streak: DailyStreak::default(),
             review_history: vec![ReviewLogEntry {
                 id: Some(1),
+                event_id: None,
+                device_id: None,
                 card_id: 42,
                 deck_name: "Core 2k".to_string(),
                 word: "靴".to_string(),
@@ -533,6 +622,8 @@ mod tests {
             kana_stats: vec![KanaStats::new("つ")],
             pitch_error_logs: vec![PitchErrorLogEntry {
                 review_id: 1,
+                event_id: None,
+                device_id: None,
                 card_id: 42,
                 deck_name: "Core 2k".to_string(),
                 word: "靴".to_string(),

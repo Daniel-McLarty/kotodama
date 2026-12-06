@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod migrations;
+mod sync;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use uuid::Uuid;
 
 use crate::models::{
     AnkiCard, AudioQualityIssue, CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak,
@@ -14,132 +18,9 @@ use crate::models::{
     MoraAttempt, PitchErrorLogEntry, PracticeMode, ReviewLogEntry,
 };
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS daily_streak (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    current_streak_days INTEGER NOT NULL DEFAULT 0,
-    longest_streak_days INTEGER NOT NULL DEFAULT 0,
-    total_sessions INTEGER NOT NULL DEFAULT 0,
-    cards_practiced_today INTEGER NOT NULL DEFAULT 0,
-    minutes_practiced_today INTEGER NOT NULL DEFAULT 0,
-    last_practice_date TEXT,
-    daily_goal_kind TEXT NOT NULL DEFAULT 'Cards',
-    daily_goal_value INTEGER NOT NULL DEFAULT 10
-);
-
-INSERT OR IGNORE INTO daily_streak (
-    id,
-    current_streak_days,
-    longest_streak_days,
-    total_sessions,
-    cards_practiced_today,
-    minutes_practiced_today,
-    last_practice_date,
-    daily_goal_kind,
-    daily_goal_value
-) VALUES (1, 0, 0, 0, 0, 0, NULL, 'Cards', 10);
-
-CREATE TABLE IF NOT EXISTS fsrs_card_states (
-    card_id INTEGER PRIMARY KEY,
-    stability REAL NOT NULL,
-    stability_fast REAL NOT NULL DEFAULT 0.0,
-    difficulty REAL NOT NULL,
-    elapsed_days INTEGER NOT NULL,
-    scheduled_days INTEGER NOT NULL,
-    reps INTEGER NOT NULL,
-    lapses INTEGER NOT NULL,
-    due_at TEXT NOT NULL,
-    last_reviewed_at TEXT,
-    last_rating TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_fsrs_due_at ON fsrs_card_states (due_at);
-
-CREATE TABLE IF NOT EXISTS review_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    card_id INTEGER NOT NULL,
-    deck_name TEXT NOT NULL,
-    word TEXT NOT NULL,
-    kana TEXT NOT NULL,
-    practice_mode TEXT NOT NULL,
-    mora_accuracy_percent REAL,
-    pitch_error_percent REAL,
-    dtw_distance REAL,
-    combined_score_percent REAL NOT NULL,
-    recommended_rating TEXT NOT NULL,
-    applied_rating TEXT NOT NULL,
-    was_manual_override INTEGER NOT NULL,
-    duration_ms INTEGER NOT NULL,
-    reviewed_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_review_logs_card_id ON review_logs (card_id);
-CREATE INDEX IF NOT EXISTS idx_review_logs_reviewed_at ON review_logs (reviewed_at);
-CREATE INDEX IF NOT EXISTS idx_review_logs_deck_name ON review_logs (deck_name);
-
-CREATE TABLE IF NOT EXISTS mora_attempts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    review_id INTEGER REFERENCES review_logs(id) ON DELETE CASCADE,
-    card_id INTEGER NOT NULL,
-    expected_kana TEXT NOT NULL,
-    heard_kana TEXT,
-    is_correct INTEGER NOT NULL,
-    confidence REAL NOT NULL,
-    recorded_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_mora_attempts_expected ON mora_attempts (expected_kana);
-
-CREATE TABLE IF NOT EXISTS kana_confusion_counts (
-    expected_kana TEXT NOT NULL,
-    heard_label TEXT NOT NULL,
-    count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (expected_kana, heard_label)
-);
-
-CREATE TABLE IF NOT EXISTS deck_configs (
-    deck_name TEXT PRIMARY KEY,
-    source_json TEXT NOT NULL,
-    field_mapping_json TEXT NOT NULL,
-    last_synced_at TEXT,
-    flagged_audio_count INTEGER NOT NULL DEFAULT 0,
-    is_active INTEGER NOT NULL DEFAULT 0,
-    audio_report_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS deck_field_mappings (
-    deck_name TEXT PRIMARY KEY,
-    field_mapping_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS imported_cards (
-    deck_name TEXT NOT NULL,
-    card_id INTEGER NOT NULL,
-    note_id INTEGER NOT NULL,
-    word TEXT NOT NULL,
-    kana TEXT NOT NULL,
-    sentence TEXT,
-    sentence_kana TEXT,
-    word_audio TEXT NOT NULL,
-    sentence_audio TEXT,
-    anki_queue INTEGER NOT NULL DEFAULT 2,
-    audio_issues_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (deck_name, card_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_imported_cards_deck_name ON imported_cards (deck_name);
-
-CREATE TABLE IF NOT EXISTS excluded_cards (
-    deck_name TEXT NOT NULL,
-    card_id INTEGER NOT NULL,
-    display_label TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (deck_name, card_id)
-);
-"#;
-
 /// Local SQLite store managing independent FSRS scheduling, streaks, review history, and kana stats.
 pub struct KotodamaDb {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 impl KotodamaDb {
@@ -147,65 +28,23 @@ impl KotodamaDb {
     pub fn open(path: &Path) -> Result<Self> {
         super::ensure_parent_dir(path, "database")?;
 
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("Failed to open Kotodama database at {}", path.display()))?;
-        let db = Self { conn };
-        db.configure_and_migrate()?;
-        Ok(db)
+        migrations::configure_and_migrate(&mut conn)?;
+        Ok(Self { conn })
     }
 
     /// Opens an isolated in-memory Kotodama SQLite database with the full schema initialized.
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()
+        let mut conn = Connection::open_in_memory()
             .context("Failed to open in-memory Kotodama SQLite database")?;
-        let db = Self { conn };
-        db.configure_and_migrate()?;
-        Ok(db)
+        migrations::configure_and_migrate(&mut conn)?;
+        Ok(Self { conn })
     }
 
-    fn configure_and_migrate(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 5000;",
-            )
-            .context("Failed to configure SQLite pragmas")?;
-
-        self.conn
-            .execute_batch(SCHEMA_SQL)
-            .context("Failed to initialize Kotodama SQLite schema")?;
-
-        self.ensure_column_exists(
-            "fsrs_card_states",
-            "stability_fast",
-            "ALTER TABLE fsrs_card_states ADD COLUMN stability_fast REAL NOT NULL DEFAULT 0.0",
-        )?;
-        self.ensure_column_exists(
-            "imported_cards",
-            "sentence_kana",
-            "ALTER TABLE imported_cards ADD COLUMN sentence_kana TEXT",
-        )?;
-        Ok(())
-    }
-
-    fn ensure_column_exists(&self, table: &str, column: &str, alter_sql: &str) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .with_context(|| format!("Failed to inspect {table} columns"))?;
-        let columns = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .with_context(|| format!("Failed to read {table} column names"))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .with_context(|| format!("Failed to collect {table} column names"))?;
-
-        if !columns.iter().any(|col| col == column) {
-            self.conn
-                .execute(alter_sql, [])
-                .with_context(|| format!("Failed to add {column} column to {table}"))?;
-        }
-        Ok(())
+    /// Returns the persistent client-generated device UUID stored in `sync_meta`.
+    pub fn device_id(&self) -> Result<String> {
+        migrations::read_device_id_conn(&self.conn)
     }
 
     /// Loads the raw persisted [`DailyStreak`] row without reconciling against a calendar date.
@@ -236,49 +75,43 @@ impl KotodamaDb {
 
     /// Persists active deck configuration, saved field mappings, and excluded card IDs in SQLite.
     pub fn save_deck_workspace_metadata(&mut self, workspace: &DeckWorkspaceConfig) -> Result<()> {
+        let now_ms = now_millis();
         let tx = self
             .conn
             .transaction()
             .context("Failed to start SQLite transaction for deck workspace metadata")?;
 
-        tx.execute("UPDATE deck_configs SET is_active = 0", [])
+        let active_name = workspace
+            .active_deck
+            .as_ref()
+            .map(|deck| deck.deck_name.as_str());
+        if let Some(name) = active_name {
+            tx.execute(
+                "UPDATE deck_configs
+                 SET is_active = 0, updated_at_ms = ?1
+                 WHERE is_active = 1 AND deck_name != ?2",
+                params![now_ms, name],
+            )
+            .context("Failed to clear previous active deck flag in SQLite")?;
+        } else {
+            tx.execute(
+                "UPDATE deck_configs SET is_active = 0, updated_at_ms = ?1 WHERE is_active = 1",
+                params![now_ms],
+            )
             .context("Failed to clear active deck flag in SQLite")?;
+        }
 
         if let Some(active) = &workspace.active_deck {
             active.validate()?;
-            upsert_deck_config_tx(&tx, active, None, false)?;
-            upsert_field_mapping_tx(&tx, &active.deck_name, &active.field_mapping)?;
+            upsert_deck_config_tx(&tx, active, None, false, now_ms)?;
+            upsert_field_mapping_tx(&tx, &active.deck_name, &active.field_mapping, now_ms)?;
         }
 
         for (deck_name, mapping) in &workspace.saved_mappings {
-            upsert_field_mapping_tx(&tx, deck_name, mapping)?;
+            upsert_field_mapping_tx(&tx, deck_name, mapping, now_ms)?;
         }
 
-        tx.execute("DELETE FROM excluded_cards", [])
-            .context("Failed to refresh excluded cards table in SQLite")?;
-        {
-            let mut insert_excluded = tx
-                .prepare(
-                    "INSERT INTO excluded_cards (deck_name, card_id, display_label)
-                     VALUES (?1, ?2, ?3)",
-                )
-                .context("Failed to prepare excluded_cards insert statement")?;
-
-            for (deck_name, card_ids) in &workspace.excluded_card_ids {
-                for &card_id in card_ids {
-                    let label = workspace
-                        .excluded_card_labels
-                        .get(&card_id)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    insert_excluded
-                        .execute(params![deck_name, card_id, label])
-                        .with_context(|| {
-                            format!("Failed to persist excluded card {card_id} for deck '{deck_name}'")
-                        })?;
-                }
-            }
-        }
+        sync_excluded_cards_tombstones_tx(&tx, workspace, now_ms)?;
 
         tx.commit()
             .context("Failed to commit deck workspace metadata transaction")?;
@@ -292,7 +125,7 @@ impl KotodamaDb {
             .query_row(
                 "SELECT deck_name, source_json, field_mapping_json, last_synced_at, flagged_audio_count
                  FROM deck_configs
-                 WHERE is_active = 1
+                 WHERE is_active = 1 AND deleted = 0
                  LIMIT 1",
                 [],
                 |row| {
@@ -342,6 +175,7 @@ impl KotodamaDb {
             .prepare(
                 "SELECT deck_name, field_mapping_json
                  FROM deck_field_mappings
+                 WHERE deleted = 0
                  ORDER BY deck_name ASC",
             )
             .context("Failed to prepare deck_field_mappings query")?;
@@ -365,6 +199,7 @@ impl KotodamaDb {
             .prepare(
                 "SELECT deck_name, card_id, display_label
                  FROM excluded_cards
+                 WHERE deleted = 0
                  ORDER BY deck_name ASC, card_id ASC",
             )
             .context("Failed to prepare excluded_cards query")?;
@@ -377,7 +212,7 @@ impl KotodamaDb {
                 ))
             })
             .context("Failed to query excluded_cards")?;
-        let mut excluded_card_ids: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        let mut excluded_card_ids: BTreeMap<String, std::collections::BTreeSet<i64>> = BTreeMap::new();
         let mut excluded_card_labels: BTreeMap<i64, String> = BTreeMap::new();
         for row in excluded_rows {
             let (deck_name, card_id, display_label) =
@@ -406,7 +241,7 @@ impl KotodamaDb {
             .query_row(
                 "SELECT audio_report_json
                  FROM deck_configs
-                 WHERE is_active = 1
+                 WHERE is_active = 1 AND deleted = 0
                  LIMIT 1",
                 [],
                 |row| row.get(0),
@@ -437,6 +272,7 @@ impl KotodamaDb {
         audio_report: &DeckAudioReport,
     ) -> Result<DeckSyncReport> {
         config.validate()?;
+        let now_ms = now_millis();
 
         let tx = self
             .conn
@@ -451,7 +287,7 @@ impl KotodamaDb {
 
         let preserved_exclusions = usize::try_from(
             tx.query_row(
-                "SELECT COUNT(*) FROM excluded_cards WHERE deck_name = ?1",
+                "SELECT COUNT(*) FROM excluded_cards WHERE deck_name = ?1 AND deleted = 0",
                 params![config.deck_name],
                 |row| row.get::<_, i64>(0),
             )
@@ -480,8 +316,9 @@ impl KotodamaDb {
                 .prepare(
                     "INSERT INTO imported_cards (
                          deck_name, card_id, note_id, word, kana, sentence, sentence_kana,
-                         word_audio, sentence_audio, anki_queue, audio_issues_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         word_audio, sentence_audio, audio_sha256, sentence_audio_sha256,
+                         anki_queue, audio_issues_json, updated_at_ms, deleted
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0)
                      ON CONFLICT(deck_name, card_id) DO UPDATE SET
                          note_id = excluded.note_id,
                          word = excluded.word,
@@ -490,8 +327,12 @@ impl KotodamaDb {
                          sentence_kana = excluded.sentence_kana,
                          word_audio = excluded.word_audio,
                          sentence_audio = excluded.sentence_audio,
+                         audio_sha256 = excluded.audio_sha256,
+                         sentence_audio_sha256 = excluded.sentence_audio_sha256,
                          anki_queue = excluded.anki_queue,
-                         audio_issues_json = excluded.audio_issues_json",
+                         audio_issues_json = excluded.audio_issues_json,
+                         updated_at_ms = excluded.updated_at_ms,
+                         deleted = 0",
                 )
                 .context("Failed to prepare imported_cards upsert statement")?;
 
@@ -521,8 +362,11 @@ impl KotodamaDb {
                             card.sentence_kana.as_deref(),
                             card.word_audio,
                             card.sentence_audio.as_deref(),
+                            card.word_audio_sha256.as_deref(),
+                            card.sentence_audio_sha256.as_deref(),
                             i64::from(card.anki_queue),
                             issues_json,
+                            now_ms,
                         ])
                         .with_context(|| {
                             format!(
@@ -536,17 +380,21 @@ impl KotodamaDb {
 
         let mut removed_cards = 0_usize;
         {
-            let mut delete_card = tx
-                .prepare("DELETE FROM imported_cards WHERE deck_name = ?1 AND card_id = ?2")
-                .context("Failed to prepare imported_cards delete statement")?;
+            let mut tombstone_card = tx
+                .prepare(
+                    "UPDATE imported_cards
+                     SET deleted = 1, updated_at_ms = ?1
+                     WHERE deck_name = ?2 AND card_id = ?3 AND deleted = 0",
+                )
+                .context("Failed to prepare imported_cards tombstone statement")?;
 
             for existing_id in existing_cards.keys() {
                 if !deduplicated_incoming.contains_key(existing_id) {
-                    delete_card
-                        .execute(params![config.deck_name, existing_id])
+                    tombstone_card
+                        .execute(params![now_ms, config.deck_name, existing_id])
                         .with_context(|| {
                             format!(
-                                "Failed to remove deleted Anki card {existing_id} from deck '{}'",
+                                "Failed to tombstone removed Anki card {existing_id} from deck '{}'",
                                 config.deck_name
                             )
                         })?;
@@ -555,10 +403,13 @@ impl KotodamaDb {
             }
         }
 
-        tx.execute("UPDATE deck_configs SET is_active = 0", [])
-            .context("Failed to clear active deck flag during sync")?;
-        upsert_deck_config_tx(&tx, config, Some(audio_report), true)?;
-        upsert_field_mapping_tx(&tx, &config.deck_name, &config.field_mapping)?;
+        tx.execute(
+            "UPDATE deck_configs SET is_active = 0, updated_at_ms = ?1 WHERE is_active = 1 AND deck_name != ?2",
+            params![now_ms, config.deck_name],
+        )
+        .context("Failed to clear active deck flag during sync")?;
+        upsert_deck_config_tx(&tx, config, Some(audio_report), true, now_ms)?;
+        upsert_field_mapping_tx(&tx, &config.deck_name, &config.field_mapping, now_ms)?;
 
         tx.commit()
             .context("Failed to commit incremental deck sync transaction")?;
@@ -681,7 +532,7 @@ impl KotodamaDb {
 
     /// Lists review logs ordered chronologically from newest to oldest, optionally capped by `limit`.
     pub fn list_review_logs(&self, limit: Option<usize>) -> Result<Vec<ReviewLogEntry>> {
-        let sql = "SELECT id, card_id, deck_name, word, kana, practice_mode,
+        let sql = "SELECT id, event_id, device_id, card_id, deck_name, word, kana, practice_mode,
                           mora_accuracy_percent, pitch_error_percent, dtw_distance,
                           combined_score_percent, recommended_rating, applied_rating,
                           was_manual_override, duration_ms, reviewed_at
@@ -720,7 +571,7 @@ impl KotodamaDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, card_id, deck_name, word, kana, pitch_error_percent,
+                "SELECT id, event_id, device_id, card_id, deck_name, word, kana, pitch_error_percent,
                         COALESCE(dtw_distance, 0.0), reviewed_at
                  FROM review_logs
                  WHERE card_id = ?1 AND pitch_error_percent IS NOT NULL
@@ -750,7 +601,7 @@ impl KotodamaDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, card_id, deck_name, word, kana, pitch_error_percent,
+                "SELECT id, event_id, device_id, card_id, deck_name, word, kana, pitch_error_percent,
                         COALESCE(dtw_distance, 0.0), reviewed_at
                  FROM review_logs
                  WHERE pitch_error_percent IS NOT NULL
@@ -871,11 +722,12 @@ impl KotodamaDb {
         if attempts.is_empty() {
             return Ok(());
         }
+        let local_device_id = self.device_id()?;
         let tx = self
             .conn
             .transaction()
             .context("Failed to start SQLite transaction for mora attempts")?;
-        record_mora_attempts_tx(&tx, review_id, attempts)?;
+        record_mora_attempts_tx(&tx, review_id, None, attempts, &local_device_id)?;
         tx.commit()
             .context("Failed to commit mora attempts SQLite transaction")?;
         Ok(())
@@ -967,13 +819,20 @@ impl KotodamaDb {
         minutes_spent: u32,
         daily_goal: DailyGoal,
     ) -> Result<(i64, DailyStreak)> {
+        let local_device_id = self.device_id()?;
         let tx = self
             .conn
             .transaction()
             .context("Failed to start atomic review commit transaction")?;
 
-        let review_id = insert_review_log_conn(&tx, review)?;
-        record_mora_attempts_tx(&tx, Some(review_id), attempts)?;
+        let (review_id, review_event_id) = insert_review_log_conn(&tx, review, &local_device_id)?;
+        record_mora_attempts_tx(
+            &tx,
+            Some(review_id),
+            Some(review_event_id.as_str()),
+            attempts,
+            &local_device_id,
+        )?;
         upsert_fsrs_state_conn(&tx, next_fsrs_state)?;
 
         let mut streak = load_daily_streak_conn(&tx)?;
@@ -1024,6 +883,91 @@ impl KotodamaDb {
             fsrs_states: self.list_fsrs_states()?,
         })
     }
+}
+
+pub(super) fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn sync_excluded_cards_tombstones_tx(
+    tx: &Transaction<'_>,
+    workspace: &DeckWorkspaceConfig,
+    now_ms: i64,
+) -> Result<()> {
+    let mut existing: HashMap<(String, i64), (String, bool)> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT deck_name, card_id, display_label, deleted FROM excluded_cards")
+            .context("Failed to prepare excluded_cards tombstone diff query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            })
+            .context("Failed to query existing excluded_cards rows")?;
+        for row in rows {
+            let (deck_name, card_id, display_label, deleted) =
+                row.context("Failed to read excluded_cards row")?;
+            existing.insert((deck_name, card_id), (display_label, deleted));
+        }
+    }
+
+    let mut desired: HashSet<(String, i64)> = HashSet::new();
+    let mut upsert_stmt = tx
+        .prepare(
+            "INSERT INTO excluded_cards (deck_name, card_id, display_label, updated_at_ms, deleted)
+             VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT(deck_name, card_id) DO UPDATE SET
+                 display_label = excluded.display_label,
+                 updated_at_ms = excluded.updated_at_ms,
+                 deleted = 0",
+        )
+        .context("Failed to prepare excluded_cards upsert statement")?;
+
+    for (deck_name, card_ids) in &workspace.excluded_card_ids {
+        for &card_id in card_ids {
+            desired.insert((deck_name.clone(), card_id));
+            let label = workspace
+                .excluded_card_labels
+                .get(&card_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let needs_write = match existing.get(&(deck_name.clone(), card_id)) {
+                None => true,
+                Some((prev_label, prev_deleted)) => *prev_deleted || prev_label != label,
+            };
+            if needs_write {
+                upsert_stmt
+                    .execute(params![deck_name, card_id, label, now_ms])
+                    .with_context(|| {
+                        format!("Failed to persist excluded card {card_id} for deck '{deck_name}'")
+                    })?;
+            }
+        }
+    }
+
+    let mut tombstone_stmt = tx
+        .prepare(
+            "UPDATE excluded_cards
+             SET deleted = 1, updated_at_ms = ?1
+             WHERE deck_name = ?2 AND card_id = ?3",
+        )
+        .context("Failed to prepare excluded_cards tombstone statement")?;
+    for ((deck_name, card_id), (_, prev_deleted)) in existing {
+        if !prev_deleted && !desired.contains(&(deck_name.clone(), card_id)) {
+            tombstone_stmt
+                .execute(params![now_ms, deck_name, card_id])
+                .with_context(|| {
+                    format!("Failed to tombstone restored card {card_id} for deck '{deck_name}'")
+                })?;
+        }
+    }
+
+    Ok(())
 }
 
 fn aggregate_daily_accuracy_series(reviews: &[ReviewLogEntry]) -> Vec<DailyAccuracyPoint> {
@@ -1196,6 +1140,7 @@ fn save_daily_streak_conn(conn: &Connection, streak: &DailyStreak) -> Result<()>
     let last_date = streak
         .last_practice_date
         .map(|date| date.format("%Y-%m-%d").to_string());
+    let now_ms = now_millis();
     conn.execute(
         "UPDATE daily_streak
          SET current_streak_days = ?1,
@@ -1205,7 +1150,8 @@ fn save_daily_streak_conn(conn: &Connection, streak: &DailyStreak) -> Result<()>
              minutes_practiced_today = ?5,
              last_practice_date = ?6,
              daily_goal_kind = ?7,
-             daily_goal_value = ?8
+             daily_goal_value = ?8,
+             updated_at_ms = ?9
          WHERE id = 1",
         params![
             i64::from(streak.current_streak_days),
@@ -1216,13 +1162,14 @@ fn save_daily_streak_conn(conn: &Connection, streak: &DailyStreak) -> Result<()>
             last_date,
             streak.daily_goal.kind_str(),
             i64::from(streak.daily_goal.target_value()),
+            now_ms,
         ],
     )
     .context("Failed to update daily_streak row in SQLite")?;
     Ok(())
 }
 
-fn upsert_fsrs_state_conn(conn: &Connection, state: &FsrsCardState) -> Result<()> {
+pub(super) fn upsert_fsrs_state_conn(conn: &Connection, state: &FsrsCardState) -> Result<()> {
     let due_at = format_utc(state.due_at);
     let last_reviewed_at = state.last_reviewed_at.map(format_utc);
     let last_rating = state.last_rating.map(FsrsRating::as_db_str);
@@ -1261,15 +1208,37 @@ fn upsert_fsrs_state_conn(conn: &Connection, state: &FsrsCardState) -> Result<()
     Ok(())
 }
 
-fn insert_review_log_conn(conn: &Connection, entry: &ReviewLogEntry) -> Result<i64> {
+pub(super) fn resolve_sync_id(value: Option<&str>) -> String {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| Uuid::new_v4().to_string(), str::to_string)
+}
+
+pub(super) fn resolve_device_id(value: Option<&str>, fallback_device_id: &str) -> String {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| fallback_device_id.to_string(), str::to_string)
+}
+
+pub(super) fn insert_review_log_conn(
+    conn: &Connection,
+    entry: &ReviewLogEntry,
+    fallback_device_id: &str,
+) -> Result<(i64, String)> {
+    let event_id = resolve_sync_id(entry.event_id.as_deref());
+    let device_id = resolve_device_id(entry.device_id.as_deref(), fallback_device_id);
     conn.execute(
         "INSERT INTO review_logs (
-             card_id, deck_name, word, kana, practice_mode,
+             event_id, device_id, card_id, deck_name, word, kana, practice_mode,
              mora_accuracy_percent, pitch_error_percent, dtw_distance,
              combined_score_percent, recommended_rating, applied_rating,
              was_manual_override, duration_ms, reviewed_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
+            event_id,
+            device_id,
             entry.card_id,
             entry.deck_name,
             entry.word,
@@ -1288,13 +1257,15 @@ fn insert_review_log_conn(conn: &Connection, entry: &ReviewLogEntry) -> Result<i
     )
     .with_context(|| format!("Failed to insert review log for card {}", entry.card_id))?;
 
-    Ok(conn.last_insert_rowid())
+    Ok((conn.last_insert_rowid(), event_id))
 }
 
 fn record_mora_attempts_tx(
     tx: &Transaction<'_>,
     review_id: Option<i64>,
+    review_event_id: Option<&str>,
     attempts: &[MoraAttempt],
+    fallback_device_id: &str,
 ) -> Result<()> {
     if attempts.is_empty() {
         return Ok(());
@@ -1303,8 +1274,9 @@ fn record_mora_attempts_tx(
     let mut insert_attempt = tx
         .prepare(
             "INSERT INTO mora_attempts (
-                 review_id, card_id, expected_kana, heard_kana, is_correct, confidence, recorded_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 event_id, device_id, review_id, review_event_id, card_id,
+                 expected_kana, heard_kana, is_correct, confidence, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .context("Failed to prepare mora_attempts insert statement")?;
 
@@ -1324,10 +1296,15 @@ fn record_mora_attempts_tx(
         } else {
             attempt.heard_label()
         };
+        let event_id = resolve_sync_id(attempt.event_id.as_deref());
+        let device_id = resolve_device_id(attempt.device_id.as_deref(), fallback_device_id);
 
         insert_attempt
             .execute(params![
+                event_id,
+                device_id,
                 review_id,
+                review_event_id,
                 attempt.card_id,
                 attempt.expected_kana,
                 attempt.heard_kana.as_deref(),
@@ -1392,26 +1369,30 @@ fn row_to_fsrs_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<FsrsCar
     })())
 }
 
-fn row_to_review_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewLogEntry>> {
+pub(super) fn row_to_review_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewLogEntry>> {
     let id: i64 = row.get(0)?;
-    let card_id: i64 = row.get(1)?;
-    let deck_name: String = row.get(2)?;
-    let word: String = row.get(3)?;
-    let kana: String = row.get(4)?;
-    let mode_raw: String = row.get(5)?;
-    let mora_accuracy_percent = row.get::<_, Option<f64>>(6)?.map(|v| v as f32);
-    let pitch_error_percent = row.get::<_, Option<f64>>(7)?.map(|v| v as f32);
-    let dtw_distance = row.get::<_, Option<f64>>(8)?.map(|v| v as f32);
-    let combined_score_percent = row.get::<_, f64>(9)? as f32;
-    let recommended_raw: String = row.get(10)?;
-    let applied_raw: String = row.get(11)?;
-    let was_manual_override = row.get::<_, i64>(12)? != 0;
-    let duration_ms = u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
-    let reviewed_raw: String = row.get(14)?;
+    let event_id: Option<String> = row.get(1)?;
+    let device_id: Option<String> = row.get(2)?;
+    let card_id: i64 = row.get(3)?;
+    let deck_name: String = row.get(4)?;
+    let word: String = row.get(5)?;
+    let kana: String = row.get(6)?;
+    let mode_raw: String = row.get(7)?;
+    let mora_accuracy_percent = row.get::<_, Option<f64>>(8)?.map(|v| v as f32);
+    let pitch_error_percent = row.get::<_, Option<f64>>(9)?.map(|v| v as f32);
+    let dtw_distance = row.get::<_, Option<f64>>(10)?.map(|v| v as f32);
+    let combined_score_percent = row.get::<_, f64>(11)? as f32;
+    let recommended_raw: String = row.get(12)?;
+    let applied_raw: String = row.get(13)?;
+    let was_manual_override = row.get::<_, i64>(14)? != 0;
+    let duration_ms = u64::try_from(row.get::<_, i64>(15)?).unwrap_or(0);
+    let reviewed_raw: String = row.get(16)?;
 
     Ok((|| {
         Ok(ReviewLogEntry {
             id: Some(id),
+            event_id,
+            device_id,
             card_id,
             deck_name,
             word,
@@ -1432,17 +1413,21 @@ fn row_to_review_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ReviewL
 
 fn row_to_pitch_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PitchErrorLogEntry>> {
     let review_id: i64 = row.get(0)?;
-    let card_id: i64 = row.get(1)?;
-    let deck_name: String = row.get(2)?;
-    let word: String = row.get(3)?;
-    let kana: String = row.get(4)?;
-    let pitch_error_percent = row.get::<_, f64>(5)? as f32;
-    let dtw_distance = row.get::<_, f64>(6)? as f32;
-    let reviewed_raw: String = row.get(7)?;
+    let event_id: Option<String> = row.get(1)?;
+    let device_id: Option<String> = row.get(2)?;
+    let card_id: i64 = row.get(3)?;
+    let deck_name: String = row.get(4)?;
+    let word: String = row.get(5)?;
+    let kana: String = row.get(6)?;
+    let pitch_error_percent = row.get::<_, f64>(7)? as f32;
+    let dtw_distance = row.get::<_, f64>(8)? as f32;
+    let reviewed_raw: String = row.get(9)?;
 
     Ok((|| {
         Ok(PitchErrorLogEntry {
             review_id,
+            event_id,
+            device_id,
             card_id,
             deck_name,
             word,
@@ -1459,6 +1444,7 @@ fn upsert_deck_config_tx(
     config: &DeckConfig,
     audio_report: Option<&DeckAudioReport>,
     overwrite_audio_report: bool,
+    now_ms: i64,
 ) -> Result<()> {
     let source_json = serde_json::to_string(&config.source)
         .with_context(|| format!("Failed to serialize DeckSource for '{}'", config.deck_name))?;
@@ -1478,8 +1464,8 @@ fn upsert_deck_config_tx(
     tx.execute(
         "INSERT INTO deck_configs (
              deck_name, source_json, field_mapping_json, last_synced_at,
-             flagged_audio_count, is_active, audio_report_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
+             flagged_audio_count, is_active, audio_report_json, updated_at_ms, deleted
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, 0)
          ON CONFLICT(deck_name) DO UPDATE SET
              source_json = excluded.source_json,
              field_mapping_json = excluded.field_mapping_json,
@@ -1487,9 +1473,11 @@ fn upsert_deck_config_tx(
              flagged_audio_count = excluded.flagged_audio_count,
              is_active = 1,
              audio_report_json = CASE
-                 WHEN ?7 THEN excluded.audio_report_json
+                 WHEN ?8 THEN excluded.audio_report_json
                  ELSE deck_configs.audio_report_json
-             END",
+             END,
+             updated_at_ms = excluded.updated_at_ms,
+             deleted = 0",
         params![
             config.deck_name,
             source_json,
@@ -1497,6 +1485,7 @@ fn upsert_deck_config_tx(
             last_synced,
             i64::try_from(config.flagged_audio_count).unwrap_or(i64::MAX),
             report_json,
+            now_ms,
             i64::from(overwrite_audio_report),
         ],
     )
@@ -1508,15 +1497,18 @@ fn upsert_field_mapping_tx(
     tx: &Transaction<'_>,
     deck_name: &str,
     mapping: &FieldMapping,
+    now_ms: i64,
 ) -> Result<()> {
     let mapping_json = serde_json::to_string(mapping)
         .with_context(|| format!("Failed to serialize FieldMapping for '{deck_name}'"))?;
     tx.execute(
-        "INSERT INTO deck_field_mappings (deck_name, field_mapping_json)
-         VALUES (?1, ?2)
+        "INSERT INTO deck_field_mappings (deck_name, field_mapping_json, updated_at_ms, deleted)
+         VALUES (?1, ?2, ?3, 0)
          ON CONFLICT(deck_name) DO UPDATE SET
-             field_mapping_json = excluded.field_mapping_json",
-        params![deck_name, mapping_json],
+             field_mapping_json = excluded.field_mapping_json,
+             updated_at_ms = excluded.updated_at_ms,
+             deleted = 0",
+        params![deck_name, mapping_json, now_ms],
     )
     .with_context(|| format!("Failed to upsert deck_field_mappings row for '{deck_name}'"))?;
     Ok(())
@@ -1529,10 +1521,11 @@ fn load_imported_cards_conn(
 ) -> Result<Vec<AnkiCard>> {
     let mut stmt = conn
         .prepare(
-            "SELECT card_id, note_id, word, kana, sentence, sentence_kana, word_audio, sentence_audio,
+            "SELECT card_id, note_id, word, kana, sentence, sentence_kana,
+                    word_audio, audio_sha256, sentence_audio, sentence_audio_sha256,
                     anki_queue, audio_issues_json
              FROM imported_cards
-             WHERE deck_name = ?1
+             WHERE deck_name = ?1 AND deleted = 0
              ORDER BY card_id ASC",
         )
         .with_context(|| format!("Failed to prepare imported_cards query for '{deck_name}'"))?;
@@ -1546,9 +1539,11 @@ fn load_imported_cards_conn(
             let sentence: Option<String> = row.get(4)?;
             let sentence_kana: Option<String> = row.get(5)?;
             let word_audio: String = row.get(6)?;
-            let sentence_audio: Option<String> = row.get(7)?;
-            let anki_queue = i32::try_from(row.get::<_, i64>(8)?).unwrap_or(AnkiCard::LEARNED_QUEUE);
-            let issues_json: String = row.get(9)?;
+            let word_audio_sha256: Option<String> = row.get(7)?;
+            let sentence_audio: Option<String> = row.get(8)?;
+            let sentence_audio_sha256: Option<String> = row.get(9)?;
+            let anki_queue = i32::try_from(row.get::<_, i64>(10)?).unwrap_or(AnkiCard::LEARNED_QUEUE);
+            let issues_json: String = row.get(11)?;
             Ok((
                 card_id,
                 note_id,
@@ -1557,7 +1552,9 @@ fn load_imported_cards_conn(
                 sentence,
                 sentence_kana,
                 word_audio,
+                word_audio_sha256,
                 sentence_audio,
+                sentence_audio_sha256,
                 anki_queue,
                 issues_json,
             ))
@@ -1574,7 +1571,9 @@ fn load_imported_cards_conn(
             sentence,
             sentence_kana,
             word_audio,
+            word_audio_sha256,
             sentence_audio,
+            sentence_audio_sha256,
             anki_queue,
             issues_json,
         ) = row.context("Failed to read imported_cards row")?;
@@ -1593,7 +1592,9 @@ fn load_imported_cards_conn(
             sentence,
             sentence_kana,
             word_audio,
+            word_audio_sha256,
             sentence_audio,
+            sentence_audio_sha256,
             anki_queue,
             audio_issues,
             last_pitch_error_percent: latest_pitch.get(&card_id).copied(),
@@ -1620,16 +1621,18 @@ fn imported_card_content_changed(existing: &AnkiCard, incoming: &AnkiCard) -> bo
         || existing.sentence != incoming.sentence
         || existing.sentence_kana != incoming.sentence_kana
         || existing.word_audio != incoming.word_audio
+        || existing.word_audio_sha256 != incoming.word_audio_sha256
         || existing.sentence_audio != incoming.sentence_audio
+        || existing.sentence_audio_sha256 != incoming.sentence_audio_sha256
         || existing.anki_queue != incoming.anki_queue
         || existing.audio_issues != incoming.audio_issues
 }
 
-fn format_utc(dt: DateTime<Utc>) -> String {
+pub(super) fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-fn parse_utc(raw: &str) -> Result<DateTime<Utc>> {
+pub(super) fn parse_utc(raw: &str) -> Result<DateTime<Utc>> {
     let parsed = DateTime::parse_from_rfc3339(raw)
         .with_context(|| format!("Invalid UTC timestamp '{raw}' in SQLite"))?;
     Ok(parsed.with_timezone(&Utc))
@@ -1758,6 +1761,8 @@ mod tests {
 
         for _ in 0..82 {
             attempts.push(MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 1,
                 expected_kana: "つ".to_string(),
                 heard_kana: Some("つ".to_string()),
@@ -1773,6 +1778,8 @@ mod tests {
         ] {
             for _ in 0..count {
                 attempts.push(MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 1,
                     expected_kana: "つ".to_string(),
                     heard_kana: heard.map(str::to_string),
@@ -1803,6 +1810,8 @@ mod tests {
 
         let r1 = ReviewLogEntry {
             id: None,
+            event_id: None,
+            device_id: None,
             card_id: 101,
             deck_name: "Core 2k".to_string(),
             word: "靴".to_string(),
@@ -1833,6 +1842,8 @@ mod tests {
         };
         let attempts1 = vec![
             MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 101,
                 expected_kana: "く".to_string(),
                 heard_kana: Some("く".to_string()),
@@ -1840,6 +1851,8 @@ mod tests {
                 recorded_at: t1,
             },
             MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 101,
                 expected_kana: "つ".to_string(),
                 heard_kana: Some("す".to_string()),
@@ -1861,6 +1874,8 @@ mod tests {
 
         let r2 = ReviewLogEntry {
             id: None,
+            event_id: None,
+            device_id: None,
             card_id: 101,
             deck_name: "Core 2k".to_string(),
             word: "靴".to_string(),
@@ -1904,6 +1919,8 @@ mod tests {
         let pitch_hist = db.list_card_pitch_history(101)?;
         assert_eq!(pitch_hist.len(), 2);
         assert!((pitch_hist[0].pitch_error_percent - 10.0).abs() < 1e-5);
+        assert!(pitch_hist[0].event_id.is_some());
+        assert_eq!(pitch_hist[0].device_id, Some(db.device_id()?));
 
         let latest_pitch = db.latest_pitch_errors_by_card()?;
         assert!((latest_pitch[&101] - 10.0).abs() < 1e-5);
@@ -1942,6 +1959,8 @@ mod tests {
             (
                 ReviewLogEntry {
                     id: None,
+                    event_id: None,
+                    device_id: None,
                     card_id: 101,
                     deck_name: "Core 2k".to_string(),
                     word: "橋".to_string(),
@@ -1958,6 +1977,8 @@ mod tests {
                     reviewed_at: t1,
                 },
                 vec![MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 101,
                     expected_kana: "は".to_string(),
                     heard_kana: Some("は".to_string()),
@@ -1968,6 +1989,8 @@ mod tests {
             (
                 ReviewLogEntry {
                     id: None,
+                    event_id: None,
+                    device_id: None,
                     card_id: 101,
                     deck_name: "Core 2k".to_string(),
                     word: "橋".to_string(),
@@ -1988,6 +2011,8 @@ mod tests {
             (
                 ReviewLogEntry {
                     id: None,
+                    event_id: None,
+                    device_id: None,
                     card_id: 202,
                     deck_name: "Core 2k".to_string(),
                     word: "雨".to_string(),
@@ -2004,6 +2029,8 @@ mod tests {
                     reviewed_at: t3,
                 },
                 vec![MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 202,
                     expected_kana: "あ".to_string(),
                     heard_kana: Some("あ".to_string()),
@@ -2027,7 +2054,6 @@ mod tests {
 
         let summaries = db.list_card_pitch_summaries()?;
         assert_eq!(summaries.len(), 2);
-        // Sorted by latest pitch error descending: card 202 (26%) before card 101 (12%).
         assert_eq!(summaries[0].card_id, 202);
         assert_eq!(summaries[0].review_count, 1);
         assert_eq!(summaries[1].card_id, 101);
@@ -2082,7 +2108,9 @@ mod tests {
             sentence: Some(format!("{word}の例文")),
             sentence_kana: Some(format!("{kana}のれいぶん")),
             word_audio: format!("word_{card_id}.mp3"),
+            word_audio_sha256: None,
             sentence_audio: Some(format!("sent_{card_id}.mp3")),
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
@@ -2095,6 +2123,7 @@ mod tests {
         let db_path = dir.path().join("kotodama.db");
         let config = sample_deck_config("Core 2k");
         let mut card1 = sample_card("Core 2k", 101, "水", "みず");
+        card1.word_audio_sha256 = Some("abc123".to_string());
         let mut card2 = sample_card("Core 2k", 102, "靴", "くつ");
         card2.audio_issues = vec![AudioQualityIssue::MissingFile];
         let report = DeckAudioReport {
@@ -2171,6 +2200,8 @@ mod tests {
         };
         let review = ReviewLogEntry {
             id: None,
+            event_id: None,
+            device_id: None,
             card_id: 1,
             deck_name: "Core 2k".to_string(),
             word: "水".to_string(),
@@ -2187,6 +2218,8 @@ mod tests {
             reviewed_at: review_time,
         };
         let attempts = vec![MoraAttempt {
+            event_id: None,
+            device_id: None,
             card_id: 1,
             expected_kana: "み".to_string(),
             heard_kana: Some("み".to_string()),
@@ -2204,6 +2237,7 @@ mod tests {
 
         let mut updated_card1 = card1;
         updated_card1.word_audio = "mizu_v2.mp3".to_string();
+        updated_card1.word_audio_sha256 = Some("hash_v2".to_string());
         let new_card3 = sample_card("Core 2k", 3, "橋", "はし");
         let sync_config = DeckConfig {
             last_synced_at: Some(ts(2026, 11, 29, 8)),
@@ -2235,6 +2269,7 @@ mod tests {
         let cards_after_first_sync = db.load_imported_cards("Core 2k")?;
         assert_eq!(cards_after_first_sync.len(), 3);
         assert_eq!(cards_after_first_sync[0].word_audio, "mizu_v2.mp3");
+        assert_eq!(cards_after_first_sync[0].word_audio_sha256.as_deref(), Some("hash_v2"));
         assert_eq!(cards_after_first_sync[0].last_pitch_error_percent, Some(9.5));
 
         let second_sync = db.sync_imported_deck(
@@ -2245,6 +2280,70 @@ mod tests {
         assert_eq!(second_sync.removed_cards, 1);
         assert_eq!(second_sync.total_cards, 2);
         assert_eq!(db.get_fsrs_state(1)?, Some(fsrs_state));
+        Ok(())
+    }
+
+    #[test]
+    fn audio_sha256_changes_trigger_card_update_even_with_same_filename() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let config = sample_deck_config("Core 2k");
+        let mut card = sample_card("Core 2k", 1, "水", "みず");
+        card.word_audio_sha256 = Some("sha_old".to_string());
+        db.sync_imported_deck(&config, &[card.clone()], &DeckAudioReport::default())?;
+
+        let no_change = db.sync_imported_deck(&config, &[card.clone()], &DeckAudioReport::default())?;
+        assert_eq!(no_change.updated_cards, 0);
+
+        card.word_audio_sha256 = Some("sha_new".to_string());
+        let hash_changed = db.sync_imported_deck(&config, &[card], &DeckAudioReport::default())?;
+        assert_eq!(hash_changed.updated_cards, 1);
+        let reloaded = db.load_imported_cards("Core 2k")?;
+        assert_eq!(reloaded[0].word_audio_sha256.as_deref(), Some("sha_new"));
+        Ok(())
+    }
+
+    #[test]
+    fn tombstones_soft_delete_and_revive_imported_and_excluded_cards() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let config = sample_deck_config("Core 2k");
+        let card1 = sample_card("Core 2k", 1, "水", "みず");
+        let card2 = sample_card("Core 2k", 2, "靴", "くつ");
+        db.sync_imported_deck(&config, &[card1.clone(), card2.clone()], &DeckAudioReport::default())?;
+
+        let mut workspace = db.load_deck_workspace_metadata()?;
+        workspace.exclude_card("Core 2k", 2, Some("靴 (くつ)".to_string()));
+        db.save_deck_workspace_metadata(&workspace)?;
+
+        // Restoring card 2 creates a deleted=1 tombstone instead of hard deleting the row.
+        workspace.restore_card("Core 2k", 2);
+        db.save_deck_workspace_metadata(&workspace)?;
+        assert!(!db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 2));
+        let deleted_excl_flag: i64 = db.conn.query_row(
+            "SELECT deleted FROM excluded_cards WHERE deck_name = 'Core 2k' AND card_id = 2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(deleted_excl_flag, 1);
+
+        // Re-excluding card 2 revives the tombstone cleanly.
+        workspace.exclude_card("Core 2k", 2, Some("靴 (くつ)".to_string()));
+        db.save_deck_workspace_metadata(&workspace)?;
+        assert!(db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 2));
+
+        // Removing card 2 from Anki sync soft-deletes it and re-adding revives it.
+        let remove_report = db.sync_imported_deck(&config, std::slice::from_ref(&card1), &DeckAudioReport::default())?;
+        assert_eq!(remove_report.removed_cards, 1);
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 1);
+        let deleted_card_flag: i64 = db.conn.query_row(
+            "SELECT deleted FROM imported_cards WHERE deck_name = 'Core 2k' AND card_id = 2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(deleted_card_flag, 1);
+
+        let revive_report = db.sync_imported_deck(&config, &[card1, card2], &DeckAudioReport::default())?;
+        assert_eq!(revive_report.added_cards, 1);
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 2);
         Ok(())
     }
 
@@ -2348,6 +2447,8 @@ mod tests {
         let now = ts(2026, 11, 29, 10);
         let review = ReviewLogEntry {
             id: None,
+            event_id: None,
+            device_id: None,
             card_id: 1,
             deck_name: "Core 2k".to_string(),
             word: "水".to_string(),
@@ -2377,6 +2478,8 @@ mod tests {
             last_rating: Some(FsrsRating::Hard),
         };
         let attempts = vec![MoraAttempt {
+            event_id: None,
+            device_id: None,
             card_id: 1,
             expected_kana: "み".to_string(),
             heard_kana: Some("に".to_string()),

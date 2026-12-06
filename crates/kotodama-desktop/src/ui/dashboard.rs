@@ -1497,6 +1497,8 @@ fn sample_kana_breakdown() -> &'static str {
         let now = Utc::now();
         for _ in 0..82 {
             stats.record_attempt(&MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 0,
                 expected_kana: "つ".to_string(),
                 heard_kana: Some("つ".to_string()),
@@ -1512,6 +1514,8 @@ fn sample_kana_breakdown() -> &'static str {
         ] {
             for _ in 0..count {
                 stats.record_attempt(&MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 0,
                     expected_kana: "つ".to_string(),
                     heard_kana: heard.map(str::to_string),
@@ -1541,6 +1545,8 @@ mod tests {
         let now = sample_time(26);
         for _ in 0..correct {
             stats.record_attempt(&MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 1,
                 expected_kana: kana.to_string(),
                 heard_kana: Some(kana.to_string()),
@@ -1551,6 +1557,8 @@ mod tests {
         if let Some((heard, count)) = mistake {
             for _ in 0..count {
                 stats.record_attempt(&MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 1,
                     expected_kana: kana.to_string(),
                     heard_kana: Some(heard.to_string()),
@@ -1637,6 +1645,8 @@ mod tests {
                 pitch_error_logs: vec![
                     PitchErrorLogEntry {
                         review_id: 10,
+                        event_id: None,
+                        device_id: None,
                         card_id: 1,
                         deck_name: "Core 2k".to_string(),
                         word: "橋".to_string(),
@@ -1647,6 +1657,8 @@ mod tests {
                     },
                     PitchErrorLogEntry {
                         review_id: 11,
+                        event_id: None,
+                        device_id: None,
                         card_id: 2,
                         deck_name: "JLPT N4".to_string(),
                         word: "雨".to_string(),

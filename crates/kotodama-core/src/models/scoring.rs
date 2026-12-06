@@ -310,6 +310,12 @@ impl PitchAnalysis {
 /// Single mora pronunciation attempt evaluated against a target kana.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoraAttempt {
+    /// Client-generated UUID identifying this attempt across synced devices.
+    #[serde(default)]
+    pub event_id: Option<String>,
+    /// Persistent UUID of the device that recorded this attempt.
+    #[serde(default)]
+    pub device_id: Option<String>,
     /// Identifier of the practiced Anki card.
     pub card_id: i64,
     /// Expected target kana/mora.
@@ -905,6 +911,8 @@ mod tests {
         let now = sample_time();
         for _ in 0..82 {
             stats.record_attempt(&MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 1,
                 expected_kana: "つ".to_string(),
                 heard_kana: Some("つ".to_string()),
@@ -920,6 +928,8 @@ mod tests {
         ] {
             for _ in 0..count {
                 stats.record_attempt(&MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 1,
                     expected_kana: "つ".to_string(),
                     heard_kana: heard.map(str::to_string),
@@ -944,6 +954,8 @@ mod tests {
         for (idx, label) in ["ざ", "た", "しゃ", "ち", "か", "は"].iter().enumerate() {
             for _ in 0..=(idx + 1) {
                 stats.record_attempt(&MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: 2,
                     expected_kana: "さ".to_string(),
                     heard_kana: Some((*label).to_string()),

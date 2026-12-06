@@ -562,6 +562,8 @@ mod tests {
         let logs = vec![
             PitchErrorLogEntry {
                 review_id: 1,
+                event_id: None,
+                device_id: None,
                 card_id: 10,
                 deck_name: "Core 2k".to_string(),
                 word: "橋".to_string(),
@@ -572,6 +574,8 @@ mod tests {
             },
             PitchErrorLogEntry {
                 review_id: 2,
+                event_id: None,
+                device_id: None,
                 card_id: 10,
                 deck_name: "Core 2k".to_string(),
                 word: "橋".to_string(),

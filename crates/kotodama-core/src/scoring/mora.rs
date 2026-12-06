@@ -654,6 +654,8 @@ fn score_ctc_logits_with_plan(
             .iter()
             .map(|plan| {
                 normalize_mora_attempt(MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id,
                     expected_kana: plan.kana.clone(),
                     heard_kana: None,
@@ -826,6 +828,8 @@ fn score_ctc_logits_with_plan(
         };
 
         let attempt = normalize_mora_attempt(MoraAttempt {
+            event_id: None,
+            device_id: None,
             card_id,
             expected_kana: plan.kana.clone(),
             heard_kana,
@@ -2733,6 +2737,8 @@ mod tests {
             for (idx, expected) in morae.iter().enumerate() {
                 let heard = self.heard_sequence.get(idx).cloned().flatten();
                 let attempt = normalize_mora_attempt(MoraAttempt {
+                    event_id: None,
+                    device_id: None,
                     card_id: request.card_id,
                     expected_kana: expected.clone(),
                     heard_kana: heard,
@@ -3042,7 +3048,9 @@ mod tests {
             sentence: Some("新しい靴を買った。".to_string()),
             sentence_kana: Some("あたらしいくつをかった。".to_string()),
             word_audio: "kutsu.mp3".to_string(),
+            word_audio_sha256: None,
             sentence_audio: Some("kutsu_ex.mp3".to_string()),
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
@@ -3209,7 +3217,9 @@ mod tests {
             sentence: Some("私は日本へ本を買いに行く。".to_string()),
             sentence_kana: Some("わたしはにほんへほんをかいにいく。".to_string()),
             word_audio: "watashi.mp3".to_string(),
+            word_audio_sha256: None,
             sentence_audio: Some("watashi_sent.mp3".to_string()),
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,

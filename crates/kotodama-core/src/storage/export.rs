@@ -255,6 +255,8 @@ mod tests {
 
         let review = ReviewLogEntry {
             id: None,
+            event_id: None,
+            device_id: None,
             card_id: 77,
             deck_name: "Core 2k".to_string(),
             word: "靴".to_string(),
@@ -285,6 +287,8 @@ mod tests {
         };
         let attempts = vec![
             MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 77,
                 expected_kana: "く".to_string(),
                 heard_kana: Some("く".to_string()),
@@ -292,6 +296,8 @@ mod tests {
                 recorded_at: now,
             },
             MoraAttempt {
+                event_id: None,
+                device_id: None,
                 card_id: 77,
                 expected_kana: "つ".to_string(),
                 heard_kana: Some("す".to_string()),

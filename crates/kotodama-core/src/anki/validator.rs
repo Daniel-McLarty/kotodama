@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::audio::decode::decode_audio_file;
 use crate::models::{AnkiCard, AudioQualityIssue, DeckAudioReport};
@@ -31,21 +36,50 @@ pub fn resolve_media_path(media_dir: &Path, filename: &str) -> Option<PathBuf> {
     Some(media_dir.join(candidate))
 }
 
-fn validate_audio_clip(media_dir: &Path, filename: &str) -> Vec<AudioQualityIssue> {
+/// Computes the lowercase hex SHA-256 digest of the file at `path`.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed to open file for SHA-256 hashing at {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let bytes_read = file.read(&mut buffer).with_context(|| {
+            format!("Failed to read file for SHA-256 hashing at {}", path.display())
+        })?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn validate_audio_clip(media_dir: &Path, filename: &str) -> (Vec<AudioQualityIssue>, Option<String>) {
     let Some(path) = resolve_media_path(media_dir, filename) else {
-        return vec![AudioQualityIssue::MissingFile];
+        return (vec![AudioQualityIssue::MissingFile], None);
     };
 
     if !path.is_file() {
-        return vec![AudioQualityIssue::MissingFile];
+        return (vec![AudioQualityIssue::MissingFile], None);
     }
+
+    let sha256 = compute_file_sha256(&path).ok();
 
     let decoded = match decode_audio_file(&path) {
         Ok(audio) => audio,
         Err(err) => {
-            return vec![AudioQualityIssue::DecodeFailed {
-                reason: format!("{err:#}"),
-            }];
+            return (
+                vec![AudioQualityIssue::DecodeFailed {
+                    reason: format!("{err:#}"),
+                }],
+                sha256,
+            );
         }
     };
 
@@ -71,10 +105,10 @@ fn validate_audio_clip(media_dir: &Path, filename: &str) -> Vec<AudioQualityIssu
         issues.push(AudioQualityIssue::ClippedAudio { peak_ratio });
     }
 
-    issues
+    (issues, sha256)
 }
 
-/// Validates a card's word and optional sentence audio clips, storing discovered issues on `card`.
+/// Validates a card's word and optional sentence audio clips, storing discovered issues and SHA-256 digests on `card`.
 pub fn validate_card_audio(card: &mut AnkiCard, media_dir: &Path) -> usize {
     let mut cache = HashMap::new();
     validate_card_audio_with_cache(card, media_dir, &mut cache)
@@ -82,7 +116,7 @@ pub fn validate_card_audio(card: &mut AnkiCard, media_dir: &Path) -> usize {
 
 /// Validates all cards in a deck against `media_dir` and returns an aggregated [`DeckAudioReport`].
 pub fn validate_deck_cards(cards: &mut [AnkiCard], media_dir: &Path) -> DeckAudioReport {
-    let mut cache: HashMap<String, Vec<AudioQualityIssue>> = HashMap::new();
+    let mut cache: HashMap<String, (Vec<AudioQualityIssue>, Option<String>)> = HashMap::new();
     let mut report = DeckAudioReport {
         total_cards: cards.len(),
         ..DeckAudioReport::default()
@@ -119,14 +153,20 @@ pub fn validate_deck_cards(cards: &mut [AnkiCard], media_dir: &Path) -> DeckAudi
 fn validate_card_audio_with_cache(
     card: &mut AnkiCard,
     media_dir: &Path,
-    cache: &mut HashMap<String, Vec<AudioQualityIssue>>,
+    cache: &mut HashMap<String, (Vec<AudioQualityIssue>, Option<String>)>,
 ) -> usize {
-    let mut issues = lookup_or_validate(media_dir, &card.word_audio, cache);
+    let (mut issues, word_sha256) = lookup_or_validate(media_dir, &card.word_audio, cache);
+    card.word_audio_sha256 = word_sha256;
     let mut clips_checked = 1_usize;
 
     if let Some(sentence_audio) = &card.sentence_audio {
         clips_checked = clips_checked.saturating_add(1);
-        issues.extend(lookup_or_validate(media_dir, sentence_audio, cache));
+        let (sentence_issues, sentence_sha256) =
+            lookup_or_validate(media_dir, sentence_audio, cache);
+        card.sentence_audio_sha256 = sentence_sha256;
+        issues.extend(sentence_issues);
+    } else {
+        card.sentence_audio_sha256 = None;
     }
 
     card.audio_issues = issues;
@@ -136,14 +176,14 @@ fn validate_card_audio_with_cache(
 fn lookup_or_validate(
     media_dir: &Path,
     filename: &str,
-    cache: &mut HashMap<String, Vec<AudioQualityIssue>>,
-) -> Vec<AudioQualityIssue> {
+    cache: &mut HashMap<String, (Vec<AudioQualityIssue>, Option<String>)>,
+) -> (Vec<AudioQualityIssue>, Option<String>) {
     if let Some(cached) = cache.get(filename) {
         return cached.clone();
     }
-    let issues = validate_audio_clip(media_dir, filename);
-    cache.insert(filename.to_string(), issues.clone());
-    issues
+    let result = validate_audio_clip(media_dir, filename);
+    cache.insert(filename.to_string(), result.clone());
+    result
 }
 
 #[cfg(test)]
@@ -197,7 +237,9 @@ mod tests {
             sentence: None,
             sentence_kana: None,
             word_audio: word_audio.to_string(),
+            word_audio_sha256: None,
             sentence_audio: sentence_audio.map(str::to_string),
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
@@ -229,33 +271,79 @@ mod tests {
         write_wav(&clipped_path, 16_000, 350, 2.0)?;
         fs::write(&corrupt_path, b"corrupt header")?;
 
-        assert!(validate_audio_clip(dir.path(), "clean.wav").is_empty());
+        assert!(validate_audio_clip(dir.path(), "clean.wav").0.is_empty());
         assert_eq!(
-            validate_audio_clip(dir.path(), "missing.wav"),
+            validate_audio_clip(dir.path(), "missing.wav").0,
             vec![AudioQualityIssue::MissingFile]
         );
         assert_eq!(
-            validate_audio_clip(dir.path(), ""),
+            validate_audio_clip(dir.path(), "").0,
             vec![AudioQualityIssue::MissingFile]
         );
 
-        let short_issues = validate_audio_clip(dir.path(), "short.wav");
+        let (short_issues, short_sha) = validate_audio_clip(dir.path(), "short.wav");
+        assert!(short_sha.is_some());
         assert!(matches!(
             short_issues.as_slice(),
             [AudioQualityIssue::TooShort { duration_ms }] if *duration_ms < MIN_AUDIO_DURATION_MS
         ));
 
-        let clipped_issues = validate_audio_clip(dir.path(), "clipped.wav");
+        let (clipped_issues, _) = validate_audio_clip(dir.path(), "clipped.wav");
         assert!(matches!(
             clipped_issues.as_slice(),
             [AudioQualityIssue::ClippedAudio { peak_ratio }] if *peak_ratio >= CLIPPING_PEAK_THRESHOLD
         ));
 
-        let corrupt_issues = validate_audio_clip(dir.path(), "corrupt.mp3");
+        let (corrupt_issues, corrupt_sha) = validate_audio_clip(dir.path(), "corrupt.mp3");
+        assert!(corrupt_sha.is_some());
         assert!(matches!(
             corrupt_issues.as_slice(),
             [AudioQualityIssue::DecodeFailed { .. }]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn compute_file_sha256_matches_known_vectors_and_validator_populates_card_hashes() -> Result<()> {
+        let dir = TempDir::new()?;
+        let empty_path = dir.path().join("empty.bin");
+        fs::write(&empty_path, b"")?;
+        assert_eq!(
+            compute_file_sha256(&empty_path)?,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let known_path = dir.path().join("known.bin");
+        fs::write(&known_path, b"kotodama")?;
+        assert_eq!(
+            compute_file_sha256(&known_path)?,
+            "0757357b825a12d8c2032e928272a4d0bfd22221355acd2c9aeff81686f812a1"
+        );
+
+        let word_wav = dir.path().join("word.wav");
+        let sent_wav = dir.path().join("sent.wav");
+        write_wav(&word_wav, 16_000, 350, 0.4)?;
+        write_wav(&sent_wav, 16_000, 500, 0.4)?;
+
+        let mut cards = vec![
+            sample_card(1, "word.wav", Some("sent.wav")),
+            sample_card(2, "missing.wav", Some("sent.wav")),
+        ];
+        validate_deck_cards(&mut cards, dir.path());
+
+        assert_eq!(
+            cards[0].word_audio_sha256,
+            Some(compute_file_sha256(&word_wav)?)
+        );
+        assert_eq!(
+            cards[0].sentence_audio_sha256,
+            Some(compute_file_sha256(&sent_wav)?)
+        );
+        assert_eq!(cards[1].word_audio_sha256, None);
+        assert_eq!(
+            cards[1].sentence_audio_sha256,
+            Some(compute_file_sha256(&sent_wav)?)
+        );
         Ok(())
     }
 

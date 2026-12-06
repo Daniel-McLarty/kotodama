@@ -479,8 +479,14 @@ pub struct AnkiCard {
     pub sentence_kana: Option<String>,
     /// Extracted audio filename for the word.
     pub word_audio: String,
+    /// SHA-256 hex digest of the validated word audio file, if computed.
+    #[serde(default)]
+    pub word_audio_sha256: Option<String>,
     /// Optional extracted audio filename for the sentence.
     pub sentence_audio: Option<String>,
+    /// SHA-256 hex digest of the validated sentence audio file, if computed.
+    #[serde(default)]
+    pub sentence_audio_sha256: Option<String>,
     /// Anki card queue state (`2` indicates a graduated review card).
     pub anki_queue: i32,
     /// Any audio quality issues discovered for this card's reference clips.
@@ -581,7 +587,9 @@ mod tests {
             sentence: None,
             sentence_kana: None,
             word_audio: "kutsu.mp3".to_string(),
+            word_audio_sha256: None,
             sentence_audio: None,
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: vec![AudioQualityIssue::TooShort { duration_ms: 140 }],
             last_pitch_error_percent: Some(12.5),
@@ -746,6 +754,8 @@ mod tests {
         }"#;
         let legacy_card: AnkiCard = serde_json::from_str(v08_card_json)?;
         assert_eq!(legacy_card.sentence_kana, None);
+        assert_eq!(legacy_card.word_audio_sha256, None);
+        assert_eq!(legacy_card.sentence_audio_sha256, None);
         Ok(())
     }
 
@@ -767,7 +777,9 @@ mod tests {
             sentence: None,
             sentence_kana: None,
             word_audio: "mizu.mp3".to_string(),
+            word_audio_sha256: None,
             sentence_audio: None,
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
@@ -781,7 +793,9 @@ mod tests {
             sentence: None,
             sentence_kana: None,
             word_audio: "missing.mp3".to_string(),
+            word_audio_sha256: None,
             sentence_audio: None,
+            sentence_audio_sha256: None,
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: vec![AudioQualityIssue::MissingFile],
             last_pitch_error_percent: None,
