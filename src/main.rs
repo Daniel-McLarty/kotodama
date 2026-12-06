@@ -367,7 +367,6 @@ mod integration_tests {
             MoraTargetResolution::Ready {
                 kana: "みず".to_string(),
                 is_sentence: false,
-                fallback_note: None,
             }
         );
         assert_eq!(
@@ -375,7 +374,6 @@ mod integration_tests {
             MoraTargetResolution::Ready {
                 kana: "みずおのむ。".to_string(),
                 is_sentence: true,
-                fallback_note: None,
             }
         );
 
@@ -402,6 +400,7 @@ mod integration_tests {
             target_kana_sequence: mizu_card.kana.clone(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: user_word,
             recorded_at: day1_ts,
         })?;
@@ -409,10 +408,8 @@ mod integration_tests {
 
         let (sent_kana, sent_is_sentence) =
             match mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
-                MoraTargetResolution::Ready {
-                    kana, is_sentence, ..
-                } => (kana, is_sentence),
-                MoraTargetResolution::MissingSentenceKana { .. } => {
+                MoraTargetResolution::Ready { kana, is_sentence } => (kana, is_sentence),
+                MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
                     anyhow::bail!("expected ready sentence kana")
                 }
             };
@@ -421,6 +418,7 @@ mod integration_tests {
             target_kana_sequence: sent_kana,
             is_sentence: sent_is_sentence,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: user_sentence,
             recorded_at: day1_ts,
         })?;

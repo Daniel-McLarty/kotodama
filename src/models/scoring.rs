@@ -596,6 +596,15 @@ pub struct MoraEquivalenceRule {
     pub allows_vowel_devoicing: bool,
 }
 
+/// Single mora or unmapped phoneme cluster derived directly from native reference audio via CTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedMoraUnit {
+    /// Kana label (e.g., `"わ"`, `"し"`) or raw phoneme fallback label (e.g., `"sh"`, `"kye"`) when no 1:1 kana exists.
+    pub label: String,
+    /// OpenJTalk CTC phoneme symbols decoded from the reference audio for this unit.
+    pub phonemes: Vec<String>,
+}
+
 /// Forced-alignment mora spans and observed dominant CTC phonemes extracted from reference audio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceMoraAlignment {
@@ -603,6 +612,9 @@ pub struct ReferenceMoraAlignment {
     pub mora_spans: Vec<MoraTimeSpan>,
     /// Dominant non-blank CTC phoneme sequence observed within each mora span of the reference audio.
     pub observed_mora_phonemes: Vec<Vec<String>>,
+    /// Full target mora/phoneme units derived directly from reference audio CTC decoding when text kana was unavailable.
+    #[serde(default)]
+    pub derived_mora_units: Option<Vec<DerivedMoraUnit>>,
 }
 
 /// Input payload passed to a pluggable mora scorer implementation.
@@ -616,6 +628,8 @@ pub struct MoraScoreRequest {
     pub is_sentence: bool,
     /// Optional dominant phoneme realizations observed in the reference audio per mora.
     pub reference_mora_phonemes: Option<Vec<Vec<String>>>,
+    /// Optional reference-derived mora/phoneme units overriding kana text segmentation when present.
+    pub target_mora_units: Option<Vec<DerivedMoraUnit>>,
     /// Trimmed mono or stereo user microphone recording.
     pub user_audio: DecodedAudio,
     /// UTC timestamp when the recording was captured.
@@ -667,12 +681,10 @@ pub enum MoraTargetResolution {
         kana: String,
         /// Whether this reading represents the example sentence rather than the base word.
         is_sentence: bool,
-        /// Optional non-blocking note when falling back from an unannotated sentence to base word kana.
-        fallback_note: Option<String>,
     },
-    /// Sentence clip is selected, but neither the sentence nor the base word has a scorable kana reading.
-    MissingSentenceKana {
-        /// Raw example sentence text that lacks a full kana reading.
+    /// Sentence clip lacks full kana/furigana text and must derive target morae from reference audio via HuBERT CTC.
+    DeriveFromReferenceAudio {
+        /// Raw example sentence text displayed alongside the derived CTC morae.
         sentence_text: String,
     },
 }

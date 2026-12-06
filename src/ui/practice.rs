@@ -1318,172 +1318,168 @@ fn render_mora_panel<'a>(
     card: &'a AnkiCard,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let resolution = resolve_card_mora_target(card, state.target_clip);
     let attempts = state
         .last_evaluation
         .as_ref()
         .and_then(|eval| eval.mora_evaluation.as_ref())
         .map(|m| m.attempts.as_slice());
+    let (morae, scope_label, info_note, has_text_target) =
+        resolve_display_morae_and_note(card, state.target_clip, attempts);
 
-    match resolution {
-        MoraTargetResolution::MissingSentenceKana { .. } => render_missing_sentence_kana_card(
-            "Mora Purity Breakdown",
-            17,
-            12,
-            18,
-            colors,
-        ),
-        MoraTargetResolution::Ready {
-            kana,
-            is_sentence,
-            fallback_note,
-        } => {
-            let morae = segment_kana_into_morae(&kana);
-            let scope_label = if is_sentence { "Sentence" } else { "Word" };
-
-            let mut content = column![
-                row![
-                    text("Mora Purity Breakdown")
-                        .size(17)
-                        .color(colors.text_primary),
-                    space().width(Length::Fill),
-                    text(
-                        if let Some(eval) =
-                            state.last_evaluation.as_ref().and_then(|e| e.mora_evaluation.as_ref())
-                        {
-                            format!(
-                                "{scope_label} · Mora Clarity: {:.0}%",
-                                eval.mora_accuracy_percent
-                            )
-                        } else {
-                            format!(
-                                "{scope_label} · {} morae · Click a mora to inspect allophone rules",
-                                morae.len()
-                            )
-                        }
+    let mut content = column![
+        row![
+            text("Mora Purity Breakdown")
+                .size(17)
+                .color(colors.text_primary),
+            space().width(Length::Fill),
+            text(
+                if let Some(eval) =
+                    state.last_evaluation.as_ref().and_then(|e| e.mora_evaluation.as_ref())
+                {
+                    format!(
+                        "{scope_label} · Mora Clarity: {:.0}%",
+                        eval.mora_accuracy_percent
                     )
-                    .size(13)
-                    .color(colors.sage),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(12);
-
-            if let Some(note) = fallback_note {
-                content = content.push(
-                    container(text(note).size(12).color(colors.text_muted))
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(theme::muted_card_style),
-                );
-            }
-
-            content = content.push(render_mora_chips_row(
-                &morae,
-                attempts,
-                state.selected_mora_index,
-                colors,
-            ));
-
-            if let Some(selected_idx) = state.selected_mora_index
-                && let Some(kana_chip) = morae.get(selected_idx)
-            {
-                let rule = mora_equivalence_rule(kana_chip);
-                let realization_text = if rule.valid_realizations.is_empty() {
-                    "Standard Japanese mora realization.".to_string()
-                } else {
-                    rule.valid_realizations
-                        .iter()
-                        .map(|r| format!("{} ({})", r.ipa, r.label))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                };
-                let devoicing_note = if rule.allows_vowel_devoicing {
-                    " · High-vowel devoicing accepted when voiceless consonant holds the mora beat."
-                } else {
-                    ""
-                };
-                let equiv_note = if rule.equivalent_kana.len() > 1 {
-                    format!(" · Equivalent: {}", rule.equivalent_kana.join(" / "))
-                } else {
-                    String::new()
-                };
-
-                content = content.push(
-                    container(
-                        column![
-                            text(format!("Mora Guide: {kana_chip}{equiv_note}"))
-                                .size(13)
-                                .color(colors.coral_text),
-                            text(format!("{realization_text}{devoicing_note}"))
-                                .size(12)
-                                .color(colors.text_muted),
-                        ]
-                        .spacing(4),
+                } else if !morae.is_empty() {
+                    format!(
+                        "{scope_label} · {} morae · Click a mora to inspect allophone rules",
+                        morae.len()
                     )
-                    .width(Length::Fill)
-                    .padding(12)
-                    .style(theme::muted_card_style),
-                );
-            }
+                } else {
+                    scope_label.to_string()
+                }
+            )
+            .size(13)
+            .color(colors.sage),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
 
-            if let Some(mora_eval) = state
-                .last_evaluation
-                .as_ref()
-                .and_then(|eval| eval.mora_evaluation.as_ref())
-                && !mora_eval.accepted_allophone_notes.is_empty()
-            {
-                content = content.push(
-                    container(
-                        text(format!(
-                            "Accepted Japanese realizations: {}",
-                            mora_eval.accepted_allophone_notes.join(" · ")
-                        ))
-                        .size(12)
-                        .color(colors.sage),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .style(theme::muted_card_style),
-                );
-            }
-
-            content = maybe_push_heard_phonemes(content, state, colors);
-
-            container(content)
+    if let Some(note) = info_note {
+        content = content.push(
+            container(text(note).size(12).color(colors.text_muted))
                 .width(Length::Fill)
-                .padding(18)
-                .style(theme::card_style)
-                .into()
-        }
+                .padding([8, 12])
+                .style(theme::muted_card_style),
+        );
     }
+
+    if !morae.is_empty() || has_text_target {
+        content = content.push(render_mora_chips_row(
+            &morae,
+            attempts,
+            state.selected_mora_index,
+            colors,
+        ));
+    }
+
+    if let Some(selected_idx) = state.selected_mora_index
+        && let Some(kana_chip) = morae.get(selected_idx)
+    {
+        let rule = mora_equivalence_rule(kana_chip);
+        let realization_text = if rule.valid_realizations.is_empty() {
+            "Standard Japanese mora realization.".to_string()
+        } else {
+            rule.valid_realizations
+                .iter()
+                .map(|r| format!("{} ({})", r.ipa, r.label))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let devoicing_note = if rule.allows_vowel_devoicing {
+            " · High-vowel devoicing accepted when voiceless consonant holds the mora beat."
+        } else {
+            ""
+        };
+        let equiv_note = if rule.equivalent_kana.len() > 1 {
+            format!(" · Equivalent: {}", rule.equivalent_kana.join(" / "))
+        } else {
+            String::new()
+        };
+
+        content = content.push(
+            container(
+                column![
+                    text(format!("Mora Guide: {kana_chip}{equiv_note}"))
+                        .size(13)
+                        .color(colors.coral_text),
+                    text(format!("{realization_text}{devoicing_note}"))
+                        .size(12)
+                        .color(colors.text_muted),
+                ]
+                .spacing(4),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .style(theme::muted_card_style),
+        );
+    }
+
+    if let Some(mora_eval) = state
+        .last_evaluation
+        .as_ref()
+        .and_then(|eval| eval.mora_evaluation.as_ref())
+        && !mora_eval.accepted_allophone_notes.is_empty()
+    {
+        content = content.push(
+            container(
+                text(format!(
+                    "Accepted Japanese realizations: {}",
+                    mora_eval.accepted_allophone_notes.join(" · ")
+                ))
+                .size(12)
+                .color(colors.sage),
+            )
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(theme::muted_card_style),
+        );
+    }
+
+    content = maybe_push_heard_phonemes(content, state, colors);
+
+    container(content)
+        .width(Length::Fill)
+        .padding(18)
+        .style(theme::card_style)
+        .into()
 }
 
-fn render_missing_sentence_kana_card<'a>(
-    title: &'a str,
-    title_size: u32,
-    spacing: u32,
-    padding: u16,
-    colors: &'static ThemeTokens,
-) -> Element<'a, Message> {
-    container(
-        column![
-            row![
-                text(title).size(title_size).color(colors.text_primary),
-                space().width(Length::Fill),
-                text("Sentence Reading Needed")
-                    .size(13)
-                    .color(colors.amber),
-            ]
-            .align_y(Alignment::Center),
-            render_missing_sentence_kana_callout(colors),
-        ]
-        .spacing(spacing),
-    )
-    .width(Length::Fill)
-    .padding(padding)
-    .style(theme::card_style)
-    .into()
+fn resolve_display_morae_and_note(
+    card: &AnkiCard,
+    clip: PracticeTargetClip,
+    attempts: Option<&[MoraAttempt]>,
+) -> (Vec<String>, &'static str, Option<&'static str>, bool) {
+    match resolve_card_mora_target(card, clip) {
+        MoraTargetResolution::Ready { kana, is_sentence } => (
+            segment_kana_into_morae(&kana),
+            if is_sentence { "Sentence" } else { "Word" },
+            None,
+            true,
+        ),
+        MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
+            if let Some(list) = attempts.filter(|a| !a.is_empty()) {
+                (
+                    list.iter().map(|a| a.expected_kana.clone()).collect(),
+                    "Sentence (Audio CTC)",
+                    Some(
+                        "Target sentence morae derived directly from native reference audio via HuBERT CTC.",
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    "Sentence (Audio CTC)",
+                    Some(
+                        "Target sentence morae will be derived from native reference audio via HuBERT CTC when you record.",
+                    ),
+                    false,
+                )
+            }
+        }
+    }
 }
 
 fn maybe_push_heard_phonemes<'a>(
@@ -1508,24 +1504,6 @@ fn maybe_push_heard_phonemes<'a>(
     } else {
         col
     }
-}
-
-fn render_missing_sentence_kana_callout<'a>(colors: &'static ThemeTokens) -> Element<'a, Message> {
-    container(
-        column![
-            text("Sentence Kana Reading Needed for Mora Scoring")
-                .size(14)
-                .color(colors.amber),
-            text("This example sentence contains kanji without furigana annotations. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch the clip pill above to Word Audio.")
-                .size(13)
-                .color(colors.text_primary),
-        ]
-        .spacing(6),
-    )
-    .width(Length::Fill)
-    .padding(14)
-    .style(theme::gigo_banner_style)
-    .into()
 }
 
 fn render_mora_chips_row<'a>(
@@ -1844,72 +1822,63 @@ fn render_shadowing_panel<'a>(
         .map(|m| m.attempts.as_slice());
 
     let pitch_view = render_pitch_panel(state, resolved_theme, colors);
-    let mora_card: Element<'_, Message> = match resolve_card_mora_target(card, state.target_clip) {
-        MoraTargetResolution::MissingSentenceKana { .. } => render_missing_sentence_kana_card(
-            "Shadowing Mora Clarity",
-            16,
-            10,
-            16,
-            colors,
-        ),
-        MoraTargetResolution::Ready {
-            kana,
-            is_sentence,
-            fallback_note,
-        } => {
-            let morae = segment_kana_into_morae(&kana);
-            let scope_label = if is_sentence { "Sentence" } else { "Word" };
-            let mut mora_col = column![
-                row![
-                    text("Shadowing Mora Clarity")
-                        .size(16)
-                        .color(colors.text_primary),
-                    space().width(Length::Fill),
-                    text(
-                        state
-                            .last_evaluation
-                            .as_ref()
-                            .and_then(|e| e.mora_evaluation.as_ref())
-                            .map_or_else(
-                                || format!("{scope_label} · {} morae", morae.len()),
-                                |m| format!(
-                                    "{scope_label} · Mora {:.0}% · 50/50 Combined",
-                                    m.mora_accuracy_percent
-                                )
-                            )
+    let (morae, scope_label, info_note, has_text_target) =
+        resolve_display_morae_and_note(card, state.target_clip, attempts);
+    let mut mora_col = column![
+        row![
+            text("Shadowing Mora Clarity")
+                .size(16)
+                .color(colors.text_primary),
+            space().width(Length::Fill),
+            text(
+                state
+                    .last_evaluation
+                    .as_ref()
+                    .and_then(|e| e.mora_evaluation.as_ref())
+                    .map_or_else(
+                        || if !morae.is_empty() {
+                            format!("{scope_label} · {} morae", morae.len())
+                        } else {
+                            scope_label.to_string()
+                        },
+                        |m| format!(
+                            "{scope_label} · Mora {:.0}% · 50/50 Combined",
+                            m.mora_accuracy_percent
+                        )
                     )
-                    .size(13)
-                    .color(colors.sage),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10);
+            )
+            .size(13)
+            .color(colors.sage),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
 
-            if let Some(note) = fallback_note {
-                mora_col = mora_col.push(
-                    container(text(note).size(12).color(colors.text_muted))
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(theme::muted_card_style),
-                );
-            }
-
-            mora_col = mora_col.push(render_mora_chips_row(
-                &morae,
-                attempts,
-                state.selected_mora_index,
-                colors,
-            ));
-
-            mora_col = maybe_push_heard_phonemes(mora_col, state, colors);
-
-            container(mora_col)
+    if let Some(note) = info_note {
+        mora_col = mora_col.push(
+            container(text(note).size(12).color(colors.text_muted))
                 .width(Length::Fill)
-                .padding(16)
-                .style(theme::card_style)
-                .into()
-        }
-    };
+                .padding([8, 12])
+                .style(theme::muted_card_style),
+        );
+    }
+
+    if !morae.is_empty() || has_text_target {
+        mora_col = mora_col.push(render_mora_chips_row(
+            &morae,
+            attempts,
+            state.selected_mora_index,
+            colors,
+        ));
+    }
+
+    mora_col = maybe_push_heard_phonemes(mora_col, state, colors);
+
+    let mora_card: Element<'_, Message> = container(mora_col)
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::card_style)
+        .into();
 
     column![
         container(controls_col)

@@ -13,9 +13,9 @@ use crate::audio::dsp;
 #[cfg(test)]
 use crate::models::{KanaMistakeEntry, KanaStats};
 use crate::models::{
-    AnkiCard, CtcLogitsMatrix, DecodedAudio, MoraAttempt, MoraEquivalenceRule, MoraEvaluation,
-    MoraScoreRequest, MoraTargetResolution, MoraTimeSpan, PhoneticRealization, PracticeTargetClip,
-    ReferenceMoraAlignment,
+    AnkiCard, CtcLogitsMatrix, DecodedAudio, DerivedMoraUnit, MoraAttempt, MoraEquivalenceRule,
+    MoraEvaluation, MoraScoreRequest, MoraTargetResolution, MoraTimeSpan, PhoneticRealization,
+    PracticeTargetClip, ReferenceMoraAlignment,
 };
 
 const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -55,6 +55,24 @@ pub trait MoraScorer: Send + Sync {
         _audio: &DecodedAudio,
         _is_sentence: bool,
     ) -> Result<Option<ReferenceMoraAlignment>> {
+        Ok(None)
+    }
+
+    /// Derives target sentence morae and aligned spans directly from native reference `audio` via CTC.
+    fn derive_reference_mora_target(
+        &self,
+        _audio: &DecodedAudio,
+    ) -> Result<Option<ReferenceMoraAlignment>> {
+        Ok(None)
+    }
+
+    /// Aligns `audio` to reference-derived `target_mora_units` via forced alignment.
+    fn align_derived_morae(
+        &self,
+        _target_mora_units: &[DerivedMoraUnit],
+        _audio: &DecodedAudio,
+        _is_sentence: bool,
+    ) -> Result<Option<Vec<MoraTimeSpan>>> {
         Ok(None)
     }
 }
@@ -117,12 +135,28 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
     }
 
     fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation> {
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&request.user_audio)?;
+
+        if let Some(derived_units) = request
+            .target_mora_units
+            .as_deref()
+            .filter(|units| !units.is_empty())
+        {
+            return score_ctc_logits_for_derived_mora_units(
+                request.card_id,
+                derived_units,
+                &logits,
+                request.recorded_at,
+                self.name(),
+                request.is_sentence,
+                Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
+            );
+        }
+
         let morae = segment_kana_into_morae(&request.target_kana_sequence);
         if morae.is_empty() {
             bail!("Target kana sequence contains no scorable morae");
         }
-
-        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&request.user_audio)?;
 
         score_ctc_logits_for_segmented_morae(
             request.card_id,
@@ -193,7 +227,91 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         Ok(Some(ReferenceMoraAlignment {
             mora_spans,
             observed_mora_phonemes,
+            derived_mora_units: None,
         }))
+    }
+
+    fn derive_reference_mora_target(
+        &self,
+        audio: &DecodedAudio,
+    ) -> Result<Option<ReferenceMoraAlignment>> {
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(audio)?;
+        if logits.frames == 0 {
+            return Ok(None);
+        }
+
+        let (log_probs, probs) = compute_frame_log_softmax(&logits);
+        let decoded = greedy_ctc_decode(&logits, &probs);
+        if decoded.is_empty() {
+            return Ok(None);
+        }
+
+        let derived_units = group_ctc_phonemes_into_mora_units(&decoded);
+        if derived_units.is_empty() {
+            return Ok(None);
+        }
+
+        let token_index = build_token_index(&logits.vocab);
+        let (units, mora_plans) = build_derived_phoneme_plan(&derived_units, &token_index, true)?;
+        let unit_spans = viterbi_forced_align_units(
+            logits.frames,
+            logits.vocab_size,
+            logits.blank_id,
+            &log_probs,
+            &units,
+        );
+        let mora_spans = build_mora_time_spans(
+            &mora_plans,
+            &units,
+            &unit_spans,
+            logits.frames,
+            audio_duration_ms,
+            EDGE_SILENCE_PAD_MS as f32,
+        );
+        let observed_mora_phonemes = derived_units.iter().map(|u| u.phonemes.clone()).collect();
+
+        Ok(Some(ReferenceMoraAlignment {
+            mora_spans,
+            observed_mora_phonemes,
+            derived_mora_units: Some(derived_units),
+        }))
+    }
+
+    fn align_derived_morae(
+        &self,
+        target_mora_units: &[DerivedMoraUnit],
+        audio: &DecodedAudio,
+        is_sentence: bool,
+    ) -> Result<Option<Vec<MoraTimeSpan>>> {
+        if target_mora_units.is_empty() {
+            return Ok(None);
+        }
+
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(audio)?;
+        if logits.frames == 0 {
+            return Ok(None);
+        }
+
+        let token_index = build_token_index(&logits.vocab);
+        let (units, mora_plans) =
+            build_derived_phoneme_plan(target_mora_units, &token_index, is_sentence)?;
+        let (log_probs, _) = compute_frame_log_softmax(&logits);
+        let unit_spans = viterbi_forced_align_units(
+            logits.frames,
+            logits.vocab_size,
+            logits.blank_id,
+            &log_probs,
+            &units,
+        );
+        let mora_spans = build_mora_time_spans(
+            &mora_plans,
+            &units,
+            &unit_spans,
+            logits.frames,
+            audio_duration_ms,
+            EDGE_SILENCE_PAD_MS as f32,
+        );
+        Ok(Some(mora_spans))
     }
 }
 
@@ -295,7 +413,6 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
         return MoraTargetResolution::Ready {
             kana: word_kana,
             is_sentence: false,
-            fallback_note: None,
         };
     }
 
@@ -305,7 +422,6 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
             return MoraTargetResolution::Ready {
                 kana: normalize_wo_to_o(&extracted),
                 is_sentence: true,
-                fallback_note: None,
             };
         }
     }
@@ -324,27 +440,15 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
             return MoraTargetResolution::Ready {
                 kana: normalize_wo_to_o(&candidate),
                 is_sentence: true,
-                fallback_note: None,
             };
         }
-        if !segment_kana_into_morae(&word_kana).is_empty() {
-            return MoraTargetResolution::Ready {
-                kana: word_kana,
-                is_sentence: false,
-                fallback_note: Some(
-                    "Sentence contains unannotated kanji — practicing base word kana (map Sentence Kana in Settings for full-sentence mora scoring).".to_string(),
-                ),
-            };
-        }
-        return MoraTargetResolution::MissingSentenceKana {
+        return MoraTargetResolution::DeriveFromReferenceAudio {
             sentence_text: sentence.to_string(),
         };
     }
 
-    MoraTargetResolution::Ready {
-        kana: word_kana,
-        is_sentence: false,
-        fallback_note: None,
+    MoraTargetResolution::DeriveFromReferenceAudio {
+        sentence_text: String::new(),
     }
 }
 
@@ -362,6 +466,26 @@ pub(crate) fn is_acceptable_pitch_devoicing(morae: &[String], index: usize) -> b
     let Some(curr) = morae.get(index) else {
         return false;
     };
+    if matches!(
+        curr.as_str(),
+        "k" | "ky"
+            | "kw"
+            | "s"
+            | "sh"
+            | "t"
+            | "ty"
+            | "ch"
+            | "ts"
+            | "h"
+            | "hy"
+            | "f"
+            | "fy"
+            | "p"
+            | "py"
+            | "cl"
+    ) {
+        return true;
+    }
     if curr == "っ" || is_devoicing_environment(morae, index) {
         return true;
     }
@@ -427,6 +551,58 @@ fn score_ctc_logits_for_segmented_morae(
     reference_mora_phonemes: Option<&[Vec<String>]>,
     timing: Option<(f32, f32)>,
 ) -> Result<MoraEvaluation> {
+    if morae.is_empty() {
+        bail!("Target kana sequence contains no scorable morae");
+    }
+    validate_ctc_matrix(matrix)?;
+    let token_index = build_token_index(&matrix.vocab);
+    let (units, mora_plans) = build_target_phoneme_plan(
+        morae,
+        &token_index,
+        is_sentence,
+        reference_mora_phonemes,
+    )?;
+    score_ctc_logits_with_plan(
+        card_id,
+        matrix,
+        &token_index,
+        &units,
+        &mora_plans,
+        recorded_at,
+        scorer_name,
+        timing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_ctc_logits_for_derived_mora_units(
+    card_id: i64,
+    derived_units: &[DerivedMoraUnit],
+    matrix: &CtcLogitsMatrix,
+    recorded_at: DateTime<Utc>,
+    scorer_name: &str,
+    is_sentence: bool,
+    timing: Option<(f32, f32)>,
+) -> Result<MoraEvaluation> {
+    if derived_units.is_empty() {
+        bail!("Reference-derived mora sequence contains no scorable morae");
+    }
+    validate_ctc_matrix(matrix)?;
+    let token_index = build_token_index(&matrix.vocab);
+    let (units, mora_plans) = build_derived_phoneme_plan(derived_units, &token_index, is_sentence)?;
+    score_ctc_logits_with_plan(
+        card_id,
+        matrix,
+        &token_index,
+        &units,
+        &mora_plans,
+        recorded_at,
+        scorer_name,
+        timing,
+    )
+}
+
+fn validate_ctc_matrix(matrix: &CtcLogitsMatrix) -> Result<()> {
     if matrix.vocab_size == 0 || matrix.vocab.len() != matrix.vocab_size {
         bail!(
             "Invalid CTC logits vocabulary: size {} with {} entries",
@@ -453,28 +629,34 @@ fn score_ctc_logits_for_segmented_morae(
             matrix.vocab_size
         );
     }
+    Ok(())
+}
 
-    if morae.is_empty() {
+#[allow(clippy::too_many_arguments)]
+fn score_ctc_logits_with_plan(
+    card_id: i64,
+    matrix: &CtcLogitsMatrix,
+    token_index: &HashMap<&str, usize>,
+    units: &[TargetPhonemeUnit],
+    mora_plans: &[MoraPlan],
+    recorded_at: DateTime<Utc>,
+    scorer_name: &str,
+    timing: Option<(f32, f32)>,
+) -> Result<MoraEvaluation> {
+    if mora_plans.is_empty() {
         bail!("Target kana sequence contains no scorable morae");
     }
 
-    let token_index = build_token_index(&matrix.vocab);
-    let (units, mora_plans) = build_target_phoneme_plan(
-        morae,
-        &token_index,
-        is_sentence,
-        reference_mora_phonemes,
-    )?;
     let (log_probs, probs) = compute_frame_log_softmax(matrix);
     let recognized_phonemes = greedy_ctc_decode(matrix, &probs);
 
     if recognized_phonemes.is_empty() || matrix.frames == 0 {
-        let attempts = morae
+        let attempts = mora_plans
             .iter()
-            .map(|expected| {
+            .map(|plan| {
                 normalize_mora_attempt(MoraAttempt {
                     card_id,
-                    expected_kana: expected.clone(),
+                    expected_kana: plan.kana.clone(),
                     heard_kana: None,
                     confidence: 0.0,
                     recorded_at,
@@ -496,12 +678,12 @@ fn score_ctc_logits_for_segmented_morae(
         matrix.vocab_size,
         matrix.blank_id,
         &log_probs,
-        &units,
+        units,
     );
     let (audio_duration_ms, edge_pad_ms) = timing.unwrap_or((matrix.frames as f32 * 20.0, 0.0));
     let mora_spans = build_mora_time_spans(
-        &mora_plans,
-        &units,
+        mora_plans,
+        units,
         &unit_spans,
         matrix.frames,
         audio_duration_ms,
@@ -520,8 +702,8 @@ fn score_ctc_logits_for_segmented_morae(
         ));
     }
 
-    let avg_regular_vowel_frames = average_regular_vowel_frames(&units, &unit_stats);
-    let global_match_ratio = compute_utterance_match_ratio(&recognized_phonemes, &units);
+    let avg_regular_vowel_frames = average_regular_vowel_frames(units, &unit_stats);
+    let global_match_ratio = compute_utterance_match_ratio(&recognized_phonemes, units);
 
     let mut mora_prelim_pass = Vec::with_capacity(mora_plans.len());
     let mut mora_devoiced_used = vec![false; mora_plans.len()];
@@ -546,7 +728,7 @@ fn score_ctc_logits_for_segmented_morae(
             matrix.vocab_size,
             matrix.blank_id,
             &matrix.vocab,
-            &token_index,
+            token_index,
         );
         mora_prelim_pass.push(passed);
         mora_devoiced_used[mora_idx] = used_devoiced;
@@ -1121,8 +1303,8 @@ fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
         ["s", "e"] => Some("せ"),
         ["s", "o"] => Some("そ"),
         ["z", "a"] => Some("ざ"),
-        ["j", "i"] => Some("じ"),
-        ["z", "u"] => Some("ず"),
+        ["j", "i"] | ["j", "I"] => Some("じ"),
+        ["z", "u"] | ["z", "U"] => Some("ず"),
         ["z", "e"] => Some("ぜ"),
         ["z", "o"] => Some("ぞ"),
         ["t", "a"] => Some("た"),
@@ -1208,10 +1390,84 @@ fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
         ["f", "i"] | ["fy", "i"] => Some("ふぃ"),
         ["f", "e"] => Some("ふぇ"),
         ["f", "o"] => Some("ふぉ"),
-        ["ty", "i"] => Some("てぃ"),
-        ["dy", "i"] => Some("でぃ"),
+        ["ty", "i"] | ["ty", "I"] => Some("てぃ"),
+        ["ty", "u"] | ["ty", "U"] => Some("てゅ"),
+        ["dy", "i"] | ["dy", "I"] => Some("でぃ"),
+        ["dy", "u"] | ["dy", "U"] => Some("でゅ"),
+        ["s", "i"] | ["s", "I"] => Some("すぃ"),
+        ["z", "i"] => Some("ずぃ"),
+        ["t", "u"] | ["t", "U"] => Some("とぅ"),
+        ["d", "u"] => Some("どぅ"),
+        ["w", "i"] => Some("うぃ"),
+        ["w", "e"] => Some("うぇ"),
+        ["w", "o"] => Some("うぉ"),
+        ["y", "e"] => Some("いぇ"),
+        ["ts", "a"] => Some("つぁ"),
+        ["ts", "i"] | ["ts", "I"] => Some("つぃ"),
+        ["ts", "e"] => Some("つぇ"),
+        ["ts", "o"] => Some("つぉ"),
+        ["kw", "a"] => Some("くぁ"),
+        ["kw", "i"] => Some("くぃ"),
+        ["kw", "e"] => Some("くぇ"),
+        ["kw", "o"] => Some("くぉ"),
+        ["gw", "a"] => Some("ぐぁ"),
+        ["gw", "i"] => Some("ぐぃ"),
+        ["gw", "e"] => Some("ぐぇ"),
+        ["gw", "o"] => Some("ぐぉ"),
+        ["fy", "u"] => Some("ふゅ"),
+        ["v", "a"] => Some("ゔぁ"),
+        ["v", "i"] => Some("ゔぃ"),
+        ["v", "e"] => Some("ゔぇ"),
+        ["v", "o"] => Some("ゔぉ"),
         _ => None,
     }
+}
+
+/// Groups decoded HuBERT CTC phoneme tokens into Japanese morae, falling back to raw phoneme clusters when unmapped.
+pub(crate) fn group_ctc_phonemes_into_mora_units(phonemes: &[String]) -> Vec<DerivedMoraUnit> {
+    let mut units = Vec::new();
+    let mut i = 0_usize;
+
+    while i < phonemes.len() {
+        let p0 = phonemes[i].as_str();
+        if i + 1 < phonemes.len() {
+            let p1 = phonemes[i + 1].as_str();
+            if let Some(kana) = phonemes_to_kana(&[p0, p1]) {
+                units.push(DerivedMoraUnit {
+                    label: kana.to_string(),
+                    phonemes: vec![p0.to_string(), p1.to_string()],
+                });
+                i += 2;
+                continue;
+            }
+        }
+
+        if let Some(kana) = phonemes_to_kana(&[p0]) {
+            units.push(DerivedMoraUnit {
+                label: kana.to_string(),
+                phonemes: vec![p0.to_string()],
+            });
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < phonemes.len() && !is_vowel_symbol(p0) && is_vowel_symbol(&phonemes[i + 1]) {
+            let p1 = phonemes[i + 1].as_str();
+            units.push(DerivedMoraUnit {
+                label: format!("{p0}{p1}"),
+                phonemes: vec![p0.to_string(), p1.to_string()],
+            });
+            i += 2;
+        } else {
+            units.push(DerivedMoraUnit {
+                label: p0.to_string(),
+                phonemes: vec![p0.to_string()],
+            });
+            i += 1;
+        }
+    }
+
+    units
 }
 
 fn build_token_index(vocab: &[String]) -> HashMap<&str, usize> {
@@ -1233,158 +1489,290 @@ fn build_target_phoneme_plan(
     let mut last_vowel: Option<&'static str> = None;
 
     for (mora_idx, mora) in morae.iter().enumerate() {
-        let start_unit = units.len();
-        let devoicing_env = is_devoicing_environment(morae, mora_idx);
-        let ga_row = is_ga_row(mora);
-        let allows_particle_ha = is_sentence && mora == "は";
-        let allows_particle_e = is_sentence && mora == "へ";
         let ref_mora_syms = reference_mora_phonemes
             .and_then(|list| list.get(mora_idx))
-            .filter(|syms| !syms.is_empty());
-
-        if mora == "ー" {
-            let vowel = last_vowel.unwrap_or("a");
-            let mut allowed_symbols = vec![vowel.to_string()];
-            if let Some(ref_syms) = ref_mora_syms
-                && ref_syms.len() == 1
-                && token_index.contains_key(ref_syms[0].as_str())
-                && !allowed_symbols.contains(&ref_syms[0])
-            {
-                allowed_symbols.push(ref_syms[0].clone());
-            }
-            let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
-            units.push(TargetPhonemeUnit {
-                canonical_symbol: vowel.to_string(),
-                allowed_symbols,
-                allowed_ids,
-                is_vowel: true,
-                is_devoicable_vowel: false,
-                is_choonpu: true,
-                is_assimilated_n: false,
-                is_optional_onset: false,
-                is_particle_ha_onset: false,
-            });
-            plans.push(MoraPlan {
-                kana: mora.clone(),
-                unit_range: start_unit..units.len(),
-                is_ga_row: false,
-                is_devoicing_env: false,
-                allows_particle_ha: false,
-                allows_onset_elision: false,
-                allows_coda_elision: false,
-            });
-            continue;
-        }
-
-        let Some(phonemes) = kana_to_openjtalk_phonemes(mora) else {
-            bail!("Unsupported Japanese mora '{mora}' in phoneme target mapping");
-        };
-
-        let mut allows_onset_elision = allows_particle_e;
-        let mut allows_coda_elision = false;
-        let ref_single_sym = ref_mora_syms.and_then(|syms| (syms.len() == 1).then(|| &syms[0]));
-        if phonemes.len() == 2
-            && let Some(single) = ref_single_sym
-            && token_index.contains_key(single.as_str())
-        {
-            if is_vowel_symbol(single) {
-                allows_onset_elision = true;
-            } else {
-                allows_coda_elision = true;
-            }
-        }
-
-        for (pos, &sym) in phonemes.iter().enumerate() {
-            let is_vowel = is_vowel_symbol(sym);
-            if is_vowel {
-                last_vowel = Some(sym);
-            }
-
-            let mut allowed_symbols = vec![sym.to_string()];
-            let mut is_devoicable_vowel = false;
-            let mut is_assimilated_n = false;
-            let mut is_optional_onset = false;
-            let mut is_particle_ha_onset = false;
-
-            if sym == "N" {
-                is_assimilated_n = true;
-                if let Some(next_mora) = morae.get(mora_idx + 1)
-                    && let Some(next_phonemes) = kana_to_openjtalk_phonemes(next_mora)
-                    && let Some(&next_onset) = next_phonemes.first()
-                {
-                    if matches!(next_onset, "p" | "b" | "m" | "py" | "by" | "my") {
-                        allowed_symbols.push("m".to_string());
-                    } else if matches!(
-                        next_onset,
-                        "t" | "d" | "n" | "r" | "ts" | "ty" | "dy" | "ny" | "ry" | "ch"
-                    ) {
-                        allowed_symbols.push("n".to_string());
-                    }
-                }
-            } else if is_vowel && devoicing_env && pos + 1 == phonemes.len() {
-                if sym == "i" {
-                    allowed_symbols.push("I".to_string());
-                    is_devoicable_vowel = true;
-                } else if sym == "u" {
-                    allowed_symbols.push("U".to_string());
-                    is_devoicable_vowel = true;
-                }
-            } else if allows_particle_ha && sym == "h" && pos == 0 {
-                allowed_symbols.push("w".to_string());
-                is_particle_ha_onset = true;
-            } else if allows_onset_elision && pos == 0 && !is_vowel {
-                is_optional_onset = true;
-            } else if !is_vowel
-                && let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
-            {
-                allowed_symbols.push(alt_consonant.to_string());
-            }
-
-            if let Some(ref_syms) = ref_mora_syms {
-                if ref_syms.len() == phonemes.len() {
-                    let ref_sym = &ref_syms[pos];
-                    if token_index.contains_key(ref_sym.as_str())
-                        && !allowed_symbols.contains(ref_sym)
-                    {
-                        allowed_symbols.push(ref_sym.clone());
-                    }
-                } else if phonemes.len() == 2
-                    && let Some(single) = ref_single_sym
-                    && token_index.contains_key(single.as_str())
-                    && ((is_vowel_symbol(single) && pos == 1)
-                        || (!is_vowel_symbol(single) && pos == 0))
-                    && !allowed_symbols.contains(single)
-                {
-                    allowed_symbols.push(single.clone());
-                }
-            }
-
-            let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
-            units.push(TargetPhonemeUnit {
-                canonical_symbol: sym.to_string(),
-                allowed_symbols,
-                allowed_ids,
-                is_vowel,
-                is_devoicable_vowel,
-                is_choonpu: false,
-                is_assimilated_n,
-                is_optional_onset,
-                is_particle_ha_onset,
-            });
-        }
-
-        plans.push(MoraPlan {
-            kana: mora.clone(),
-            unit_range: start_unit..units.len(),
-            is_ga_row: ga_row,
-            is_devoicing_env: devoicing_env,
-            allows_particle_ha,
-            allows_onset_elision,
-            allows_coda_elision,
-        });
+            .filter(|syms| !syms.is_empty())
+            .map(Vec::as_slice);
+        let plan = append_kana_mora_units(
+            mora,
+            morae.get(mora_idx + 1).map(String::as_str),
+            is_devoicing_environment(morae, mora_idx),
+            is_sentence,
+            ref_mora_syms,
+            token_index,
+            &mut last_vowel,
+            &mut units,
+        )?;
+        plans.push(plan);
     }
 
     Ok((units, plans))
+}
+
+fn build_derived_phoneme_plan(
+    derived_units: &[DerivedMoraUnit],
+    token_index: &HashMap<&str, usize>,
+    is_sentence: bool,
+) -> Result<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
+    let labels: Vec<String> = derived_units.iter().map(|u| u.label.clone()).collect();
+    let mut units = Vec::new();
+    let mut plans = Vec::with_capacity(derived_units.len());
+    let mut last_vowel: Option<&'static str> = None;
+
+    for (mora_idx, derived) in derived_units.iter().enumerate() {
+        let ref_syms = (!derived.phonemes.is_empty()).then_some(derived.phonemes.as_slice());
+        if kana_to_openjtalk_phonemes(&derived.label).is_some() || derived.label == "ー" {
+            let plan = append_kana_mora_units(
+                &derived.label,
+                labels.get(mora_idx + 1).map(String::as_str),
+                is_devoicing_environment(&labels, mora_idx),
+                is_sentence,
+                ref_syms,
+                token_index,
+                &mut last_vowel,
+                &mut units,
+            )?;
+            plans.push(plan);
+        } else {
+            let plan = append_raw_phoneme_cluster_units(
+                &derived.label,
+                &derived.phonemes,
+                token_index,
+                &mut last_vowel,
+                &mut units,
+            )?;
+            plans.push(plan);
+        }
+    }
+
+    Ok((units, plans))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_kana_mora_units(
+    mora: &str,
+    next_mora: Option<&str>,
+    devoicing_env: bool,
+    is_sentence: bool,
+    ref_mora_syms: Option<&[String]>,
+    token_index: &HashMap<&str, usize>,
+    last_vowel: &mut Option<&'static str>,
+    units: &mut Vec<TargetPhonemeUnit>,
+) -> Result<MoraPlan> {
+    let start_unit = units.len();
+    let ga_row = is_ga_row(mora);
+    let allows_particle_ha = is_sentence && mora == "は";
+    let allows_particle_e = is_sentence && mora == "へ";
+
+    if mora == "ー" {
+        let vowel = last_vowel.unwrap_or("a");
+        let mut allowed_symbols = vec![vowel.to_string()];
+        if let Some(ref_syms) = ref_mora_syms
+            && ref_syms.len() == 1
+            && token_index.contains_key(ref_syms[0].as_str())
+            && !allowed_symbols.contains(&ref_syms[0])
+        {
+            allowed_symbols.push(ref_syms[0].clone());
+        }
+        let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
+        units.push(TargetPhonemeUnit {
+            canonical_symbol: vowel.to_string(),
+            allowed_symbols,
+            allowed_ids,
+            is_vowel: true,
+            is_devoicable_vowel: false,
+            is_choonpu: true,
+            is_assimilated_n: false,
+            is_optional_onset: false,
+            is_particle_ha_onset: false,
+        });
+        return Ok(MoraPlan {
+            kana: mora.to_string(),
+            unit_range: start_unit..units.len(),
+            is_ga_row: false,
+            is_devoicing_env: false,
+            allows_particle_ha: false,
+            allows_onset_elision: false,
+            allows_coda_elision: false,
+        });
+    }
+
+    let Some(phonemes) = kana_to_openjtalk_phonemes(mora) else {
+        bail!("Unsupported Japanese mora '{mora}' in phoneme target mapping");
+    };
+
+    let mut allows_onset_elision = allows_particle_e;
+    let mut allows_coda_elision = false;
+    let ref_single_sym = ref_mora_syms.and_then(|syms| (syms.len() == 1).then(|| &syms[0]));
+    if phonemes.len() == 2
+        && let Some(single) = ref_single_sym
+        && token_index.contains_key(single.as_str())
+    {
+        if is_vowel_symbol(single) {
+            allows_onset_elision = true;
+        } else {
+            allows_coda_elision = true;
+        }
+    }
+
+    let ref_has_devoiced_vowel = ref_mora_syms
+        .is_some_and(|syms| syms.iter().any(|s| s == "I" || s == "U"));
+
+    for (pos, &sym) in phonemes.iter().enumerate() {
+        let is_vowel = is_vowel_symbol(sym);
+        if is_vowel {
+            *last_vowel = Some(sym);
+        }
+
+        let mut allowed_symbols = vec![sym.to_string()];
+        let mut is_devoicable_vowel = false;
+        let mut is_assimilated_n = false;
+        let mut is_optional_onset = false;
+        let mut is_particle_ha_onset = false;
+
+        if sym == "N" {
+            is_assimilated_n = true;
+            if let Some(next_kana) = next_mora
+                && let Some(next_phonemes) = kana_to_openjtalk_phonemes(next_kana)
+                && let Some(&next_onset) = next_phonemes.first()
+            {
+                if matches!(next_onset, "p" | "b" | "m" | "py" | "by" | "my") {
+                    allowed_symbols.push("m".to_string());
+                } else if matches!(
+                    next_onset,
+                    "t" | "d" | "n" | "r" | "ts" | "ty" | "dy" | "ny" | "ry" | "ch"
+                ) {
+                    allowed_symbols.push("n".to_string());
+                }
+            }
+        } else if is_vowel && (devoicing_env || ref_has_devoiced_vowel) && pos + 1 == phonemes.len()
+        {
+            if sym == "i" {
+                allowed_symbols.push("I".to_string());
+                is_devoicable_vowel = true;
+            } else if sym == "u" {
+                allowed_symbols.push("U".to_string());
+                is_devoicable_vowel = true;
+            }
+        } else if allows_particle_ha && sym == "h" && pos == 0 {
+            allowed_symbols.push("w".to_string());
+            is_particle_ha_onset = true;
+        } else if allows_onset_elision && pos == 0 && !is_vowel {
+            is_optional_onset = true;
+        } else if !is_vowel
+            && let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
+        {
+            allowed_symbols.push(alt_consonant.to_string());
+        }
+
+        if let Some(ref_syms) = ref_mora_syms {
+            if ref_syms.len() == phonemes.len() {
+                let ref_sym = &ref_syms[pos];
+                if token_index.contains_key(ref_sym.as_str())
+                    && !allowed_symbols.contains(ref_sym)
+                {
+                    allowed_symbols.push(ref_sym.clone());
+                }
+            } else if phonemes.len() == 2
+                && let Some(single) = ref_single_sym
+                && token_index.contains_key(single.as_str())
+                && ((is_vowel_symbol(single) && pos == 1)
+                    || (!is_vowel_symbol(single) && pos == 0))
+                && !allowed_symbols.contains(single)
+            {
+                allowed_symbols.push(single.clone());
+            }
+        }
+
+        let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
+        units.push(TargetPhonemeUnit {
+            canonical_symbol: sym.to_string(),
+            allowed_symbols,
+            allowed_ids,
+            is_vowel,
+            is_devoicable_vowel,
+            is_choonpu: false,
+            is_assimilated_n,
+            is_optional_onset,
+            is_particle_ha_onset,
+        });
+    }
+
+    Ok(MoraPlan {
+        kana: mora.to_string(),
+        unit_range: start_unit..units.len(),
+        is_ga_row: ga_row,
+        is_devoicing_env: devoicing_env || ref_has_devoiced_vowel,
+        allows_particle_ha,
+        allows_onset_elision,
+        allows_coda_elision,
+    })
+}
+
+fn append_raw_phoneme_cluster_units(
+    label: &str,
+    phonemes: &[String],
+    token_index: &HashMap<&str, usize>,
+    last_vowel: &mut Option<&'static str>,
+    units: &mut Vec<TargetPhonemeUnit>,
+) -> Result<MoraPlan> {
+    if phonemes.is_empty() {
+        bail!("Empty phoneme cluster for derived unit '{label}'");
+    }
+    let start_unit = units.len();
+    for (pos, sym) in phonemes.iter().enumerate() {
+        let is_vowel = is_vowel_symbol(sym);
+        if let Some(canonical_v) = match sym.as_str() {
+            "a" => Some("a"),
+            "i" | "I" => Some("i"),
+            "u" | "U" => Some("u"),
+            "e" => Some("e"),
+            "o" => Some("o"),
+            _ => None,
+        } {
+            *last_vowel = Some(canonical_v);
+        }
+
+        let mut allowed_symbols = vec![sym.clone()];
+        let is_devoicable_vowel = matches!(sym.as_str(), "i" | "I" | "u" | "U");
+        match sym.as_str() {
+            "i" => allowed_symbols.push("I".to_string()),
+            "I" => allowed_symbols.push("i".to_string()),
+            "u" => allowed_symbols.push("U".to_string()),
+            "U" => allowed_symbols.push("u".to_string()),
+            _ => {}
+        }
+        if !is_vowel
+            && let Some(alt) =
+                consonant_allophone(sym, phonemes.get(pos + 1).map(String::as_str))
+            && !allowed_symbols.iter().any(|s| s == alt)
+        {
+            allowed_symbols.push(alt.to_string());
+        }
+
+        let allowed_ids = resolve_token_ids(&allowed_symbols, token_index)?;
+        units.push(TargetPhonemeUnit {
+            canonical_symbol: sym.clone(),
+            allowed_symbols,
+            allowed_ids,
+            is_vowel,
+            is_devoicable_vowel,
+            is_choonpu: false,
+            is_assimilated_n: sym == "N",
+            is_optional_onset: false,
+            is_particle_ha_onset: false,
+        });
+    }
+
+    Ok(MoraPlan {
+        kana: label.to_string(),
+        unit_range: start_unit..units.len(),
+        is_ga_row: false,
+        is_devoicing_env: phonemes.iter().any(|s| matches!(s.as_str(), "I" | "U")),
+        allows_particle_ha: false,
+        allows_onset_elision: false,
+        allows_coda_elision: false,
+    })
 }
 
 fn resolve_token_ids(
@@ -2378,6 +2766,7 @@ mod tests {
             target_kana_sequence: "くじ".to_string(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: DecodedAudio {
                 samples: vec![0.1; 1600],
                 sample_rate: 16_000,
@@ -2423,6 +2812,7 @@ mod tests {
             target_kana_sequence: "にほんご".to_string(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: DecodedAudio {
                 samples: samples_48k,
                 sample_rate: 48_000,
@@ -2626,6 +3016,7 @@ mod tests {
             target_kana_sequence: "にほんご".to_string(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: DecodedAudio {
                 samples: tone_samples,
                 sample_rate,
@@ -2662,7 +3053,6 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "くつ".to_string(),
                 is_sentence: false,
-                fallback_note: None,
             }
         );
         assert_eq!(
@@ -2670,7 +3060,6 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "あたらしいくつおかった。".to_string(),
                 is_sentence: true,
-                fallback_note: None,
             }
         );
 
@@ -2684,7 +3073,6 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "あたらしいくつ".to_string(),
                 is_sentence: true,
-                fallback_note: None,
             }
         );
 
@@ -2698,30 +3086,22 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "これはくつです。".to_string(),
                 is_sentence: true,
-                fallback_note: None,
             }
         );
 
-        // Sentence with unannotated kanji + valid word_kana falls back cleanly instead of blocking.
+        // Sentence with unannotated kanji must NOT fall back to word_kana — it derives from reference audio via CTC.
         let unannotated_kanji_with_word = AnkiCard {
             sentence: Some("昨日新しい靴を買いました。".to_string()),
             sentence_kana: None,
             ..with_sentence_kana.clone()
         };
-        match resolve_card_mora_target(&unannotated_kanji_with_word, PracticeTargetClip::Sentence) {
-            MoraTargetResolution::Ready {
-                kana,
-                is_sentence,
-                fallback_note,
-            } => {
-                assert_eq!(kana, "くつ");
-                assert!(!is_sentence);
-                assert!(fallback_note.is_some());
+        assert_eq!(
+            resolve_card_mora_target(&unannotated_kanji_with_word, PracticeTargetClip::Sentence),
+            MoraTargetResolution::DeriveFromReferenceAudio {
+                sentence_text: "昨日新しい靴を買いました。".to_string(),
             }
-            other => panic!("expected non-blocking fallback Ready, got {other:?}"),
-        }
+        );
 
-        // Only when neither sentence nor base word has scorable kana does it return MissingSentenceKana.
         let unannotated_without_word_kana = AnkiCard {
             kana: String::new(),
             sentence: Some("昨日新しい靴を買いました。".to_string()),
@@ -2730,7 +3110,7 @@ mod tests {
         };
         assert_eq!(
             resolve_card_mora_target(&unannotated_without_word_kana, PracticeTargetClip::Sentence),
-            MoraTargetResolution::MissingSentenceKana {
+            MoraTargetResolution::DeriveFromReferenceAudio {
                 sentence_text: "昨日新しい靴を買いました。".to_string(),
             }
         );
@@ -2810,6 +3190,7 @@ mod tests {
             target_kana_sequence: "はし".to_string(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: audio,
             recorded_at: now_ts(),
         })?;
@@ -2839,7 +3220,6 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "わたしはにほんへほんおかいにいく。".to_string(),
                 is_sentence: true,
-                fallback_note: None,
             }
         );
 
@@ -2909,6 +3289,7 @@ mod tests {
             target_kana_sequence: "はな".to_string(),
             is_sentence: false,
             reference_mora_phonemes: Some(ref_align.observed_mora_phonemes),
+            target_mora_units: None,
             user_audio: ref_audio,
             recorded_at: now_ts(),
         })?;
@@ -2962,6 +3343,119 @@ mod tests {
             false,
         )?;
         assert!((word_pass_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn derive_reference_mora_target_decodes_full_sentence_and_unmapped_phoneme_clusters() -> Result<()> {
+        // Native sentence audio for: 私は日本語を勉強しています。
+        // Decodes as: w a t a sh i w a n i h o N g o o b e N ky o o sh i t e i m a s U (18 morae).
+        let benkyou_sentence_seq = [
+            ("w", 2),
+            ("a", 3),
+            ("t", 2),
+            ("a", 3),
+            ("sh", 2),
+            ("i", 3),
+            ("w", 2),
+            ("a", 3),
+            ("n", 2),
+            ("i", 3),
+            ("h", 2),
+            ("o", 3),
+            ("N", 3),
+            ("g", 2),
+            ("o", 3),
+            ("o", 3),
+            ("b", 2),
+            ("e", 3),
+            ("N", 3),
+            ("ky", 2),
+            ("o", 3),
+            ("o", 3),
+            ("sh", 2),
+            ("i", 3),
+            ("t", 2),
+            ("e", 3),
+            ("i", 3),
+            ("m", 2),
+            ("a", 3),
+            ("s", 2),
+            ("U", 3),
+        ];
+        let ref_logits = synthesize_ctc_logits(&benkyou_sentence_seq);
+        let audio = DecodedAudio {
+            samples: vec![0.1; 16_000 * 2],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let scorer = PhonemeCtcMoraScorer::new(RecordingMockCtcBackend {
+            response_logits: ref_logits,
+            observed_inputs: Mutex::new(Vec::new()),
+        });
+
+        let derived = scorer
+            .derive_reference_mora_target(&audio)?
+            .expect("derived sentence alignment should succeed");
+        let units = derived
+            .derived_mora_units
+            .as_ref()
+            .expect("derived_mora_units should be populated");
+        let joined: String = units.iter().map(|u| u.label.as_str()).collect();
+        assert_eq!(joined, "わたしわにほんごおべんきょおしています");
+        assert_eq!(units.len(), 18);
+        assert_eq!(derived.mora_spans.len(), 18);
+        for pair in derived.mora_spans.windows(2) {
+            assert!(pair[0].end_ms <= pair[1].start_ms + 1e-3);
+        }
+
+        // Scoring user audio directly against the derived units produces 18 attempts at 100%.
+        let eval = scorer.score_morae(&MoraScoreRequest {
+            card_id: 301,
+            target_kana_sequence: joined,
+            is_sentence: true,
+            reference_mora_phonemes: Some(derived.observed_mora_phonemes),
+            target_mora_units: Some(units.clone()),
+            user_audio: audio.clone(),
+            recorded_at: now_ts(),
+        })?;
+        assert_eq!(eval.attempts.len(), 18);
+        assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        // Clusters without a 1:1 kana mapping (e.g., lone devoiced "sh" and unmapped "ky"+"e")
+        // fall back cleanly to raw phoneme units and still score accurately.
+        let unmapped_seq = [("sh", 2), ("t", 2), ("e", 3), ("ky", 2), ("e", 3)];
+        let raw_tokens: Vec<String> = ["sh", "t", "e", "ky", "e"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let grouped = group_ctc_phonemes_into_mora_units(&raw_tokens);
+        let grouped_labels: Vec<&str> = grouped.iter().map(|u| u.label.as_str()).collect();
+        assert_eq!(grouped_labels, vec!["sh", "て", "kye"]);
+
+        let unmapped_scorer = PhonemeCtcMoraScorer::new(RecordingMockCtcBackend {
+            response_logits: synthesize_ctc_logits(&unmapped_seq),
+            observed_inputs: Mutex::new(Vec::new()),
+        });
+        let unmapped_derived = unmapped_scorer
+            .derive_reference_mora_target(&audio)?
+            .expect("unmapped phoneme cluster derivation should succeed");
+        let unmapped_units = unmapped_derived
+            .derived_mora_units
+            .as_ref()
+            .expect("unmapped derived units");
+        let unmapped_eval = unmapped_scorer.score_morae(&MoraScoreRequest {
+            card_id: 302,
+            target_kana_sequence: unmapped_units.iter().map(|u| u.label.as_str()).collect(),
+            is_sentence: true,
+            reference_mora_phonemes: Some(unmapped_derived.observed_mora_phonemes),
+            target_mora_units: Some(unmapped_units.clone()),
+            user_audio: audio,
+            recorded_at: now_ts(),
+        })?;
+        assert_eq!(unmapped_eval.attempts.len(), 3);
+        assert!((unmapped_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
 
         Ok(())
     }

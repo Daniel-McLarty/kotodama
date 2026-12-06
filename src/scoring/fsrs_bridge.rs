@@ -455,6 +455,7 @@ mod tests {
             target_kana_sequence: card.kana.clone(),
             is_sentence: false,
             reference_mora_phonemes: None,
+            target_mora_units: None,
             user_audio: user_audio.clone(),
             recorded_at: now,
         })?;

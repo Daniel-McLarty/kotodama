@@ -1311,10 +1311,10 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         assert_eq!(mora_eval.attempts.len(), 5);
     }
 
-    // When sentence_kana is missing and sentence has unannotated kanji, cards with valid word_kana
-    // fall back non-blockingly instead of refusing practice.
+    // When sentence_kana is missing and sentence has unannotated kanji, HuBERT CTC derives the full
+    // sentence morae from reference audio instead of falling back to word_kana or blocking.
     card.sentence_kana = None;
-    let fallback_mora = evaluate_practice_take(PracticeEvaluationInput {
+    let derived_mora = evaluate_practice_take(PracticeEvaluationInput {
         card: &card,
         mode: PracticeMode::MoraPurity,
         target_clip: PracticeTargetClip::Sentence,
@@ -1325,12 +1325,18 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         duration_ms: 600,
         mora_scorer: Some(&scorer),
     })?;
-    let fallback_mora_eval = fallback_mora
+    let derived_mora_eval = derived_mora
         .mora_evaluation
-        .expect("fallback mora evaluation should succeed using word kana");
-    assert_eq!(fallback_mora_eval.attempts.len(), 2);
+        .expect("CTC-derived sentence mora evaluation should succeed");
+    assert_eq!(derived_mora_eval.attempts.len(), 5);
+    let derived_morae: String = derived_mora_eval
+        .attempts
+        .iter()
+        .map(|a| a.expected_kana.as_str())
+        .collect();
+    assert_eq!(derived_morae, "みずおのむ");
 
-    let fallback_pitch = evaluate_practice_take(PracticeEvaluationInput {
+    let pitch_only = evaluate_practice_take(PracticeEvaluationInput {
         card: &card,
         mode: PracticeMode::PitchAccent,
         target_clip: PracticeTargetClip::Sentence,
@@ -1341,11 +1347,11 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         duration_ms: 600,
         mora_scorer: Some(&scorer),
     })?;
-    assert!(fallback_pitch.pitch_analysis.is_some());
+    assert!(pitch_only.pitch_analysis.is_some());
 
-    // Only when neither sentence nor base word has scorable kana does it return an error.
-    card.kana.clear();
-    let missing = evaluate_practice_take(PracticeEvaluationInput {
+    // When neither sentence kana nor reference sentence audio is available in MoraPurity,
+    // an actionable error is returned instead of silently grading against word_kana.
+    let missing_ref = evaluate_practice_take(PracticeEvaluationInput {
         card: &card,
         mode: PracticeMode::MoraPurity,
         target_clip: PracticeTargetClip::Sentence,
@@ -1356,7 +1362,201 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         duration_ms: 600,
         mora_scorer: Some(&scorer),
     });
-    assert!(missing.is_err());
+    assert!(missing_ref.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_transitions()
+-> anyhow::Result<()> {
+    struct DualClipCtcBackend;
+    impl PhonemeCtcBackend for DualClipCtcBackend {
+        fn name(&self) -> &'static str {
+            "dual-clip-ctc-backend"
+        }
+
+        fn infer_logits(&self, mono_16khz: &[f32]) -> anyhow::Result<CtcLogitsMatrix> {
+            let vocab = vec![
+                "PAD", "a", "i", "u", "e", "o", "w", "t", "sh", "n", "h", "N", "g", "b", "ky",
+                "m", "s", "U",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+            let idx = |tok: &str| {
+                vocab
+                    .iter()
+                    .position(|v| v == tok)
+                    .expect("token should exist")
+            };
+
+            // Sentence audio (> 1.2s at 16kHz with padding) vs Word audio (0.5s + padding).
+            let seq: Vec<&str> = if mono_16khz.len() > 20_000 {
+                // 私は日本語を勉強しています -> w a t a sh i w a n i h o N g o o b e N ky o o sh i t e i m a s U
+                vec![
+                    "PAD", "w", "a", "PAD", "t", "a", "PAD", "sh", "i", "PAD", "w", "a", "PAD",
+                    "n", "i", "PAD", "h", "o", "PAD", "N", "PAD", "g", "o", "PAD", "o", "PAD",
+                    "b", "e", "PAD", "N", "PAD", "ky", "o", "PAD", "o", "PAD", "sh", "i", "PAD",
+                    "t", "e", "PAD", "i", "PAD", "m", "a", "PAD", "s", "U", "PAD",
+                ]
+            } else {
+                // 日本語 -> n i h o N g o
+                vec![
+                    "PAD", "n", "i", "PAD", "h", "o", "PAD", "N", "PAD", "g", "o", "PAD",
+                ]
+            };
+
+            let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+            for (t, tok) in seq.iter().enumerate() {
+                logits[t * vocab.len() + idx(tok)] = 6.0;
+            }
+            CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+        }
+    }
+
+    fn make_contour_audio(duration_ms: usize, f_start: f32, f_mid: f32, f_end: f32) -> DecodedAudio {
+        let rate = 16_000_u32;
+        let len = (rate as usize * duration_ms) / 1000;
+        let mut samples = Vec::with_capacity(len);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let ratio = i as f32 / len.max(1) as f32;
+            let freq = if ratio < 0.4 {
+                f_start
+            } else if ratio < 0.75 {
+                f_mid
+            } else {
+                f_end
+            };
+            phase += std::f32::consts::TAU * freq / rate as f32;
+            samples.push(phase.sin() * 0.4);
+        }
+        DecodedAudio {
+            samples,
+            sample_rate: rate,
+            channels: 1,
+        }
+    }
+
+    let mut card = sample_practice_card(42, "日本語", "にほんご");
+    card.sentence = Some("私は日本語を勉強しています。".to_string());
+    card.sentence_kana = None;
+
+    let ref_sentence = make_contour_audio(1600, 155.0, 220.0, 135.0);
+    let user_sentence = make_contour_audio(1600, 150.0, 215.0, 130.0);
+    let ref_word = make_contour_audio(600, 160.0, 210.0, 150.0);
+    let user_word = make_contour_audio(600, 155.0, 205.0, 145.0);
+
+    let scorer = PhonemeCtcMoraScorer::new(DualClipCtcBackend);
+    let thresholds = ScoreThresholds::default();
+
+    for mode in [
+        PracticeMode::MoraPurity,
+        PracticeMode::PitchAccent,
+        PracticeMode::CombinedShadowing,
+    ] {
+        let eval = evaluate_practice_take(PracticeEvaluationInput {
+            card: &card,
+            mode,
+            target_clip: PracticeTargetClip::Sentence,
+            scored_audio: user_sentence.clone(),
+            reference_audio: Some(ref_sentence.clone()),
+            reference_path: None,
+            thresholds: &thresholds,
+            duration_ms: 1600,
+            mora_scorer: Some(&scorer),
+        })?;
+
+        if mode != PracticeMode::PitchAccent {
+            let mora_eval = eval
+                .mora_evaluation
+                .as_ref()
+                .expect("mora evaluation should exist");
+            let expected_seq: String = mora_eval
+                .attempts
+                .iter()
+                .map(|a| a.expected_kana.as_str())
+                .collect();
+            assert_eq!(expected_seq, "わたしわにほんごおべんきょおしています");
+            assert_eq!(mora_eval.attempts.len(), 18);
+            assert!((mora_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        }
+
+        if mode != PracticeMode::MoraPurity {
+            let pitch = eval
+                .pitch_analysis
+                .as_ref()
+                .expect("pitch analysis should exist");
+            let mora_pitch = pitch
+                .mora_pitch
+                .as_ref()
+                .expect("sentence mode should restore mora-aligned pitch transitions");
+            assert_eq!(mora_pitch.morae.len(), 18);
+            assert_eq!(mora_pitch.morae[0].kana, "わ");
+            assert_eq!(mora_pitch.morae[17].kana, "す");
+        }
+    }
+
+    // Word Audio continues to populate mora-aligned pitch transitions for word morae in both modes.
+    for mode in [PracticeMode::PitchAccent, PracticeMode::CombinedShadowing] {
+        let word_eval = evaluate_practice_take(PracticeEvaluationInput {
+            card: &card,
+            mode,
+            target_clip: PracticeTargetClip::Word,
+            scored_audio: user_word.clone(),
+            reference_audio: Some(ref_word.clone()),
+            reference_path: None,
+            thresholds: &thresholds,
+            duration_ms: 600,
+            mora_scorer: Some(&scorer),
+        })?;
+        let mora_pitch = word_eval
+            .pitch_analysis
+            .as_ref()
+            .and_then(|p| p.mora_pitch.as_ref())
+            .expect("word mode should populate mora-aligned pitch transitions");
+        let pitch_morae: String = mora_pitch.morae.iter().map(|m| m.kana.as_str()).collect();
+        assert_eq!(pitch_morae, "にほんご");
+    }
+
+    // UI panels render cleanly for DeriveFromReferenceAudio both before and after evaluation.
+    let shadowing_eval = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::CombinedShadowing,
+        target_clip: PracticeTargetClip::Sentence,
+        scored_audio: user_sentence,
+        reference_audio: Some(ref_sentence),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 1600,
+        mora_scorer: Some(&scorer),
+    })?;
+    let mut app = KotodamaApp::default();
+    let _ = app.update(Message::CloseSetupModal);
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+    let _ = app.update(Message::SelectPracticeMode(PracticeMode::CombinedShadowing));
+    app.practice_state.begin_session(
+        vec![card.clone()],
+        PracticeMode::CombinedShadowing,
+        false,
+        false,
+        Some(1),
+    );
+    app.practice_state.switch_target_clip(PracticeTargetClip::Sentence);
+    for pref in [
+        crate::models::ThemePreference::Light,
+        crate::models::ThemePreference::Dark,
+    ] {
+        app.settings.theme_preference = pref;
+        let _before = app.view();
+    }
+    let _ = app.update(Message::PracticeTakeEvaluated {
+        take_generation: app.practice_state.take_generation,
+        result: Ok(shadowing_eval),
+    });
+    assert_eq!(app.practice_state.selected_mora_index, Some(0));
+    let _after = app.view();
 
     Ok(())
 }
