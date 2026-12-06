@@ -426,6 +426,50 @@ fn compute_semitone_bounds(reference: &[Option<f32>], user: &[Option<f32>]) -> (
     (min_st, max_st)
 }
 
+fn trim_shared_outer_unvoiced<'a>(
+    reference: &'a [Option<f32>],
+    user: &'a [Option<f32>],
+) -> (&'a [Option<f32>], &'a [Option<f32>]) {
+    if reference.is_empty() {
+        return (reference, user);
+    }
+
+    if user.is_empty() {
+        let first = reference
+            .iter()
+            .position(|v| v.is_some_and(f32::is_finite))
+            .unwrap_or(0);
+        let last = reference
+            .iter()
+            .rposition(|v| v.is_some_and(f32::is_finite))
+            .unwrap_or(reference.len().saturating_sub(1));
+        if first <= last {
+            return (&reference[first..=last], user);
+        }
+        return (reference, user);
+    }
+
+    if reference.len() != user.len() {
+        return (reference, user);
+    }
+
+    let first = (0..reference.len())
+        .find(|&idx| {
+            reference[idx].is_some_and(f32::is_finite) || user[idx].is_some_and(f32::is_finite)
+        })
+        .unwrap_or(0);
+    let last = (0..reference.len())
+        .rfind(|&idx| {
+            reference[idx].is_some_and(f32::is_finite) || user[idx].is_some_and(f32::is_finite)
+        })
+        .unwrap_or(reference.len().saturating_sub(1));
+    if first <= last {
+        (&reference[first..=last], &user[first..=last])
+    } else {
+        (reference, user)
+    }
+}
+
 fn map_contour_points(
     contour: &[Option<f32>],
     plot: Rectangle,
@@ -597,8 +641,10 @@ impl canvas::Program<Message> for PitchContourProgram<'_> {
                 });
             }
 
-            let ref_segments = map_contour_points(self.reference_semitones, plot, min_st, max_st);
-            let user_segments = map_contour_points(self.user_semitones, plot, min_st, max_st);
+            let (trimmed_ref, trimmed_user) =
+                trim_shared_outer_unvoiced(self.reference_semitones, self.user_semitones);
+            let ref_segments = map_contour_points(trimmed_ref, plot, min_st, max_st);
+            let user_segments = map_contour_points(trimmed_user, plot, min_st, max_st);
 
             if ref_segments.is_empty() && user_segments.is_empty() {
                 frame.fill_text(canvas::Text {
@@ -1287,7 +1333,11 @@ fn render_mora_panel<'a>(
             18,
             colors,
         ),
-        MoraTargetResolution::Ready { kana, is_sentence } => {
+        MoraTargetResolution::Ready {
+            kana,
+            is_sentence,
+            fallback_note,
+        } => {
             let morae = segment_kana_into_morae(&kana);
             let scope_label = if is_sentence { "Sentence" } else { "Word" };
 
@@ -1318,6 +1368,15 @@ fn render_mora_panel<'a>(
                 .align_y(Alignment::Center),
             ]
             .spacing(12);
+
+            if let Some(note) = fallback_note {
+                content = content.push(
+                    container(text(note).size(12).color(colors.text_muted))
+                        .width(Length::Fill)
+                        .padding([8, 12])
+                        .style(theme::muted_card_style),
+                );
+            }
 
             content = content.push(render_mora_chips_row(
                 &morae,
@@ -1533,7 +1592,11 @@ fn render_pitch_panel<'a>(
     };
     let (user_semitones, user_median_label) = match pitch_analysis {
         Some(analysis) => (
-            analysis.user_semitones.as_slice(),
+            if !analysis.aligned_user_semitones.is_empty() {
+                analysis.aligned_user_semitones.as_slice()
+            } else {
+                analysis.user_semitones.as_slice()
+            },
             format!("Your Take ({:.0} Hz median)", analysis.user_median_hz),
         ),
         None => (empty_slice, "Your Take (pending)".to_string()),
@@ -1789,7 +1852,11 @@ fn render_shadowing_panel<'a>(
             16,
             colors,
         ),
-        MoraTargetResolution::Ready { kana, is_sentence } => {
+        MoraTargetResolution::Ready {
+            kana,
+            is_sentence,
+            fallback_note,
+        } => {
             let morae = segment_kana_into_morae(&kana);
             let scope_label = if is_sentence { "Sentence" } else { "Word" };
             let mut mora_col = column![
@@ -1815,9 +1882,24 @@ fn render_shadowing_panel<'a>(
                     .color(colors.sage),
                 ]
                 .align_y(Alignment::Center),
-                render_mora_chips_row(&morae, attempts, state.selected_mora_index, colors),
             ]
             .spacing(10);
+
+            if let Some(note) = fallback_note {
+                mora_col = mora_col.push(
+                    container(text(note).size(12).color(colors.text_muted))
+                        .width(Length::Fill)
+                        .padding([8, 12])
+                        .style(theme::muted_card_style),
+                );
+            }
+
+            mora_col = mora_col.push(render_mora_chips_row(
+                &morae,
+                attempts,
+                state.selected_mora_index,
+                colors,
+            ));
 
             mora_col = maybe_push_heard_phonemes(mora_col, state, colors);
 

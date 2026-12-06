@@ -226,6 +226,9 @@ pub struct PitchAnalysis {
     pub reference_semitones: Vec<Option<f32>>,
     /// User F0 values normalized to semitones relative to user median (`None` = unvoiced).
     pub user_semitones: Vec<Option<f32>>,
+    /// User semitone contour warped onto the reference frame timeline for Canvas overlay alignment.
+    #[serde(default)]
+    pub aligned_user_semitones: Vec<Option<f32>>,
     /// Dynamic Time Warping alignment distance between shape-normalized contours.
     pub dtw_distance: f32,
     /// Overall pitch accent error percentage in the range `0.0..=100.0`.
@@ -268,6 +271,7 @@ impl PitchAnalysis {
         Ok(Self {
             reference_semitones,
             user_semitones,
+            aligned_user_semitones: Vec::new(),
             dtw_distance,
             pitch_error_percent,
             reference_median_hz,
@@ -275,6 +279,12 @@ impl PitchAnalysis {
             analyzed_at,
             mora_pitch: None,
         })
+    }
+
+    /// Attaches a user semitone contour aligned to the reference timeline for overlay rendering.
+    pub fn with_aligned_user_semitones(mut self, aligned: Vec<Option<f32>>) -> Self {
+        self.aligned_user_semitones = aligned;
+        self
     }
 
     /// Attaches a [`MoraPitchAnalysis`] and updates `pitch_error_percent` with the blended error.
@@ -586,6 +596,15 @@ pub struct MoraEquivalenceRule {
     pub allows_vowel_devoicing: bool,
 }
 
+/// Forced-alignment mora spans and observed dominant CTC phonemes extracted from reference audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceMoraAlignment {
+    /// Per-mora acoustic time spans aligned to the reference audio.
+    pub mora_spans: Vec<MoraTimeSpan>,
+    /// Dominant non-blank CTC phoneme sequence observed within each mora span of the reference audio.
+    pub observed_mora_phonemes: Vec<Vec<String>>,
+}
+
 /// Input payload passed to a pluggable mora scorer implementation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoraScoreRequest {
@@ -595,6 +614,8 @@ pub struct MoraScoreRequest {
     pub target_kana_sequence: String,
     /// Whether the target reading represents a sentence rather than an isolated word.
     pub is_sentence: bool,
+    /// Optional dominant phoneme realizations observed in the reference audio per mora.
+    pub reference_mora_phonemes: Option<Vec<Vec<String>>>,
     /// Trimmed mono or stereo user microphone recording.
     pub user_audio: DecodedAudio,
     /// UTC timestamp when the recording was captured.
@@ -646,8 +667,10 @@ pub enum MoraTargetResolution {
         kana: String,
         /// Whether this reading represents the example sentence rather than the base word.
         is_sentence: bool,
+        /// Optional non-blocking note when falling back from an unannotated sentence to base word kana.
+        fallback_note: Option<String>,
     },
-    /// Sentence clip is selected, but the sentence contains unannotated kanji and no sentence kana field is mapped.
+    /// Sentence clip is selected, but neither the sentence nor the base word has a scorable kana reading.
     MissingSentenceKana {
         /// Raw example sentence text that lacks a full kana reading.
         sentence_text: String,

@@ -1311,7 +1311,40 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         assert_eq!(mora_eval.attempts.len(), 5);
     }
 
+    // When sentence_kana is missing and sentence has unannotated kanji, cards with valid word_kana
+    // fall back non-blockingly instead of refusing practice.
     card.sentence_kana = None;
+    let fallback_mora = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::MoraPurity,
+        target_clip: PracticeTargetClip::Sentence,
+        scored_audio: make_tone(205.0),
+        reference_audio: Some(make_tone(185.0)),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 600,
+        mora_scorer: Some(&scorer),
+    })?;
+    let fallback_mora_eval = fallback_mora
+        .mora_evaluation
+        .expect("fallback mora evaluation should succeed using word kana");
+    assert_eq!(fallback_mora_eval.attempts.len(), 2);
+
+    let fallback_pitch = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::PitchAccent,
+        target_clip: PracticeTargetClip::Sentence,
+        scored_audio: make_tone(205.0),
+        reference_audio: Some(make_tone(185.0)),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 600,
+        mora_scorer: Some(&scorer),
+    })?;
+    assert!(fallback_pitch.pitch_analysis.is_some());
+
+    // Only when neither sentence nor base word has scorable kana does it return an error.
+    card.kana.clear();
     let missing = evaluate_practice_take(PracticeEvaluationInput {
         card: &card,
         mode: PracticeMode::MoraPurity,

@@ -1055,8 +1055,25 @@ pub(crate) fn evaluate_practice_take(
     };
 
     let target_resolution = match mora::resolve_card_mora_target(input.card, input.target_clip) {
-        MoraTargetResolution::Ready { kana, is_sentence } => Some((kana, is_sentence)),
+        MoraTargetResolution::Ready {
+            kana,
+            is_sentence,
+            fallback_note,
+        } => Some((kana, is_sentence, fallback_note.is_none())),
         MoraTargetResolution::MissingSentenceKana { .. } => None,
+    };
+
+    let ref_alignment = if let (Some(scorer), Some(ref_buf), Some((kana, is_sentence, true))) = (
+        input.mora_scorer,
+        reference.as_ref(),
+        target_resolution.as_ref(),
+    ) {
+        scorer
+            .analyze_reference_morae(kana, ref_buf, *is_sentence)
+            .ok()
+            .flatten()
+    } else {
+        None
     };
 
     let mora_evaluation = match input.mode {
@@ -1066,7 +1083,7 @@ pub(crate) fn evaluate_practice_take(
                     "Japanese phoneme model is not ready yet. Download it in Settings or wait for the first-run download to finish."
                 )
             })?;
-            let (kana, is_sentence) = target_resolution.as_ref().ok_or_else(|| {
+            let (kana, is_sentence, _) = target_resolution.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "No kana reading is available for this sentence. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch back to Word Audio."
                 )
@@ -1075,6 +1092,9 @@ pub(crate) fn evaluate_practice_take(
                 card_id: input.card.card_id,
                 target_kana_sequence: kana.clone(),
                 is_sentence: *is_sentence,
+                reference_mora_phonemes: ref_alignment
+                    .as_ref()
+                    .map(|a| a.observed_mora_phonemes.clone()),
                 user_audio: input.scored_audio.clone(),
                 recorded_at: now,
             })?)
@@ -1091,9 +1111,15 @@ pub(crate) fn evaluate_practice_take(
                 )
             })?;
             let pitch_cfg = PitchExtractionConfig::default();
-            if let (Some(scorer), Some((kana, is_sentence))) =
-                (input.mora_scorer, target_resolution.as_ref())
-            {
+            if let (
+                Some(scorer),
+                Some((kana, is_sentence, true)),
+                Some(ref_align),
+            ) = (
+                input.mora_scorer,
+                target_resolution.as_ref(),
+                ref_alignment.as_ref(),
+            ) {
                 let user_spans = mora_evaluation
                     .as_ref()
                     .map(|m| m.mora_spans.clone())
@@ -1104,15 +1130,11 @@ pub(crate) fn evaluate_practice_take(
                             .ok()
                             .flatten()
                     });
-                let ref_spans = scorer
-                    .align_morae(kana, ref_buf, *is_sentence)
-                    .ok()
-                    .flatten();
                 Some(pitch::score_pitch_with_mora_alignment(
                     ref_buf,
                     &input.scored_audio,
                     &pitch_cfg,
-                    ref_spans.as_deref(),
+                    Some(&ref_align.mora_spans),
                     user_spans.as_deref(),
                 )?)
             } else {
