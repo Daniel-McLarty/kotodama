@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! UI-independent domain logic, Anki ingestion, audio DSP, scoring, and sync-safe storage for Kotodama.
+
+/// Safe Anki collection readers and audio quality pre-flight validators.
+pub mod anki;
+/// Pure-Rust audio decoding and digital signal processing (YIN, DTW, resampling, WSOLA).
+pub mod audio;
+/// Domain-scoped models for Anki decks, audio buffers, scoring, storage, and UI state.
+pub mod models;
+/// Japanese mora CTC-GOP scoring, pitch-accent analysis, model caching, and FSRS scheduling.
+pub mod scoring;
+/// Local SQLite persistence, settings/workspace config helpers, and CSV/JSON exporters.
+pub mod storage;
