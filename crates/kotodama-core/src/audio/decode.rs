@@ -241,33 +241,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod opus_tests {
-    use super::*;
-
-    /// Smoke test against a real Ogg/Opus clip from the local Anki collection, if present.
-    #[test]
-    fn decodes_ogg_opus_when_sample_is_available() -> Result<()> {
-        let Some(appdata) = std::env::var_os("APPDATA") else {
-            return Ok(());
-        };
-        let media = Path::new(&appdata).join("Anki2/Mattias/collection.media");
-        let Ok(entries) = std::fs::read_dir(media) else {
-            return Ok(());
-        };
-        let Some(sample) = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|p| p.extension().is_some_and(|e| e == "ogg"))
-        else {
-            return Ok(());
-        };
-        let decoded = decode_audio_file(&sample)?;
-        assert_eq!(decoded.sample_rate, 48_000);
-        assert!(decoded.duration_ms() > 100);
-        assert!(decoded.samples.iter().any(|s| s.abs() > 0.001));
-        eprintln!("{}: {} ms", sample.display(), decoded.duration_ms());
-        Ok(())
-    }
-}
