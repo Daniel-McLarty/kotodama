@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-06
+
+### Added
+- **Cargo Workspace Architecture (`crates/kotodama-core`, `crates/kotodama-desktop`)**:
+  - Extracted all UI-independent domain logic (`models`, `anki`, `audio::decode`, `audio::dsp`, `scoring`, `storage`) into `kotodama-core` with zero dependencies on `iced`, `cpal`, `rodio`, or `rfd`.
+  - Moved the Iced desktop application and `cpal`/`rodio` audio I/O into `kotodama-desktop` (`[[bin]] name = "kotodama"`), preserving release binary paths and packaging metadata.
+- **Sync-Safe SQLite Schema & Audio Content Hashing (`crates/kotodama-core/src/storage/db/`, `crates/kotodama-core/src/anki/validator.rs`)**:
+  - Added backwards-compatible SQLite migrations introducing `sync_meta` (persistent client `device_id` UUID v4), `app_settings`, `event_id` + `device_id` on `review_logs` and `mora_attempts` (with `review_event_id` linkage and unique indexes), `updated_at_ms` + `deleted` tombstones on mutable tables, and `audio_sha256` / `sentence_audio_sha256` on `imported_cards`.
+  - Added SHA-256 content hashing (`compute_file_sha256`) during audio pre-flight validation so incremental Anki syncs detect updated audio files even when filenames stay the same.
+- **Deterministic FSRS Replay & Multi-Device Merge (`crates/kotodama-core/src/scoring/fsrs_bridge.rs`, `crates/kotodama-core/src/storage/db/sync.rs`)**:
+  - Extracted shared `FsrsScheduler::apply_rating` and added `replay_card_history`, `replay_all_cards`, `KotodamaDb::rebuild_fsrs_states_from_review_logs`, and `KotodamaDb::rebuild_kana_confusion_counts`.
+  - Added idempotent `KotodamaDb::merge_review_events` (deduplicating by `event_id` and replaying affected cards deterministically) and Last-Write-Wins (LWW) tombstone merge helpers for exclusions, field mappings, and settings.
+
+### Changed
+- **Storage Modularization & CI/Packaging Workflows**:
+  - Split `storage/db.rs` into `storage/db/{mod.rs, migrations.rs, sync.rs}`.
+  - Updated `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `packaging/arch/PKGBUILD` for `--workspace` / `-p kotodama-desktop` builds and added an automated `kotodama-core` dependency purity check in CI.
+
 ## [1.1.3] - 2026-12-05
 
 ### Fixed

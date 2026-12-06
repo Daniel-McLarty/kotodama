@@ -85,10 +85,10 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - [x] Add mora-aligned pitch evaluation by projecting HuBERT CTC forced-alignment frame spans from `src/scoring/mora.rs` onto the $F_0$ contour, comparing per-mora median pitch transitions (rise / flat / drop) between reference and user audio, and surfacing which mora dropped early or late in the Practice UI.
   - [x] Add synthetic and fixture-based unit tests verifying that (a) identical accent shapes at different expressiveness ranges score highly, and (b) swapped accent patterns (e.g., High-Low vs. Low-High) are decisively penalized.
 
-- [ ] **Phase 13: Cargo Workspace Extraction & Sync-Safe SQLite Schema (`v1.1.4`)**
-  - Convert the repo into a Cargo workspace: `crates/kotodama-core` (pure Rust library: `models`, `anki`, `dsp`, `scoring`, `storage`) and `crates/kotodama-desktop` (`ui`, `audio/capture`, `audio/playback`, packaging). Verify CI, `PKGBUILD`, and release workflows stay green.
-  - Add a backwards-compatible SQLite migration adding `event_id` (UUID), `device_id`, `updated_at_ms` + `deleted` tombstones on mutable tables, and `audio_sha256` on imported cards.
-  - Implement deterministic FSRS state replay from the append-only review log with migration and merge unit tests.
+- [x] **Phase 13: Cargo Workspace Extraction & Sync-Safe SQLite Schema (`v1.1.4`)**
+  - [x] Convert the repo into a Cargo workspace: `crates/kotodama-core` (pure Rust library: `models`, `anki`, `dsp`, `scoring`, `storage`) and `crates/kotodama-desktop` (`ui`, `audio/capture`, `audio/playback`, packaging). Verify CI, `PKGBUILD`, and release workflows stay green.
+  - [x] Add a backwards-compatible SQLite migration adding `event_id` (UUID), `device_id`, `updated_at_ms` + `deleted` tombstones on mutable tables, and `audio_sha256` on imported cards.
+  - [x] Implement deterministic FSRS state replay from the append-only review log with migration and merge unit tests.
 
 - [ ] **Phase 14: Desktop Local WiFi Sync Server (`v1.2.0`)**
   - Implement a local LAN sync module (`sync/` in `kotodama-core` + embedded HTTP host in `kotodama-desktop`) with mDNS discovery and one-time QR pairing token auth.

@@ -1,4 +1,4 @@
-# Kotodama (`v1.1.3`)
+# Kotodama (`v1.1.4`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 
@@ -122,6 +122,10 @@ Open **Settings → Microphone & VAD Calibration** before your first speaking se
 
 ## Building from Source
 
+Kotodama is structured as a Cargo workspace:
+- `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia audio decoding, DSP/WSOLA, phoneme/pitch scoring, FSRS scheduling, and sync-safe SQLite storage.
+- `crates/kotodama-desktop`: Native Iced desktop app and `cpal`/`rodio` audio capture and playback.
+
 ### Prerequisites
 
 - Rust stable toolchain (`rustc` / `cargo`)
@@ -135,16 +139,16 @@ sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev lib
 ### Run & Build
 
 ```bash
-cargo run
-cargo build --release --locked
+cargo run -p kotodama-desktop
+cargo build --release --locked -p kotodama-desktop
 ```
 
 ### Verification Checks
 
 ```bash
-cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
 ## License
