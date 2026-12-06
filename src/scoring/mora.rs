@@ -13,8 +13,8 @@ use crate::audio::dsp;
 #[cfg(test)]
 use crate::models::{KanaMistakeEntry, KanaStats};
 use crate::models::{
-    AnkiCard, CtcLogitsMatrix, MoraAttempt, MoraEquivalenceRule, MoraEvaluation, MoraScoreRequest,
-    MoraTargetResolution, PhoneticRealization, PracticeTargetClip,
+    AnkiCard, CtcLogitsMatrix, DecodedAudio, MoraAttempt, MoraEquivalenceRule, MoraEvaluation,
+    MoraScoreRequest, MoraTargetResolution, MoraTimeSpan, PhoneticRealization, PracticeTargetClip,
 };
 
 const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -36,6 +36,15 @@ pub trait MoraScorer: Send + Sync {
 
     /// Evaluates a user audio recording against the target kana sequence.
     fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation>;
+
+    /// Aligns `audio` to `target_kana_sequence` via forced alignment, returning per-mora time spans.
+    fn align_morae(
+        &self,
+        _target_kana_sequence: &str,
+        _audio: &DecodedAudio,
+    ) -> Result<Option<Vec<MoraTimeSpan>>> {
+        Ok(None)
+    }
 }
 
 /// Acoustic phoneme recognition backend producing frame-level CTC logits for Japanese speech.
@@ -70,6 +79,24 @@ impl<B: PhonemeCtcBackend> PhonemeCtcMoraScorer<B> {
     fn backend(&self) -> &B {
         &self.backend
     }
+
+    fn infer_padded_ctc_logits(&self, audio: &DecodedAudio) -> Result<(CtcLogitsMatrix, f32)> {
+        if audio.sample_rate == 0 || audio.channels == 0 {
+            bail!("Audio buffer must have positive sample rate and channel count");
+        }
+
+        let mono = audio.to_mono();
+        if mono.is_empty() {
+            bail!("Audio buffer contains no samples for phoneme CTC alignment");
+        }
+
+        let audio_duration_ms = (mono.len() as f32 * 1000.0) / audio.sample_rate as f32;
+        let mono_16k =
+            dsp::resample_mono(&mono, audio.sample_rate, TARGET_SAMPLE_RATE_HZ)?;
+        let padded = dsp::pad_silence(&mono_16k, TARGET_SAMPLE_RATE_HZ, EDGE_SILENCE_PAD_MS);
+        let logits = self.backend.infer_logits(&padded)?;
+        Ok((logits, audio_duration_ms))
+    }
 }
 
 impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
@@ -78,24 +105,12 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
     }
 
     fn score_morae(&self, request: &MoraScoreRequest) -> Result<MoraEvaluation> {
-        if request.user_audio.sample_rate == 0 || request.user_audio.channels == 0 {
-            bail!("User audio must have positive sample rate and channel count");
-        }
-
         let morae = segment_kana_into_morae(&request.target_kana_sequence);
         if morae.is_empty() {
             bail!("Target kana sequence contains no scorable morae");
         }
 
-        let mono = request.user_audio.to_mono();
-        if mono.is_empty() {
-            bail!("User recording contains no audio samples for mora scoring");
-        }
-
-        let mono_16k =
-            dsp::resample_mono(&mono, request.user_audio.sample_rate, TARGET_SAMPLE_RATE_HZ)?;
-        let padded = dsp::pad_silence(&mono_16k, TARGET_SAMPLE_RATE_HZ, EDGE_SILENCE_PAD_MS);
-        let logits = self.backend.infer_logits(&padded)?;
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&request.user_audio)?;
 
         score_ctc_logits_for_segmented_morae(
             request.card_id,
@@ -103,7 +118,44 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
             &logits,
             request.recorded_at,
             self.name(),
+            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
         )
+    }
+
+    fn align_morae(
+        &self,
+        target_kana_sequence: &str,
+        audio: &DecodedAudio,
+    ) -> Result<Option<Vec<MoraTimeSpan>>> {
+        let morae = segment_kana_into_morae(target_kana_sequence);
+        if morae.is_empty() {
+            return Ok(None);
+        }
+
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(audio)?;
+        if logits.frames == 0 {
+            return Ok(None);
+        }
+
+        let token_index = build_token_index(&logits.vocab);
+        let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index)?;
+        let (log_probs, _) = compute_frame_log_softmax(&logits);
+        let unit_spans = viterbi_forced_align_units(
+            logits.frames,
+            logits.vocab_size,
+            logits.blank_id,
+            &log_probs,
+            &units,
+        );
+
+        Ok(Some(build_mora_time_spans(
+            &mora_plans,
+            &units,
+            &unit_spans,
+            logits.frames,
+            audio_duration_ms,
+            EDGE_SILENCE_PAD_MS as f32,
+        )))
     }
 }
 
@@ -206,7 +258,7 @@ pub(crate) fn score_ctc_logits_for_morae(
         bail!("Target kana sequence contains no scorable morae");
     }
 
-    score_ctc_logits_for_segmented_morae(card_id, &morae, matrix, recorded_at, scorer_name)
+    score_ctc_logits_for_segmented_morae(card_id, &morae, matrix, recorded_at, scorer_name, None)
 }
 
 fn score_ctc_logits_for_segmented_morae(
@@ -215,6 +267,7 @@ fn score_ctc_logits_for_segmented_morae(
     matrix: &CtcLogitsMatrix,
     recorded_at: DateTime<Utc>,
     scorer_name: &str,
+    timing: Option<(f32, f32)>,
 ) -> Result<MoraEvaluation> {
     if matrix.vocab_size == 0 || matrix.vocab.len() != matrix.vocab_size {
         bail!(
@@ -281,6 +334,16 @@ fn score_ctc_logits_for_segmented_morae(
         matrix.blank_id,
         &log_probs,
         &units,
+    );
+    let (audio_duration_ms, edge_pad_ms) =
+        timing.unwrap_or_else(|| (matrix.frames as f32 * 20.0, 0.0));
+    let mora_spans = build_mora_time_spans(
+        &mora_plans,
+        &units,
+        &unit_spans,
+        matrix.frames,
+        audio_duration_ms,
+        edge_pad_ms,
     );
 
     let mut unit_stats = Vec::with_capacity(units.len());
@@ -419,7 +482,7 @@ fn score_ctc_logits_for_segmented_morae(
         scorer_name: scorer_name.to_string(),
         accepted_allophone_notes,
         recognized_phonemes,
-        mora_spans: Vec::new(),
+        mora_spans,
     })
 }
 
@@ -1321,6 +1384,76 @@ fn viterbi_forced_align_units(
     }
 
     spans
+}
+
+fn build_mora_time_spans(
+    mora_plans: &[MoraPlan],
+    units: &[TargetPhonemeUnit],
+    unit_spans: &[(usize, usize)],
+    total_frames: usize,
+    audio_duration_ms: f32,
+    edge_pad_ms: f32,
+) -> Vec<MoraTimeSpan> {
+    if total_frames == 0 || mora_plans.is_empty() {
+        return Vec::new();
+    }
+
+    let safe_duration_ms = audio_duration_ms.max(0.0);
+    let padded_duration_ms = safe_duration_ms + 2.0 * edge_pad_ms.max(0.0);
+    let frame_dur_ms = if padded_duration_ms > 0.0 {
+        padded_duration_ms / total_frames as f32
+    } else {
+        0.0
+    };
+
+    let frames_to_ms = |sf: usize, ef: usize| -> (f32, f32) {
+        let start_ms = (sf as f32 * frame_dur_ms - edge_pad_ms).clamp(0.0, safe_duration_ms);
+        let end_ms =
+            ((ef + 1) as f32 * frame_dur_ms - edge_pad_ms).clamp(start_ms, safe_duration_ms);
+        (start_ms, end_ms)
+    };
+
+    mora_plans
+        .iter()
+        .map(|plan| {
+            let start_frame = unit_spans
+                .get(plan.unit_range.start)
+                .map_or(0, |s| s.0);
+            let end_frame = plan
+                .unit_range
+                .end
+                .checked_sub(1)
+                .and_then(|idx| unit_spans.get(idx))
+                .map_or(start_frame, |s| s.1);
+            let (start_ms, end_ms) = frames_to_ms(start_frame, end_frame);
+
+            let mut nuc_start_frame: Option<usize> = None;
+            let mut nuc_end_frame: Option<usize> = None;
+            for unit_idx in plan.unit_range.clone() {
+                if units.get(unit_idx).is_some_and(|u| u.is_vowel)
+                    && let Some(&(sf, ef)) = unit_spans.get(unit_idx)
+                {
+                    nuc_start_frame = Some(nuc_start_frame.map_or(sf, |cur| cur.min(sf)));
+                    nuc_end_frame = Some(nuc_end_frame.map_or(ef, |cur| cur.max(ef)));
+                }
+            }
+            let (nucleus_start_ms, nucleus_end_ms) = match (nuc_start_frame, nuc_end_frame) {
+                (Some(nsf), Some(nef)) => frames_to_ms(nsf, nef),
+                _ => (start_ms, end_ms),
+            };
+
+            MoraTimeSpan {
+                kana: plan.kana.clone(),
+                start_ms,
+                end_ms,
+                nucleus_start_ms,
+                nucleus_end_ms,
+                start_frame,
+                end_frame,
+                total_frames,
+            }
+        })
+        .collect()
 }
 
 fn proportional_fallback_spans(frames: usize, unit_count: usize) -> Vec<(usize, usize)> {
@@ -2305,6 +2438,47 @@ mod tests {
             blank_id: 0,
         };
         assert!(score_ctc_logits_for_morae(1, "あ", &malformed, now_ts(), "bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn align_morae_and_mora_evaluation_emit_ordered_unpadded_time_spans() -> Result<()> {
+        let hashi_logits = synthesize_ctc_logits(&[("h", 2), ("a", 4), ("sh", 2), ("i", 4)]);
+        let backend = RecordingMockCtcBackend {
+            response_logits: hashi_logits,
+            observed_inputs: Mutex::new(Vec::new()),
+        };
+        let scorer = PhonemeCtcMoraScorer::new(backend);
+        let audio = DecodedAudio {
+            samples: vec![0.1; 16_000 * 600 / 1000],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+
+        let aligned = scorer
+            .align_morae("はし", &audio)?
+            .expect("phoneme CTC scorer should return mora spans");
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].kana, "は");
+        assert_eq!(aligned[1].kana, "し");
+
+        for span in &aligned {
+            assert!(span.start_ms >= 0.0 && span.end_ms <= 600.0 + 1e-3);
+            assert!(span.start_ms <= span.nucleus_start_ms);
+            assert!(span.nucleus_start_ms <= span.nucleus_end_ms);
+            assert!(span.nucleus_end_ms <= span.end_ms + 1e-3);
+            assert!(span.start_frame <= span.end_frame);
+            assert!(span.end_frame < span.total_frames);
+        }
+        assert!(aligned[0].end_ms <= aligned[1].start_ms + 1e-3);
+
+        let eval = scorer.score_morae(&MoraScoreRequest {
+            card_id: 42,
+            target_kana_sequence: "はし".to_string(),
+            user_audio: audio,
+            recorded_at: now_ts(),
+        })?;
+        assert_eq!(eval.mora_spans, aligned);
         Ok(())
     }
 }
