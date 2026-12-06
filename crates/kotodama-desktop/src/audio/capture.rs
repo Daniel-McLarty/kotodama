@@ -726,6 +726,16 @@ where
                 }
             },
             move |err| {
+                // Glitches and automatic reroutes leave the stream running; only report
+                // errors that actually end capture.
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::Xrun
+                        | cpal::ErrorKind::RealtimeDenied
+                        | cpal::ErrorKind::DeviceChanged
+                ) {
+                    return;
+                }
                 on_error(format!("Microphone stream error: {err}"));
             },
             None,
