@@ -48,13 +48,19 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify kotodama-core dependency purity
+        if: runner.os == 'Linux'
+        run: |
+          TREE="$(cargo tree -p kotodama-core --locked)"
+          ! echo "$TREE" | grep -Eq '(^|[[:space:]])(iced|cpal|rodio|rfd) v'
+
       - name: Run unit and integration tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build documentation with warnings as errors
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --locked
+        run: cargo doc --workspace --no-deps --locked

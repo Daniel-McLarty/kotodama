@@ -29,14 +29,14 @@ build() {
   cd "${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --locked --release
+  cargo build --locked --release -p kotodama-desktop
 }
 
 check() {
   cd "${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo test --locked
+  cargo test --locked --workspace
 }
 
 package() {

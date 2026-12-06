@@ -53,18 +53,18 @@ jobs:
         run: cargo binstall --no-confirm cargo-packager cargo-generate-rpm
 
       - name: Build optimized release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked -p kotodama-desktop
 
       - name: Package .deb
-        run: cargo packager --release --formats deb
+        run: (cd crates/kotodama-desktop && cargo packager --release --formats deb)
 
       - name: Package .AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          if ! cargo packager --release --formats appimage; then
+          if ! (cd crates/kotodama-desktop && cargo packager --release --formats appimage); then
             chmod 755 "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
-            if ! cargo packager --release --formats appimage; then
+            if ! (cd crates/kotodama-desktop && cargo packager --release --formats appimage); then
               APPIMAGE_DIR="target/packager/.cargo-packager/appimage"
               chmod -R a+rX "${APPIMAGE_DIR}/kotodama.AppDir"
               chmod 755 "${APPIMAGE_DIR}/kotodama.AppDir/AppRun"
@@ -77,7 +77,7 @@ jobs:
           fi
 
       - name: Package .rpm
-        run: cargo generate-rpm
+        run: cargo generate-rpm -p crates/kotodama-desktop
 
       - name: Collect Linux packages
         run: |
@@ -159,10 +159,17 @@ jobs:
         run: cargo binstall --no-confirm cargo-packager
 
       - name: Build optimized release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked -p kotodama-desktop --target x86_64-pc-windows-msvc
 
       - name: Package NSIS (.exe) and WiX (.msi) installers
-        run: cargo packager --release --target x86_64-pc-windows-msvc --formats nsis,wix
+        shell: pwsh
+        run: |
+          Push-Location crates\kotodama-desktop
+          try {
+            cargo packager --release --target x86_64-pc-windows-msvc --formats nsis,wix
+          } finally {
+            Pop-Location
+          }
 
       - name: Collect Windows installers and portable archive
         shell: pwsh
@@ -222,10 +229,10 @@ jobs:
         run: cargo binstall --no-confirm cargo-packager
 
       - name: Build optimized release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked -p kotodama-desktop --target ${{ matrix.target }}
 
       - name: Package macOS .dmg bundle
-        run: cargo packager --release --target ${{ matrix.target }} --formats dmg
+        run: (cd crates/kotodama-desktop && cargo packager --release --target ${{ matrix.target }} --formats dmg)
 
       - name: Collect macOS .dmg artifact
         run: |
