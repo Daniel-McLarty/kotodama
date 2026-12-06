@@ -66,6 +66,159 @@ impl PracticeMode {
     }
 }
 
+/// Acoustic time span for a single mora projected from CTC forced alignment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoraTimeSpan {
+    /// Normalized hiragana mora label for this span.
+    pub kana: String,
+    /// Mora start time in unpadded audio milliseconds.
+    pub start_ms: f32,
+    /// Mora end time in unpadded audio milliseconds.
+    pub end_ms: f32,
+    /// Vowel nucleus start time in unpadded audio milliseconds (or full mora start when non-vocalic).
+    pub nucleus_start_ms: f32,
+    /// Vowel nucleus end time in unpadded audio milliseconds (or full mora end when non-vocalic).
+    pub nucleus_end_ms: f32,
+    /// Inclusive first CTC frame index inside the padded alignment matrix.
+    pub start_frame: usize,
+    /// Inclusive last CTC frame index inside the padded alignment matrix.
+    pub end_frame: usize,
+    /// Total frame count of the CTC alignment matrix.
+    pub total_frames: usize,
+}
+
+/// Direction of normalized pitch movement entering a mora relative to the previous voiced mora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PitchTransition {
+    /// First voiced mora establishing the reference pitch level.
+    Start,
+    /// Noticeable upward pitch transition (`Δz >= +0.55`).
+    Rise,
+    /// Level pitch continuation (`|Δz| < 0.55`).
+    Flat,
+    /// Noticeable downward pitch transition (`Δz <= -0.55`), indicating an accent drop or fall.
+    Drop,
+    /// Mora without voiced pitch frames (e.g., geminate `っ` or devoiced high vowel).
+    Unvoiced,
+}
+
+impl PitchTransition {
+    /// Human-readable label describing the pitch transition.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Rise => "Rise",
+            Self::Flat => "Flat",
+            Self::Drop => "Drop",
+            Self::Unvoiced => "Unvoiced",
+        }
+    }
+
+    /// Compact directional arrow glyph rendered on mora pitch chips.
+    pub const fn arrow(self) -> &'static str {
+        match self {
+            Self::Start => "•",
+            Self::Rise => "↗",
+            Self::Flat => "→",
+            Self::Drop => "↘",
+            Self::Unvoiced => "○",
+        }
+    }
+}
+
+/// Per-mora pitch level and transition comparison between reference and user audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoraPitchComparison {
+    /// Zero-based mora position within the utterance.
+    pub mora_index: usize,
+    /// Normalized hiragana mora label.
+    pub kana: String,
+    /// Median z-scored semitone value inside the reference mora span (`None` when unvoiced).
+    pub reference_median_z: Option<f32>,
+    /// Median z-scored semitone value inside the user mora span (`None` when unvoiced).
+    pub user_median_z: Option<f32>,
+    /// Median raw semitone value inside the reference mora span (`None` when unvoiced).
+    pub reference_median_semitones: Option<f32>,
+    /// Median raw semitone value inside the user mora span (`None` when unvoiced).
+    pub user_median_semitones: Option<f32>,
+    /// Pitch transition entering this mora in the reference utterance.
+    pub reference_transition: PitchTransition,
+    /// Pitch transition entering this mora in the user utterance.
+    pub user_transition: PitchTransition,
+    /// Whether the user's transition matches the reference transition.
+    pub transition_matched: bool,
+    /// Optional concise note highlighting early/late drops or mismatched transitions.
+    pub note: Option<String>,
+}
+
+/// High-level diagnosis of where the speaker placed the Japanese pitch accent downstep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentDropDiagnosis {
+    /// Neither reference nor user dropped steeply (flat / heiban-like contour matched).
+    MatchedUnaccented,
+    /// User placed the primary pitch drop on the same mora as the reference.
+    MatchedDrop {
+        /// Zero-based mora index of the matched drop.
+        mora_index: usize,
+        /// Kana of the mora where the drop occurred.
+        kana: String,
+    },
+    /// User dropped pitch earlier than the reference accent nucleus.
+    DroppedEarly {
+        /// Zero-based mora index where the user dropped pitch.
+        user_mora_index: usize,
+        /// Kana where the user dropped pitch.
+        user_kana: String,
+        /// Zero-based mora index where the reference dropped, if any.
+        expected_mora_index: Option<usize>,
+        /// Kana where the reference dropped, if any.
+        expected_kana: Option<String>,
+    },
+    /// User dropped pitch later than the reference accent nucleus.
+    DroppedLate {
+        /// Zero-based mora index where the user dropped pitch.
+        user_mora_index: usize,
+        /// Kana where the user dropped pitch.
+        user_kana: String,
+        /// Zero-based mora index where the reference dropped.
+        expected_mora_index: usize,
+        /// Kana where the reference dropped.
+        expected_kana: String,
+    },
+    /// Reference dropped pitch, but user stayed flat or rose throughout.
+    MissedDrop {
+        /// Zero-based mora index where the reference dropped.
+        expected_mora_index: usize,
+        /// Kana where the reference dropped.
+        expected_kana: String,
+    },
+    /// Reference had no drop, but user introduced an unexpected pitch drop.
+    UnexpectedDrop {
+        /// Zero-based mora index where the user dropped pitch.
+        user_mora_index: usize,
+        /// Kana where the user dropped pitch.
+        user_kana: String,
+    },
+    /// Drop placement matched or was absent, but one or more earlier/later transitions differed.
+    TransitionMismatch {
+        /// Number of mismatched comparable mora transitions.
+        mismatched_count: usize,
+    },
+}
+
+/// Mora-aligned pitch transition breakdown and accent drop timing diagnosis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoraPitchAnalysis {
+    /// Ordered per-mora pitch comparisons across the utterance.
+    pub morae: Vec<MoraPitchComparison>,
+    /// Percentage of comparable mora transitions matched (`0.0..=100.0`).
+    pub transition_accuracy_percent: f32,
+    /// Structured diagnosis of accent downstep timing.
+    pub drop_diagnosis: AccentDropDiagnosis,
+    /// Human-readable feedback summary displayed in the Practice UI.
+    pub feedback_summary: String,
+}
+
 /// Result of comparing user pitch contour against reference audio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PitchAnalysis {
@@ -73,7 +226,7 @@ pub struct PitchAnalysis {
     pub reference_semitones: Vec<Option<f32>>,
     /// User F0 values normalized to semitones relative to user median (`None` = unvoiced).
     pub user_semitones: Vec<Option<f32>>,
-    /// Dynamic Time Warping alignment distance between voiced contours.
+    /// Dynamic Time Warping alignment distance between shape-normalized contours.
     pub dtw_distance: f32,
     /// Overall pitch accent error percentage in the range `0.0..=100.0`.
     pub pitch_error_percent: f32,
@@ -83,6 +236,9 @@ pub struct PitchAnalysis {
     pub user_median_hz: f32,
     /// Timestamp when the pitch analysis was computed.
     pub analyzed_at: DateTime<Utc>,
+    /// Optional mora-aligned pitch transition evaluation when CTC alignment is available.
+    #[serde(default)]
+    pub mora_pitch: Option<MoraPitchAnalysis>,
 }
 
 impl PitchAnalysis {
@@ -117,7 +273,22 @@ impl PitchAnalysis {
             reference_median_hz,
             user_median_hz,
             analyzed_at,
+            mora_pitch: None,
         })
+    }
+
+    /// Attaches a [`MoraPitchAnalysis`] and updates `pitch_error_percent` with the blended error.
+    pub fn with_mora_pitch(
+        mut self,
+        mora_pitch: MoraPitchAnalysis,
+        blended_error_percent: f32,
+    ) -> Result<Self> {
+        if !blended_error_percent.is_finite() || !(0.0..=100.0).contains(&blended_error_percent) {
+            bail!("Blended pitch error percent must be within 0.0..=100.0");
+        }
+        self.pitch_error_percent = blended_error_percent;
+        self.mora_pitch = Some(mora_pitch);
+        Ok(self)
     }
 
     /// Returns pitch accuracy percentage (`100.0 - pitch_error_percent`).
@@ -442,6 +613,9 @@ pub struct MoraEvaluation {
     /// Free CTC-decoded Japanese phoneme tokens observed across the utterance.
     #[serde(default)]
     pub recognized_phonemes: Vec<String>,
+    /// Per-mora acoustic time spans projected from CTC forced alignment.
+    #[serde(default)]
+    pub mora_spans: Vec<MoraTimeSpan>,
 }
 
 /// Combined pronunciation score breakdown and recommended FSRS rating for a review.
@@ -858,6 +1032,59 @@ mod tests {
         assert!(
             CtcLogitsMatrix::new(1, 2, vec![0.1, 0.2], vec!["PAD".into(), "a".into()], 2).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn phase_12_pitch_transition_mora_pitch_and_serde_defaults_work() -> Result<()> {
+        assert_eq!(PitchTransition::Start.label(), "Start");
+        assert_eq!(PitchTransition::Rise.arrow(), "↗");
+        assert_eq!(PitchTransition::Flat.arrow(), "→");
+        assert_eq!(PitchTransition::Drop.arrow(), "↘");
+        assert_eq!(PitchTransition::Unvoiced.label(), "Unvoiced");
+
+        let base = PitchAnalysis::new(
+            vec![Some(1.0), Some(-1.0)],
+            vec![Some(0.8), Some(-0.8)],
+            0.3,
+            13.6,
+            150.0,
+            180.0,
+            sample_time(),
+        )?;
+        assert!(base.mora_pitch.is_none());
+
+        let mora_pitch = MoraPitchAnalysis {
+            morae: vec![MoraPitchComparison {
+                mora_index: 0,
+                kana: "は".to_string(),
+                reference_median_z: Some(1.0),
+                user_median_z: Some(1.0),
+                reference_median_semitones: Some(2.0),
+                user_median_semitones: Some(1.0),
+                reference_transition: PitchTransition::Start,
+                user_transition: PitchTransition::Start,
+                transition_matched: true,
+                note: None,
+            }],
+            transition_accuracy_percent: 100.0,
+            drop_diagnosis: AccentDropDiagnosis::MatchedUnaccented,
+            feedback_summary: "Pitch transitions matched.".to_string(),
+        };
+
+        assert!(
+            base.clone()
+                .with_mora_pitch(mora_pitch.clone(), 105.0)
+                .is_err()
+        );
+        let with_mora = base.with_mora_pitch(mora_pitch, 8.2)?;
+        assert!(with_mora.mora_pitch.is_some());
+        assert!((with_mora.pitch_error_percent - 8.2).abs() < 1e-4);
+
+        let legacy_mora_json = r#"{"attempts":[],"mora_accuracy_percent":100.0,"scorer_name":"test","accepted_allophone_notes":[]}"#;
+        let eval: MoraEvaluation = serde_json::from_str(legacy_mora_json)?;
+        assert!(eval.mora_spans.is_empty());
+        assert!(eval.recognized_phonemes.is_empty());
         Ok(())
     }
 }

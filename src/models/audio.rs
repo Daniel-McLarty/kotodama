@@ -15,6 +15,12 @@ pub const MIN_MIC_INPUT_GAIN: f32 = 0.25;
 pub const MAX_MIC_INPUT_GAIN: f32 = 3.0;
 /// Default unity microphone software input gain multiplier (`1.0x`).
 pub const DEFAULT_MIC_INPUT_GAIN: f32 = 1.0;
+/// Default minimum semitone standard deviation floor used in z-score pitch normalization (`0.75` st).
+pub const DEFAULT_MIN_ZSCORE_STD_SEMITONES: f32 = 0.75;
+/// Default scaled Sakoe-Chiba DTW warping band ratio (`0.20` = 20% of contour length).
+pub const DEFAULT_DTW_BAND_RATIO: f32 = 0.20;
+/// Default weight applied to normalized-time F0 slope differences in DTW (`0.50`).
+pub const DEFAULT_DTW_SLOPE_WEIGHT: f32 = 0.50;
 
 pub(super) fn default_vad_rms_threshold() -> f32 {
     DEFAULT_VAD_RMS_THRESHOLD
@@ -22,6 +28,18 @@ pub(super) fn default_vad_rms_threshold() -> f32 {
 
 pub(super) fn default_mic_input_gain() -> f32 {
     DEFAULT_MIC_INPUT_GAIN
+}
+
+fn default_min_zscore_std_semitones() -> f32 {
+    DEFAULT_MIN_ZSCORE_STD_SEMITONES
+}
+
+fn default_dtw_band_ratio() -> f32 {
+    DEFAULT_DTW_BAND_RATIO
+}
+
+fn default_dtw_slope_weight() -> f32 {
+    DEFAULT_DTW_SLOPE_WEIGHT
 }
 
 /// Decoded interleaved PCM audio buffer normalized to `[-1.0, 1.0]`.
@@ -249,7 +267,7 @@ impl MicLevelSnapshot {
     }
 }
 
-/// Configuration parameters for YIN fundamental frequency (`F0`) pitch extraction.
+/// Configuration parameters for YIN fundamental frequency (`F0`) pitch extraction and DTW scoring.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PitchExtractionConfig {
     /// Minimum expected fundamental frequency in Hertz.
@@ -262,6 +280,15 @@ pub struct PitchExtractionConfig {
     pub yin_threshold: f32,
     /// Minimum frame RMS amplitude required to emit a voiced pitch estimate.
     pub min_voiced_rms: f32,
+    /// Minimum semitone standard deviation floor applied during z-score normalization.
+    #[serde(default = "default_min_zscore_std_semitones")]
+    pub min_zscore_std_semitones: f32,
+    /// Scaled Sakoe-Chiba warping band radius as a fraction of contour length (`(0.0, 1.0]`).
+    #[serde(default = "default_dtw_band_ratio")]
+    pub dtw_band_ratio: f32,
+    /// Weight applied to normalized-time `ΔF0` slope error in DTW cell distance (`>= 0.0`).
+    #[serde(default = "default_dtw_slope_weight")]
+    pub dtw_slope_weight: f32,
 }
 
 impl Default for PitchExtractionConfig {
@@ -272,12 +299,15 @@ impl Default for PitchExtractionConfig {
             hop_ms: 10.0,
             yin_threshold: 0.15,
             min_voiced_rms: 0.01,
+            min_zscore_std_semitones: DEFAULT_MIN_ZSCORE_STD_SEMITONES,
+            dtw_band_ratio: DEFAULT_DTW_BAND_RATIO,
+            dtw_slope_weight: DEFAULT_DTW_SLOPE_WEIGHT,
         }
     }
 }
 
 impl PitchExtractionConfig {
-    /// Validates that pitch extraction bounds and thresholds are finite and well-ordered.
+    /// Validates that pitch extraction bounds, normalization floor, and DTW parameters are valid.
     pub fn validate(&self) -> Result<()> {
         if !self.min_f0_hz.is_finite() || self.min_f0_hz <= 0.0 {
             bail!("Minimum F0 must be finite and greater than 0 Hz");
@@ -294,6 +324,18 @@ impl PitchExtractionConfig {
         }
         if !self.min_voiced_rms.is_finite() || self.min_voiced_rms < 0.0 {
             bail!("Minimum voiced RMS must be finite and non-negative");
+        }
+        if !self.min_zscore_std_semitones.is_finite() || self.min_zscore_std_semitones <= 0.0 {
+            bail!("Minimum z-score semitone floor must be finite and greater than 0.0");
+        }
+        if !self.dtw_band_ratio.is_finite()
+            || self.dtw_band_ratio <= 0.0
+            || self.dtw_band_ratio > 1.0
+        {
+            bail!("DTW Sakoe-Chiba band ratio must be finite and within (0.0, 1.0]");
+        }
+        if !self.dtw_slope_weight.is_finite() || self.dtw_slope_weight < 0.0 {
+            bail!("DTW slope weight must be finite and non-negative");
         }
         Ok(())
     }
@@ -441,6 +483,27 @@ mod tests {
         pitch_cfg.validate()?;
         pitch_cfg.max_f0_hz = 50.0;
         assert!(pitch_cfg.validate().is_err());
+
+        let mut bad_floor = PitchExtractionConfig {
+            min_zscore_std_semitones: 0.0,
+            ..PitchExtractionConfig::default()
+        };
+        assert!(bad_floor.validate().is_err());
+        bad_floor.min_zscore_std_semitones = DEFAULT_MIN_ZSCORE_STD_SEMITONES;
+        bad_floor.dtw_band_ratio = 0.0;
+        assert!(bad_floor.validate().is_err());
+        bad_floor.dtw_band_ratio = 1.2;
+        assert!(bad_floor.validate().is_err());
+        bad_floor.dtw_band_ratio = DEFAULT_DTW_BAND_RATIO;
+        bad_floor.dtw_slope_weight = -0.1;
+        assert!(bad_floor.validate().is_err());
+
+        let legacy_json =
+            r#"{"min_f0_hz":65.0,"max_f0_hz":500.0,"hop_ms":10.0,"yin_threshold":0.15,"min_voiced_rms":0.01}"#;
+        let deserialized: PitchExtractionConfig = serde_json::from_str(legacy_json)?;
+        assert!((deserialized.min_zscore_std_semitones - DEFAULT_MIN_ZSCORE_STD_SEMITONES).abs() < 1e-6);
+        assert!((deserialized.dtw_band_ratio - DEFAULT_DTW_BAND_RATIO).abs() < 1e-6);
+        assert!((deserialized.dtw_slope_weight - DEFAULT_DTW_SLOPE_WEIGHT).abs() < 1e-6);
 
         let silent = MicLevelSnapshot::from_samples(&[0.0, 0.0, 0.0], 0.025);
         assert!(!silent.is_speech);

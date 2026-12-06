@@ -271,6 +271,7 @@ fn score_ctc_logits_for_segmented_morae(
             scorer_name: scorer_name.to_string(),
             accepted_allophone_notes: Vec::new(),
             recognized_phonemes,
+            mora_spans: Vec::new(),
         });
     }
 
@@ -418,6 +419,7 @@ fn score_ctc_logits_for_segmented_morae(
         scorer_name: scorer_name.to_string(),
         accepted_allophone_notes,
         recognized_phonemes,
+        mora_spans: Vec::new(),
     })
 }
 
@@ -1926,6 +1928,7 @@ mod tests {
                 scorer_name: self.name().to_string(),
                 accepted_allophone_notes: Vec::new(),
                 recognized_phonemes: Vec::new(),
+                mora_spans: Vec::new(),
             })
         }
     }

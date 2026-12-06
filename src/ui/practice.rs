@@ -2255,6 +2255,7 @@ mod tests {
                 scorer_name: "test".to_string(),
                 accepted_allophone_notes: Vec::new(),
                 recognized_phonemes: Vec::new(),
+                mora_spans: Vec::new(),
             }),
             pitch_analysis: None,
             breakdown: CombinedScoreBreakdown {

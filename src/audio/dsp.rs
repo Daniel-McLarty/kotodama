@@ -166,7 +166,114 @@ pub fn normalize_to_semitones(f0_hz: &[Option<f32>]) -> Result<(Vec<Option<f32>>
     Ok((semitones, median_hz))
 }
 
-fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Result<f32> {
+/// Normalizes a semitone contour to z-scores using a minimum standard deviation floor.
+pub fn normalize_semitones_zscore(
+    semitones: &[Option<f32>],
+    min_std_semitones: f32,
+) -> Result<(Vec<Option<f32>>, f32)> {
+    if !min_std_semitones.is_finite() || min_std_semitones <= 0.0 {
+        bail!("Minimum z-score semitone floor must be finite and greater than 0.0");
+    }
+
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for &val in semitones {
+        if let Some(st) = val.filter(|v| v.is_finite()) {
+            sum += f64::from(st);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        bail!("No voiced semitone frames were detected for z-score normalization");
+    }
+
+    let mean = sum / count as f64;
+    let mut sq_diff_sum = 0.0_f64;
+    for &val in semitones {
+        if let Some(st) = val.filter(|v| v.is_finite()) {
+            let diff = f64::from(st) - mean;
+            sq_diff_sum += diff * diff;
+        }
+    }
+    let raw_std = (sq_diff_sum / count as f64).sqrt() as f32;
+    let effective_std = raw_std.max(min_std_semitones);
+    let mean_f32 = mean as f32;
+
+    let normalized = semitones
+        .iter()
+        .map(|&val| {
+            val.filter(|v| v.is_finite())
+                .map(|st| (st - mean_f32) / effective_std)
+        })
+        .collect();
+
+    Ok((normalized, effective_std))
+}
+
+/// Returns the center timestamp in milliseconds of YIN `F0` frame `frame_idx`.
+pub fn f0_frame_center_ms(
+    frame_idx: usize,
+    sample_rate: u32,
+    config: &PitchExtractionConfig,
+) -> f32 {
+    if sample_rate == 0 || config.min_f0_hz <= 0.0 || !config.min_f0_hz.is_finite() {
+        return 0.0;
+    }
+    let sr = sample_rate as f32;
+    let half_frame = (sr / config.min_f0_hz).ceil();
+    let hop = (sr * config.hop_ms / 1000.0).round().max(1.0);
+    ((frame_idx as f32 * hop + half_frame) * 1000.0) / sr
+}
+
+fn sample_linear_at_progress(voiced: &[f32], progress: f32) -> f32 {
+    if voiced.is_empty() {
+        return 0.0;
+    }
+    if voiced.len() == 1 {
+        return voiced[0];
+    }
+    let clamped = progress.clamp(0.0, 1.0);
+    let pos = clamped * (voiced.len() - 1) as f32;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(voiced.len() - 1);
+    let frac = pos - lo as f32;
+    voiced[lo] + (voiced[hi] - voiced[lo]) * frac
+}
+
+fn compute_contour_slopes(voiced: &[f32]) -> Vec<f32> {
+    let len = voiced.len();
+    if len <= 1 {
+        return vec![0.0; len];
+    }
+
+    const SLOPE_HALF_STEP: f32 = 0.06;
+    let denom_idx = (len - 1) as f32;
+    (0..len)
+        .map(|k| {
+            let u = k as f32 / denom_idx;
+            let u_lo = (u - SLOPE_HALF_STEP).max(0.0);
+            let u_hi = (u + SLOPE_HALF_STEP).min(1.0);
+            let v_lo = sample_linear_at_progress(voiced, u_lo);
+            let v_hi = sample_linear_at_progress(voiced, u_hi);
+            let span_scale = (2.0 * SLOPE_HALF_STEP) / (u_hi - u_lo).max(1e-6);
+            (v_hi - v_lo) * span_scale
+        })
+        .collect()
+}
+
+pub(crate) fn dtw_pitch_distance(
+    reference: &[Option<f32>],
+    user: &[Option<f32>],
+    band_ratio: f32,
+    slope_weight: f32,
+) -> Result<f32> {
+    if !band_ratio.is_finite() || band_ratio <= 0.0 || band_ratio > 1.0 {
+        bail!("DTW Sakoe-Chiba band ratio must be finite and within (0.0, 1.0]");
+    }
+    if !slope_weight.is_finite() || slope_weight < 0.0 {
+        bail!("DTW slope weight must be finite and non-negative");
+    }
+
     let ref_voiced: Vec<f32> = reference
         .iter()
         .filter_map(|&val| val.filter(|v| v.is_finite()))
@@ -194,59 +301,92 @@ fn dtw_pitch_distance(reference: &[Option<f32>], user: &[Option<f32>]) -> Result
                 "Pitch contour DTW grid ({n} x {m}) exceeds safe processing limit"
             )
         })?;
+
+    let ref_slopes = compute_contour_slopes(&ref_voiced);
+    let user_slopes = compute_contour_slopes(&user_voiced);
+
+    let min_connected_half = if n <= 1 {
+        m
+    } else {
+        ((m - 1) as f64 / (n - 1) as f64).ceil() as usize
+    };
+    let half_width = ((m as f32 * band_ratio).ceil() as usize)
+        .max(min_connected_half)
+        .max(1);
+
+    let band_bounds = |row: usize| -> (usize, usize) {
+        let center_j = if n <= 1 {
+            0.0
+        } else {
+            (row as f64 / (n - 1) as f64) * (m - 1) as f64
+        };
+        let j_start = (center_j.floor() as usize).saturating_sub(half_width);
+        let j_end = ((center_j.ceil() as usize).saturating_add(half_width)).min(m - 1);
+        (j_start, j_end)
+    };
+
+    let cell_cost = |i: usize, j: usize| -> f32 {
+        (ref_voiced[i] - user_voiced[j]).abs()
+            + slope_weight * (ref_slopes[i] - user_slopes[j]).abs()
+    };
+
     let mut prev_cost = vec![f32::INFINITY; m];
     let mut curr_cost = vec![f32::INFINITY; m];
     let mut prev_steps = vec![0_usize; m];
     let mut curr_steps = vec![0_usize; m];
 
-    prev_cost[0] = (ref_voiced[0] - user_voiced[0]).abs();
+    let (_, first_end) = band_bounds(0);
+    prev_cost[0] = cell_cost(0, 0);
     prev_steps[0] = 1;
-
-    for j in 1..m {
-        let local = (ref_voiced[0] - user_voiced[j]).abs();
-        prev_cost[j] = prev_cost[j - 1] + local;
+    for j in 1..=first_end {
+        prev_cost[j] = prev_cost[j - 1] + cell_cost(0, j);
         prev_steps[j] = prev_steps[j - 1] + 1;
     }
 
-    for &r_val in ref_voiced.iter().skip(1) {
-        let first_local = (r_val - user_voiced[0]).abs();
-        curr_cost[0] = prev_cost[0] + first_local;
-        curr_steps[0] = prev_steps[0] + 1;
+    for i in 1..n {
+        curr_cost.fill(f32::INFINITY);
+        curr_steps.fill(0);
 
-        for j in 1..m {
-            let local = (r_val - user_voiced[j]).abs();
-            let mut best_cost = prev_cost[j - 1];
-            let mut best_steps = prev_steps[j - 1];
+        let (j_start, j_end) = band_bounds(i);
+        for j in j_start..=j_end {
+            let mut best_cost = prev_cost[j];
+            let mut best_steps = prev_steps[j];
 
-            if prev_cost[j] < best_cost {
-                best_cost = prev_cost[j];
-                best_steps = prev_steps[j];
+            if j > 0 && prev_cost[j - 1] < best_cost {
+                best_cost = prev_cost[j - 1];
+                best_steps = prev_steps[j - 1];
             }
-            if curr_cost[j - 1] < best_cost {
+            if j > 0 && curr_cost[j - 1] < best_cost {
                 best_cost = curr_cost[j - 1];
                 best_steps = curr_steps[j - 1];
             }
 
-            curr_cost[j] = best_cost + local;
-            curr_steps[j] = best_steps + 1;
+            if best_cost.is_finite() {
+                curr_cost[j] = best_cost + cell_cost(i, j);
+                curr_steps[j] = best_steps + 1;
+            }
         }
 
         std::mem::swap(&mut prev_cost, &mut curr_cost);
         std::mem::swap(&mut prev_steps, &mut curr_steps);
     }
 
+    if !prev_cost[m - 1].is_finite() {
+        bail!("DTW Sakoe-Chiba band failed to connect endpoints for ({n} x {m})");
+    }
+
     let total_steps = prev_steps[m - 1].max(1) as f32;
     Ok(prev_cost[m - 1] / total_steps)
 }
 
-fn dtw_distance_to_error_percent(dtw_distance_semitones: f32) -> f32 {
-    if !dtw_distance_semitones.is_finite() {
+fn dtw_distance_to_error_percent(dtw_distance_normalized: f32) -> f32 {
+    if !dtw_distance_normalized.is_finite() {
         return 100.0;
     }
-    if dtw_distance_semitones <= 0.0 {
+    if dtw_distance_normalized <= 0.0 {
         return 0.0;
     }
-    ((dtw_distance_semitones / 6.0) * 100.0).clamp(0.0, 100.0)
+    ((dtw_distance_normalized / 2.0) * 100.0).clamp(0.0, 100.0)
 }
 
 /// Resamples a mono `f32` audio buffer from `from_rate` to `to_rate` using a Hann-windowed sinc FIR filter.
@@ -330,7 +470,17 @@ pub fn analyze_pitch_contour(
     let (reference_semitones, reference_median_hz) = normalize_to_semitones(&ref_f0)?;
     let (user_semitones, user_median_hz) = normalize_to_semitones(&user_f0)?;
 
-    let dtw_distance = dtw_pitch_distance(&reference_semitones, &user_semitones)?;
+    let (reference_z, _) =
+        normalize_semitones_zscore(&reference_semitones, config.min_zscore_std_semitones)?;
+    let (user_z, _) =
+        normalize_semitones_zscore(&user_semitones, config.min_zscore_std_semitones)?;
+
+    let dtw_distance = dtw_pitch_distance(
+        &reference_z,
+        &user_z,
+        config.dtw_band_ratio,
+        config.dtw_slope_weight,
+    )?;
     let pitch_error_percent = dtw_distance_to_error_percent(dtw_distance);
 
     PitchAnalysis::new(
@@ -547,5 +697,149 @@ mod tests {
         assert!(padded[2_500..].iter().all(|&s| s == 0.0));
 
         assert_eq!(pad_silence(&input, 16_000, 0), input);
+    }
+
+    fn step_contour_sine(sample_rate: u32, segments: &[(u64, f32)], amp: f32) -> DecodedAudio {
+        let total_samples: usize = segments
+            .iter()
+            .map(|&(ms, _)| (u64::from(sample_rate) * ms / 1000) as usize)
+            .sum();
+        let mut samples = Vec::with_capacity(total_samples);
+        let mut phase = 0.0_f64;
+        for &(ms, freq) in segments {
+            let count = (u64::from(sample_rate) * ms / 1000) as usize;
+            for _ in 0..count {
+                if freq <= 0.0 {
+                    samples.push(0.0);
+                } else {
+                    phase += std::f64::consts::TAU * f64::from(freq) / f64::from(sample_rate);
+                    samples.push((phase.sin() as f32) * amp);
+                }
+            }
+        }
+        DecodedAudio {
+            samples,
+            sample_rate,
+            channels: 1,
+        }
+    }
+
+    #[test]
+    fn zscore_normalization_protects_calm_speakers_and_caps_monotone_jitter() -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+
+        // Calm speaker (±1.2 st) vs expressive speaker (±4.8 st) with identical H-L shape.
+        let calm_hl = step_contour_sine(16_000, &[(250, 150.0), (250, 130.6)], 0.5);
+        let expressive_hl = step_contour_sine(16_000, &[(250, 264.0), (250, 151.7)], 0.5);
+        let hl_analysis = analyze_pitch_contour(&expressive_hl, &calm_hl, &cfg)?;
+        assert!(
+            hl_analysis.pitch_error_percent < 12.0,
+            "calm H-L speaker should match expressive H-L speaker, got {:.2}% (dtw {:.3})",
+            hl_analysis.pitch_error_percent,
+            hl_analysis.dtw_distance
+        );
+
+        // Calm speaker (±1.3 st) vs expressive speaker (±4.5 st) with identical L-H-L shape.
+        let calm_lhl = step_contour_sine(16_000, &[(200, 135.0), (200, 157.0), (200, 135.0)], 0.5);
+        let expressive_lhl =
+            step_contour_sine(16_000, &[(200, 180.0), (200, 302.7), (200, 180.0)], 0.5);
+        let lhl_analysis = analyze_pitch_contour(&expressive_lhl, &calm_lhl, &cfg)?;
+        assert!(
+            lhl_analysis.pitch_error_percent < 12.0,
+            "calm L-H-L speaker should match expressive L-H-L speaker, got {:.2}% (dtw {:.3})",
+            lhl_analysis.pitch_error_percent,
+            lhl_analysis.dtw_distance
+        );
+
+        // Monotone speech with +/- 0.15 st jitter must NOT amplify into a fake accent curve.
+        let jittered_monotone = vec![
+            Some(-0.15),
+            Some(0.15),
+            Some(-0.15),
+            Some(0.15),
+            Some(-0.15),
+            Some(0.15),
+        ];
+        let (z_jitter, effective_std) =
+            normalize_semitones_zscore(&jittered_monotone, cfg.min_zscore_std_semitones)?;
+        assert!((effective_std - cfg.min_zscore_std_semitones).abs() < 1e-6);
+        assert!(z_jitter.iter().flatten().all(|v| v.abs() < 0.25));
+
+        let flat_monotone = step_contour_sine(16_000, &[(250, 150.0), (250, 152.6)], 0.5);
+        let flat_vs_hl = analyze_pitch_contour(&expressive_hl, &flat_monotone, &cfg)?;
+        assert!(
+            flat_vs_hl.pitch_error_percent > 40.0,
+            "monotone speaker against accented H-L must be penalized, got {:.2}%",
+            flat_vs_hl.pitch_error_percent
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn swapped_accent_patterns_and_band_violations_are_decisively_penalized() -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+
+        // Swapped 2-mora accent: H-L vs L-H.
+        let hl = step_contour_sine(16_000, &[(250, 220.0), (250, 146.8)], 0.5);
+        let lh = step_contour_sine(16_000, &[(250, 146.8), (250, 220.0)], 0.5);
+        let hl_vs_lh = analyze_pitch_contour(&hl, &lh, &cfg)?;
+        assert!(
+            hl_vs_lh.pitch_error_percent > 55.0,
+            "H-L vs L-H must be decisively penalized, got {:.2}%",
+            hl_vs_lh.pitch_error_percent
+        );
+
+        // Swapped 3-mora accents: Atamadaka (H-L-L) vs Nakadaka (L-H-L) and Heiban (L-H-H).
+        let hll = step_contour_sine(16_000, &[(200, 240.0), (200, 160.0), (200, 155.0)], 0.5);
+        let lhl = step_contour_sine(16_000, &[(200, 160.0), (200, 240.0), (200, 160.0)], 0.5);
+        let lhh = step_contour_sine(16_000, &[(200, 160.0), (200, 240.0), (200, 235.0)], 0.5);
+
+        let hll_vs_lhl = analyze_pitch_contour(&hll, &lhl, &cfg)?;
+        let hll_vs_lhh = analyze_pitch_contour(&hll, &lhh, &cfg)?;
+        assert!(
+            hll_vs_lhl.pitch_error_percent > 55.0,
+            "H-L-L vs L-H-L must be decisively penalized, got {:.2}%",
+            hll_vs_lhl.pitch_error_percent
+        );
+        assert!(
+            hll_vs_lhh.pitch_error_percent > 55.0,
+            "H-L-L vs L-H-H must be decisively penalized, got {:.2}%",
+            hll_vs_lhh.pitch_error_percent
+        );
+
+        // Verify Sakoe-Chiba band prevents warping an early drop (25%) onto a late drop (75%).
+        let mut early_drop = vec![Some(1.0); 10];
+        early_drop.extend(vec![Some(-1.0); 30]);
+        let mut late_drop = vec![Some(1.0); 30];
+        late_drop.extend(vec![Some(-1.0); 10]);
+
+        let banded = dtw_pitch_distance(&early_drop, &late_drop, 0.20, 0.50)?;
+        let unbanded = dtw_pitch_distance(&early_drop, &late_drop, 1.0, 0.50)?;
+        assert!(
+            banded > unbanded * 1.5,
+            "Sakoe-Chiba band should block early-vs-late warping (banded {banded:.3} vs unbanded {unbanded:.3})"
+        );
+
+        // Verify slope weighting strictly increases distance on opposing contours.
+        let up: Vec<Option<f32>> = (0..25).map(|i| Some(-1.5 + 3.0 * (i as f32 / 24.0))).collect();
+        let down: Vec<Option<f32>> = (0..25).map(|i| Some(1.5 - 3.0 * (i as f32 / 24.0))).collect();
+        let no_slope = dtw_pitch_distance(&up, &down, 0.20, 0.0)?;
+        let with_slope = dtw_pitch_distance(&up, &down, 0.20, 0.50)?;
+        assert!(
+            with_slope > no_slope,
+            "slope weight should increase penalty on opposing contours ({with_slope:.3} vs {no_slope:.3})"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn f0_frame_center_ms_matches_yin_window_geometry() {
+        let cfg = PitchExtractionConfig::default();
+        let center_0 = f0_frame_center_ms(0, 16_000, &cfg);
+        let center_1 = f0_frame_center_ms(1, 16_000, &cfg);
+        assert!(center_0 > 10.0 && center_0 < 20.0);
+        assert!((center_1 - center_0 - 10.0).abs() < 0.1);
+        assert_eq!(f0_frame_center_ms(0, 0, &cfg), 0.0);
     }
 }
