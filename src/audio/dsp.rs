@@ -113,8 +113,11 @@ pub fn extract_f0_contour(
         start += hop;
     }
 
-    Ok(median_filter_3_voiced(&raw_f0))
+    Ok(reject_f0_octave_spikes(&median_filter_3_voiced(&raw_f0)))
 }
+
+const OCTAVE_JUMP_THRESHOLD_SEMITONES: f32 = 7.0;
+const ZSCORE_OUTLIER_CLAMP_SEMITONES: f32 = 8.0;
 
 fn median_filter_3_voiced(contour: &[Option<f32>]) -> Vec<Option<f32>> {
     if contour.len() < 3 {
@@ -130,6 +133,217 @@ fn median_filter_3_voiced(contour: &[Option<f32>]) -> Vec<Option<f32>> {
         }
     }
     smoothed
+}
+
+fn semitone_gap_hz(a: f32, b: f32) -> f32 {
+    if a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite() {
+        (12.0 * (a / b).log2()).abs()
+    } else {
+        0.0
+    }
+}
+
+fn semitone_gap_st(a: f32, b: f32) -> f32 {
+    if a.is_finite() && b.is_finite() {
+        (a - b).abs()
+    } else {
+        0.0
+    }
+}
+
+fn median_slice_sorted(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        Some(0.5 * (values[mid - 1] + values[mid]))
+    } else {
+        Some(values[mid])
+    }
+}
+
+fn reject_octave_spikes_with_gap(
+    contour: &[Option<f32>],
+    positive_only: bool,
+    gap_fn: fn(f32, f32) -> f32,
+) -> Vec<Option<f32>> {
+    let is_valid = |v: f32| v.is_finite() && (!positive_only || v > 0.0);
+    let mut cleaned: Vec<Option<f32>> = contour
+        .iter()
+        .map(|&v| v.filter(|&x| is_valid(x)))
+        .collect();
+
+    let mut all_voiced: Vec<f32> = cleaned.iter().flatten().copied().collect();
+    if all_voiced.len() < 3 {
+        return cleaned;
+    }
+    let global_median = median_slice_sorted(&mut all_voiced);
+
+    let runs = collect_voiced_runs(&cleaned);
+    for &(start, end) in &runs {
+        let len = end - start;
+        if len <= 2 {
+            let mut island_vals: Vec<f32> = cleaned[start..end].iter().flatten().copied().collect();
+            let Some(island_med) = median_slice_sorted(&mut island_vals) else {
+                continue;
+            };
+            let anchor = find_nearest_stable_voiced(&cleaned, &runs, start, end, 10)
+                .or(global_median);
+            if let Some(ref_val) = anchor
+                && gap_fn(island_med, ref_val) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+            {
+                cleaned[start..end].fill(None);
+            }
+        } else if len >= 5 {
+            let mut onset_slice = cleaned[start + 2..(start + 5).min(end)]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut offset_slice = cleaned[end.saturating_sub(5)..end - 2]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            let onset_anchor = median_slice_sorted(&mut onset_slice);
+            let offset_anchor = median_slice_sorted(&mut offset_slice);
+
+            if let Some(anchor) = onset_anchor {
+                for offset in 0..2 {
+                    if let Some(val) = cleaned[start + offset]
+                        && gap_fn(val, anchor) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+                    {
+                        cleaned[start + offset] = None;
+                    }
+                }
+            }
+            if let Some(anchor) = offset_anchor {
+                for offset in 1..=2 {
+                    if let Some(val) = cleaned[end - offset]
+                        && gap_fn(val, anchor) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+                    {
+                        cleaned[end - offset] = None;
+                    }
+                }
+            }
+        } else if let Some(anchor) = find_nearest_stable_voiced(&cleaned, &runs, start, end, 10).or(global_median) {
+            if let Some(val) = cleaned[start]
+                && gap_fn(val, anchor) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+            {
+                cleaned[start] = None;
+            }
+            if let Some(val) = cleaned[end - 1]
+                && gap_fn(val, anchor) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+            {
+                cleaned[end - 1] = None;
+            }
+        }
+    }
+
+    // Pass 3: reject isolated 1-2 frame interior octave jumps relative to immediate neighbors.
+    let snapshot = cleaned.clone();
+    for &(start, end) in &runs {
+        if end - start < 4 {
+            continue;
+        }
+        let mut idx = start + 1;
+        while idx + 1 < end {
+            let Some(prev_val) = snapshot[idx - 1] else {
+                idx += 1;
+                continue;
+            };
+            let Some(curr_val) = snapshot[idx] else {
+                idx += 1;
+                continue;
+            };
+            if gap_fn(curr_val, prev_val) <= OCTAVE_JUMP_THRESHOLD_SEMITONES {
+                idx += 1;
+                continue;
+            }
+            if let Some(next_val) = snapshot[idx + 1]
+                && gap_fn(curr_val, next_val) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+            {
+                cleaned[idx] = None;
+                idx += 1;
+                continue;
+            }
+            if idx + 2 < end
+                && let (Some(second_val), Some(after_val)) = (snapshot[idx + 1], snapshot[idx + 2])
+                && gap_fn(second_val, prev_val) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+                && gap_fn(curr_val, after_val) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+                && gap_fn(second_val, after_val) > OCTAVE_JUMP_THRESHOLD_SEMITONES
+            {
+                cleaned[idx] = None;
+                cleaned[idx + 1] = None;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
+    cleaned
+}
+
+fn collect_voiced_runs(contour: &[Option<f32>]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0_usize;
+    while i < contour.len() {
+        if contour[i].is_some() {
+            let start = i;
+            while i < contour.len() && contour[i].is_some() {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+fn find_nearest_stable_voiced(
+    contour: &[Option<f32>],
+    runs: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    max_gap: usize,
+) -> Option<f32> {
+    let mut best: Option<(usize, f32)> = None;
+    for &(r_start, r_end) in runs {
+        if r_end - r_start < 3 || (r_start == start && r_end == end) {
+            continue;
+        }
+        if r_end <= start {
+            let gap = start - r_end;
+            if gap <= max_gap
+                && let Some(val) = contour[r_end - 1]
+                && best.is_none_or(|(best_gap, _)| gap < best_gap)
+            {
+                best = Some((gap, val));
+            }
+        } else if r_start >= end {
+            let gap = r_start - end;
+            if gap <= max_gap
+                && let Some(val) = contour[r_start]
+                && best.is_none_or(|(best_gap, _)| gap < best_gap)
+            {
+                best = Some((gap, val));
+            }
+        }
+    }
+    best.map(|(_, val)| val)
+}
+
+fn reject_f0_octave_spikes(contour: &[Option<f32>]) -> Vec<Option<f32>> {
+    reject_octave_spikes_with_gap(contour, true, semitone_gap_hz)
+}
+
+/// Rejects isolated 1–2 frame octave spikes (`> 7` semitones) in a semitone contour.
+pub fn reject_semitone_octave_spikes(semitones: &[Option<f32>]) -> Vec<Option<f32>> {
+    reject_octave_spikes_with_gap(semitones, false, semitone_gap_st)
 }
 
 /// Normalizes voiced `F0` values to semitones relative to the contour's median `F0`.
@@ -166,7 +380,7 @@ pub fn normalize_to_semitones(f0_hz: &[Option<f32>]) -> Result<(Vec<Option<f32>>
     Ok((semitones, median_hz))
 }
 
-/// Normalizes a semitone contour to z-scores using a minimum standard deviation floor.
+/// Normalizes a semitone contour to z-scores using outlier winsorization (`±8 st`) and a minimum std floor.
 pub fn normalize_semitones_zscore(
     semitones: &[Option<f32>],
     min_std_semitones: f32,
@@ -179,7 +393,8 @@ pub fn normalize_semitones_zscore(
     let mut count = 0_usize;
     for &val in semitones {
         if let Some(st) = val.filter(|v| v.is_finite()) {
-            sum += f64::from(st);
+            let clamped = st.clamp(-ZSCORE_OUTLIER_CLAMP_SEMITONES, ZSCORE_OUTLIER_CLAMP_SEMITONES);
+            sum += f64::from(clamped);
             count += 1;
         }
     }
@@ -191,7 +406,8 @@ pub fn normalize_semitones_zscore(
     let mut sq_diff_sum = 0.0_f64;
     for &val in semitones {
         if let Some(st) = val.filter(|v| v.is_finite()) {
-            let diff = f64::from(st) - mean;
+            let clamped = st.clamp(-ZSCORE_OUTLIER_CLAMP_SEMITONES, ZSCORE_OUTLIER_CLAMP_SEMITONES);
+            let diff = f64::from(clamped) - mean;
             sq_diff_sum += diff * diff;
         }
     }
@@ -202,8 +418,11 @@ pub fn normalize_semitones_zscore(
     let normalized = semitones
         .iter()
         .map(|&val| {
-            val.filter(|v| v.is_finite())
-                .map(|st| (st - mean_f32) / effective_std)
+            val.filter(|v| v.is_finite()).map(|st| {
+                let clamped =
+                    st.clamp(-ZSCORE_OUTLIER_CLAMP_SEMITONES, ZSCORE_OUTLIER_CLAMP_SEMITONES);
+                (clamped - mean_f32) / effective_std
+            })
         })
         .collect();
 
@@ -261,12 +480,22 @@ fn compute_contour_slopes(voiced: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn dtw_pitch_distance(
     reference: &[Option<f32>],
     user: &[Option<f32>],
     band_ratio: f32,
     slope_weight: f32,
 ) -> Result<f32> {
+    dtw_pitch_distance_and_path(reference, user, band_ratio, slope_weight).map(|(dist, _)| dist)
+}
+
+fn dtw_pitch_distance_and_path(
+    reference: &[Option<f32>],
+    user: &[Option<f32>],
+    band_ratio: f32,
+    slope_weight: f32,
+) -> Result<(f32, Vec<(usize, usize)>)> {
     if !band_ratio.is_finite() || band_ratio <= 0.0 || band_ratio > 1.0 {
         bail!("DTW Sakoe-Chiba band ratio must be finite and within (0.0, 1.0]");
     }
@@ -330,17 +559,23 @@ pub(crate) fn dtw_pitch_distance(
             + slope_weight * (ref_slopes[i] - user_slopes[j]).abs()
     };
 
+    let row_stride = (2 * half_width + 2).min(m);
+    let mut row_j_starts = vec![0_usize; n];
+    let mut back_dir = vec![u8::MAX; n * row_stride];
+
     let mut prev_cost = vec![f32::INFINITY; m];
     let mut curr_cost = vec![f32::INFINITY; m];
     let mut prev_steps = vec![0_usize; m];
     let mut curr_steps = vec![0_usize; m];
 
-    let (_, first_end) = band_bounds(0);
+    let (first_start, first_end) = band_bounds(0);
+    row_j_starts[0] = first_start;
     prev_cost[0] = cell_cost(0, 0);
     prev_steps[0] = 1;
     for j in 1..=first_end {
         prev_cost[j] = prev_cost[j - 1] + cell_cost(0, j);
         prev_steps[j] = prev_steps[j - 1] + 1;
+        back_dir[j - first_start] = 2;
     }
 
     for i in 1..n {
@@ -348,22 +583,27 @@ pub(crate) fn dtw_pitch_distance(
         curr_steps.fill(0);
 
         let (j_start, j_end) = band_bounds(i);
+        row_j_starts[i] = j_start;
         for j in j_start..=j_end {
             let mut best_cost = prev_cost[j];
             let mut best_steps = prev_steps[j];
+            let mut best_dir = 1_u8;
 
             if j > 0 && prev_cost[j - 1] < best_cost {
                 best_cost = prev_cost[j - 1];
                 best_steps = prev_steps[j - 1];
+                best_dir = 0;
             }
             if j > 0 && curr_cost[j - 1] < best_cost {
                 best_cost = curr_cost[j - 1];
                 best_steps = curr_steps[j - 1];
+                best_dir = 2;
             }
 
             if best_cost.is_finite() {
                 curr_cost[j] = best_cost + cell_cost(i, j);
                 curr_steps[j] = best_steps + 1;
+                back_dir[i * row_stride + (j - j_start)] = best_dir;
             }
         }
 
@@ -375,8 +615,70 @@ pub(crate) fn dtw_pitch_distance(
         bail!("DTW Sakoe-Chiba band failed to connect endpoints for ({n} x {m})");
     }
 
+    let mut path = Vec::with_capacity(prev_steps[m - 1]);
+    let mut i = n - 1;
+    let mut j = m - 1;
+    path.push((i, j));
+    while i > 0 || j > 0 {
+        let dir = back_dir[i * row_stride + (j - row_j_starts[i])];
+        match dir {
+            0 if i > 0 && j > 0 => {
+                i -= 1;
+                j -= 1;
+            }
+            1 if i > 0 => {
+                i -= 1;
+            }
+            2 if j > 0 => {
+                j -= 1;
+            }
+            _ => break,
+        }
+        path.push((i, j));
+    }
+    path.reverse();
+
     let total_steps = prev_steps[m - 1].max(1) as f32;
-    Ok(prev_cost[m - 1] / total_steps)
+    Ok((prev_cost[m - 1] / total_steps, path))
+}
+
+fn align_user_semitones_to_reference(
+    reference: &[Option<f32>],
+    user: &[Option<f32>],
+    path: &[(usize, usize)],
+) -> Vec<Option<f32>> {
+    let ref_voiced_indices: Vec<usize> = reference
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &val)| val.filter(|v| v.is_finite()).map(|_| idx))
+        .collect();
+    let user_voiced_indices: Vec<usize> = user
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &val)| val.filter(|v| v.is_finite()).map(|_| idx))
+        .collect();
+
+    let mut sums = vec![0.0_f64; ref_voiced_indices.len()];
+    let mut counts = vec![0_usize; ref_voiced_indices.len()];
+
+    for &(ref_pos, user_pos) in path {
+        if let (Some(_), Some(&user_idx)) = (
+            ref_voiced_indices.get(ref_pos),
+            user_voiced_indices.get(user_pos),
+        ) && let Some(val) = user[user_idx].filter(|v| v.is_finite())
+        {
+            sums[ref_pos] += f64::from(val);
+            counts[ref_pos] += 1;
+        }
+    }
+
+    let mut aligned = vec![None; reference.len()];
+    for (ref_pos, &orig_idx) in ref_voiced_indices.iter().enumerate() {
+        if counts[ref_pos] > 0 {
+            aligned[orig_idx] = Some((sums[ref_pos] / counts[ref_pos] as f64) as f32);
+        }
+    }
+    aligned
 }
 
 fn dtw_distance_to_error_percent(dtw_distance_normalized: f32) -> f32 {
@@ -475,15 +777,17 @@ pub fn analyze_pitch_contour(
     let (user_z, _) =
         normalize_semitones_zscore(&user_semitones, config.min_zscore_std_semitones)?;
 
-    let dtw_distance = dtw_pitch_distance(
+    let (dtw_distance, path) = dtw_pitch_distance_and_path(
         &reference_z,
         &user_z,
         config.dtw_band_ratio,
         config.dtw_slope_weight,
     )?;
     let pitch_error_percent = dtw_distance_to_error_percent(dtw_distance);
+    let aligned_user_semitones =
+        align_user_semitones_to_reference(&reference_semitones, &user_semitones, &path);
 
-    PitchAnalysis::new(
+    let analysis = PitchAnalysis::new(
         reference_semitones,
         user_semitones,
         dtw_distance,
@@ -491,7 +795,8 @@ pub fn analyze_pitch_contour(
         reference_median_hz,
         user_median_hz,
         Utc::now(),
-    )
+    )?;
+    Ok(analysis.with_aligned_user_semitones(aligned_user_semitones))
 }
 
 #[cfg(test)]
@@ -841,5 +1146,37 @@ mod tests {
         assert!(center_0 > 10.0 && center_0 < 20.0);
         assert!((center_1 - center_0 - 10.0).abs() < 0.1);
         assert_eq!(f0_frame_center_ms(0, 0, &cfg), 0.0);
+    }
+
+    #[test]
+    fn octave_spike_rejection_winsorization_and_dtw_overlay_alignment() -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+
+        // 2-frame +14st onset spike and 1-frame -12st offset drop should be stripped cleanly.
+        let mut noisy_semitones = vec![Some(14.0), Some(14.2), None, Some(2.0), Some(1.8), Some(1.5), Some(1.2), Some(-12.0)];
+        let cleaned = reject_semitone_octave_spikes(&noisy_semitones);
+        assert!(cleaned[0].is_none() && cleaned[1].is_none());
+        assert!(cleaned[7].is_none());
+        assert!(cleaned[3..=6].iter().all(Option::is_some));
+
+        // Winsorization clamps extreme ±14st outliers to ±8st before z-score normalization.
+        noisy_semitones.extend([Some(0.0), Some(-1.0), Some(-2.0)]);
+        let (z_vals, std_used) = normalize_semitones_zscore(&noisy_semitones, 0.75)?;
+        assert!(std_used < 6.0);
+        assert!(z_vals.iter().flatten().all(|v| v.abs() < 3.0));
+
+        // Differing tempo contours produce reference-aligned user_semitones for Canvas overlay.
+        let ref_audio = sweep_sine(16_000, 600, 140.0, 210.0, 0.5);
+        let user_audio = sweep_sine(16_000, 900, 140.0, 210.0, 0.5);
+        let analysis = analyze_pitch_contour(&ref_audio, &user_audio, &cfg)?;
+        assert_eq!(
+            analysis.aligned_user_semitones.len(),
+            analysis.reference_semitones.len()
+        );
+        let aligned_voiced: Vec<f32> = analysis.aligned_user_semitones.iter().flatten().copied().collect();
+        assert!(!aligned_voiced.is_empty());
+        assert!(analysis.pitch_error_percent < 12.0);
+
+        Ok(())
     }
 }

@@ -2,15 +2,19 @@
 
 use anyhow::{Result, bail};
 
-use crate::audio::dsp::{analyze_pitch_contour, f0_frame_center_ms, normalize_semitones_zscore};
+use crate::audio::dsp::{
+    analyze_pitch_contour, f0_frame_center_ms, normalize_semitones_zscore,
+    reject_semitone_octave_spikes,
+};
 use crate::models::{
     AccentDropDiagnosis, CombinedScoreBreakdown, DecodedAudio, MoraPitchAnalysis,
     MoraPitchComparison, MoraTimeSpan, PitchAnalysis, PitchExtractionConfig, PitchTransition,
     PracticeMode, ScoreThresholds,
 };
+use crate::scoring::mora;
 
 const MORA_TRANSITION_Z_THRESHOLD: f32 = 0.55;
-const MORA_TRANSITION_BLEND_WEIGHT: f32 = 0.40;
+const MORA_TRANSITION_BLEND_WEIGHT: f32 = 0.30;
 
 /// Evaluates user pitch contour against reference audio using YIN `F0`, z-score normalization, and DTW.
 pub fn score_pitch(
@@ -56,12 +60,12 @@ pub fn score_pitch_with_mora_alignment(
     )?;
 
     let has_comparable_transitions = mora_pitch.morae.iter().any(|m| {
-        matches!(
+        !matches!(
             m.reference_transition,
-            PitchTransition::Rise | PitchTransition::Flat | PitchTransition::Drop
-        ) || matches!(
+            PitchTransition::Start | PitchTransition::Unvoiced
+        ) && !matches!(
             m.user_transition,
-            PitchTransition::Rise | PitchTransition::Flat | PitchTransition::Drop
+            PitchTransition::Start | PitchTransition::Unvoiced
         )
     });
 
@@ -102,29 +106,56 @@ pub fn evaluate_mora_aligned_pitch(
         );
     }
 
+    let cleaned_ref_st = reject_semitone_octave_spikes(reference_semitones);
+    let cleaned_user_st = reject_semitone_octave_spikes(user_semitones);
+    let cleaned_ref_z: Vec<Option<f32>> = reference_z
+        .iter()
+        .zip(cleaned_ref_st.iter())
+        .map(|(&z, &st)| st.and(z))
+        .collect();
+    let cleaned_user_z: Vec<Option<f32>> = user_z
+        .iter()
+        .zip(cleaned_user_st.iter())
+        .map(|(&z, &st)| st.and(z))
+        .collect();
+
+    let kana_seq: Vec<String> = reference_spans.iter().map(|s| s.kana.clone()).collect();
     let mut morae = Vec::with_capacity(reference_spans.len());
+    let mut neutral_flags = Vec::with_capacity(reference_spans.len());
     let mut prev_ref_z: Option<f32> = None;
     let mut prev_user_z: Option<f32> = None;
+    let mut prev_had_unvoiced = false;
     let mut comparable_total = 0_usize;
     let mut comparable_matched = 0_usize;
 
     for (idx, (ref_span, user_span)) in reference_spans.iter().zip(user_spans.iter()).enumerate() {
-        let ref_med_z = project_span_median(reference_z, reference_sample_rate, ref_span, config);
+        let ref_med_z =
+            project_span_median(&cleaned_ref_z, reference_sample_rate, ref_span, config);
         let ref_med_st =
-            project_span_median(reference_semitones, reference_sample_rate, ref_span, config);
-        let user_med_z = project_span_median(user_z, user_sample_rate, user_span, config);
+            project_span_median(&cleaned_ref_st, reference_sample_rate, ref_span, config);
+        let user_med_z = project_span_median(&cleaned_user_z, user_sample_rate, user_span, config);
         let user_med_st =
-            project_span_median(user_semitones, user_sample_rate, user_span, config);
+            project_span_median(&cleaned_user_st, user_sample_rate, user_span, config);
 
         let ref_transition = classify_transition(ref_med_z, &mut prev_ref_z);
         let user_transition = classify_transition(user_med_z, &mut prev_user_z);
 
-        let is_neutral = matches!(
-            (ref_transition, user_transition),
-            (PitchTransition::Start, PitchTransition::Start)
-                | (PitchTransition::Unvoiced, PitchTransition::Unvoiced)
-        );
-        let transition_matched = ref_transition == user_transition;
+        let is_both_unvoiced = ref_transition == PitchTransition::Unvoiced
+            && user_transition == PitchTransition::Unvoiced;
+        let is_adjacent_to_unvoiced = prev_had_unvoiced
+            || ref_transition == PitchTransition::Start
+            || user_transition == PitchTransition::Start;
+        let is_devoiced_unvoiced = ((user_transition == PitchTransition::Unvoiced
+            && ref_transition != PitchTransition::Unvoiced)
+            || (ref_transition == PitchTransition::Unvoiced
+                && user_transition != PitchTransition::Unvoiced))
+            && mora::is_acceptable_pitch_devoicing(&kana_seq, idx);
+        let is_neutral = is_both_unvoiced || is_adjacent_to_unvoiced || is_devoiced_unvoiced;
+        let transition_matched = if is_neutral {
+            true
+        } else {
+            ref_transition == user_transition
+        };
 
         if !is_neutral {
             comparable_total += 1;
@@ -132,6 +163,9 @@ pub fn evaluate_mora_aligned_pitch(
                 comparable_matched += 1;
             }
         }
+        neutral_flags.push(is_neutral);
+        prev_had_unvoiced = ref_transition == PitchTransition::Unvoiced
+            || user_transition == PitchTransition::Unvoiced;
 
         morae.push(MoraPitchComparison {
             mora_index: idx,
@@ -153,7 +187,7 @@ pub fn evaluate_mora_aligned_pitch(
         (comparable_matched as f32 / comparable_total as f32) * 100.0
     };
 
-    let (drop_diagnosis, feedback_summary) = diagnose_accent_drops(&mut morae);
+    let (drop_diagnosis, feedback_summary) = diagnose_accent_drops(&mut morae, &neutral_flags);
 
     Ok(MoraPitchAnalysis {
         morae,
@@ -163,11 +197,15 @@ pub fn evaluate_mora_aligned_pitch(
     })
 }
 
-fn classify_transition(current_z: Option<f32>, prev_voiced_z: &mut Option<f32>) -> PitchTransition {
+fn classify_transition(
+    current_z: Option<f32>,
+    prev_adjacent_z: &mut Option<f32>,
+) -> PitchTransition {
     let Some(curr) = current_z.filter(|v| v.is_finite()) else {
+        *prev_adjacent_z = None;
         return PitchTransition::Unvoiced;
     };
-    let transition = match *prev_voiced_z {
+    let transition = match *prev_adjacent_z {
         None => PitchTransition::Start,
         Some(prev) => {
             let delta = curr - prev;
@@ -180,7 +218,7 @@ fn classify_transition(current_z: Option<f32>, prev_voiced_z: &mut Option<f32>) 
             }
         }
     };
-    *prev_voiced_z = Some(curr);
+    *prev_adjacent_z = Some(curr);
     transition
 }
 
@@ -255,13 +293,18 @@ fn median_value(values: &mut [f32]) -> Option<f32> {
     }
 }
 
-fn diagnose_accent_drops(morae: &mut [MoraPitchComparison]) -> (AccentDropDiagnosis, String) {
+fn diagnose_accent_drops(
+    morae: &mut [MoraPitchComparison],
+    neutral_flags: &[bool],
+) -> (AccentDropDiagnosis, String) {
     let ref_drop = morae
         .iter()
-        .position(|m| m.reference_transition == PitchTransition::Drop);
+        .enumerate()
+        .position(|(i, m)| !neutral_flags[i] && m.reference_transition == PitchTransition::Drop);
     let user_drop = morae
         .iter()
-        .position(|m| m.user_transition == PitchTransition::Drop);
+        .enumerate()
+        .position(|(i, m)| !neutral_flags[i] && m.user_transition == PitchTransition::Drop);
 
     let (diagnosis, summary) = match (ref_drop, user_drop) {
         (Some(r), Some(u)) if u < r => {
@@ -797,12 +840,137 @@ mod tests {
         let gakkou_mora = gakkou_eval.mora_pitch.expect("gakkou mora_pitch");
         assert_eq!(gakkou_mora.morae[1].reference_transition, PitchTransition::Unvoiced);
         assert_eq!(gakkou_mora.morae[1].user_transition, PitchTransition::Unvoiced);
-        assert_eq!(gakkou_mora.morae[2].reference_transition, PitchTransition::Rise);
-        assert_eq!(gakkou_mora.morae[2].user_transition, PitchTransition::Rise);
+        assert_eq!(gakkou_mora.morae[2].reference_transition, PitchTransition::Start);
+        assert_eq!(gakkou_mora.morae[2].user_transition, PitchTransition::Start);
         assert!((gakkou_mora.transition_accuracy_percent - 100.0).abs() < 1e-4);
         assert_eq!(
             gakkou_mora.drop_diagnosis,
             AccentDropDiagnosis::MatchedUnaccented
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn onset_octave_glitches_and_unvoiced_devoiced_morae_do_not_trigger_false_errors()
+    -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+
+        // Scenario A: 2-frame +14st onset glitch on user contour must not trigger DroppedEarly.
+        let make_span = |kana: &str, idx: usize| MoraTimeSpan {
+            kana: kana.to_string(),
+            start_ms: idx as f32 * 100.0,
+            end_ms: (idx + 1) as f32 * 100.0,
+            nucleus_start_ms: idx as f32 * 100.0 + 10.0,
+            nucleus_end_ms: (idx + 1) as f32 * 100.0 - 10.0,
+            start_frame: idx * 5,
+            end_frame: idx * 5 + 4,
+            total_frames: 20,
+        };
+        let kokoro_spans = vec![
+            make_span("こ", 0),
+            make_span("こ", 1),
+            make_span("ろ", 2),
+        ];
+        // Frame centers at 16 kHz, hop 10 ms: idx 0..35 covers 15ms..365ms.
+        let mut ref_st = vec![None; 36];
+        let mut user_st = vec![None; 36];
+        for k in 0..8 {
+            ref_st[k] = Some(-2.0);
+            user_st[k] = Some(-2.0);
+        }
+        for k in 8..18 {
+            ref_st[k] = Some(2.5);
+            user_st[k] = Some(2.5);
+        }
+        for k in 18..30 {
+            ref_st[k] = Some(-2.0);
+            user_st[k] = Some(-2.0);
+        }
+        // Inject 2-frame +14st onset glitch in user mora 0 ('こ') before voiced +2.5st mora 1 ('こ').
+        user_st[0] = Some(14.0);
+        user_st[1] = Some(14.2);
+
+        let (ref_z, _) = normalize_semitones_zscore(&ref_st, cfg.min_zscore_std_semitones)?;
+        let (user_z, _) = normalize_semitones_zscore(&user_st, cfg.min_zscore_std_semitones)?;
+        let glitch_eval = evaluate_mora_aligned_pitch(
+            &ref_st,
+            &ref_z,
+            16_000,
+            &kokoro_spans,
+            &user_st,
+            &user_z,
+            16_000,
+            &kokoro_spans,
+            &cfg,
+        )?;
+        assert_eq!(
+            glitch_eval.drop_diagnosis,
+            AccentDropDiagnosis::MatchedDrop {
+                mora_index: 2,
+                kana: "ろ".to_string(),
+            }
+        );
+        assert!((glitch_eval.transition_accuracy_percent - 100.0).abs() < 1e-4);
+
+        // Scenario B: いほんでしたね with unvoiced ほ and devoiced し/た must not emit false jumps.
+        let sentence_kana = ["い", "ほ", "ん", "で", "し", "た", "ね"];
+        let spans: Vec<MoraTimeSpan> = sentence_kana
+            .iter()
+            .enumerate()
+            .map(|(idx, &k)| make_span(k, idx))
+            .collect();
+
+        // 7 morae * 100 ms = 700 ms -> ~70 frames.
+        let mut ref_sent = vec![None; 72];
+        let mut user_sent = vec![None; 72];
+        let fill = |buf: &mut [Option<f32>], start_idx: usize, end_idx: usize, val: f32| {
+            for slot in &mut buf[start_idx..end_idx] {
+                *slot = Some(val);
+            }
+        };
+        // Mora 0 (い): voiced L in both
+        fill(&mut ref_sent, 0, 8, -2.0);
+        fill(&mut user_sent, 0, 8, -2.0);
+        // Mora 1 (ほ): unvoiced in both
+        // Mora 2 (ん): H in both
+        fill(&mut ref_sent, 18, 28, 2.5);
+        fill(&mut user_sent, 18, 28, 2.5);
+        // Mora 3 (で): Drop to L in both
+        fill(&mut ref_sent, 28, 38, -1.5);
+        fill(&mut user_sent, 28, 38, -1.5);
+        // Mora 4 (し): unvoiced in both
+        // Mora 5 (た): voiced Flat in ref, devoiced (unvoiced) in user after し
+        fill(&mut ref_sent, 48, 58, -1.5);
+        // Mora 6 (ね): Flat in both
+        fill(&mut ref_sent, 58, 68, -1.5);
+        fill(&mut user_sent, 58, 68, -1.5);
+
+        let (ref_sz, _) = normalize_semitones_zscore(&ref_sent, cfg.min_zscore_std_semitones)?;
+        let (user_sz, _) = normalize_semitones_zscore(&user_sent, cfg.min_zscore_std_semitones)?;
+        let sent_eval = evaluate_mora_aligned_pitch(
+            &ref_sent,
+            &ref_sz,
+            16_000,
+            &spans,
+            &user_sent,
+            &user_sz,
+            16_000,
+            &spans,
+            &cfg,
+        )?;
+        assert_eq!(sent_eval.morae[1].user_transition, PitchTransition::Unvoiced);
+        assert_eq!(sent_eval.morae[2].reference_transition, PitchTransition::Start);
+        assert_eq!(sent_eval.morae[2].user_transition, PitchTransition::Start);
+        assert!(sent_eval.morae[5].transition_matched);
+        assert!(sent_eval.morae[6].transition_matched);
+        assert!((sent_eval.transition_accuracy_percent - 100.0).abs() < 1e-4);
+        assert_eq!(
+            sent_eval.drop_diagnosis,
+            AccentDropDiagnosis::MatchedDrop {
+                mora_index: 3,
+                kana: "で".to_string(),
+            }
         );
 
         Ok(())
