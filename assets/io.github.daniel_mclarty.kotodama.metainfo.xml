@@ -28,6 +28,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.1.2" date="2026-12-05">
+      <description>
+        <p>Rejects YIN onset/offset octave spikes, fixes unvoiced mora pitch transitions and devoicing, aligns the Canvas pitch overlay via DTW warping, simplifies sentence particle equivalence (は/へ/を), and unblocks cards with valid word kana when sentences contain unannotated kanji.</p>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-12-05">
       <description>
         <p>Fixed sentence-mode Japanese particle pronunciation scoring so topic は (`wa`), directional へ (`e`), and object を (`o`) are accepted naturally without false mistakes while keeping word-mode scoring strict.</p>

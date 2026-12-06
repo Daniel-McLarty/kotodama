@@ -1,4 +1,4 @@
-# Kotodama (`v1.1.1`)
+# Kotodama (`v1.1.2`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 

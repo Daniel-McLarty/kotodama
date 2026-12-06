@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-05
+
+### Fixed
+- **Pitch Extraction Octave Spikes & Voicing Boundary Glitches (`src/audio/dsp.rs`, `src/scoring/pitch.rs`)**:
+  - Rejected isolated 1–2 frame YIN onset, offset, and interior octave jumps (`> 7` semitones) so breathy vowel onsets and subharmonic offsets no longer produce false `"Dropped early"` diagnostics or corrupt pitch contours.
+  - Winsorized semitone outliers beyond `±8` semitones from the speaker median before computing z-score standard deviation so tracker glitches do not inflate `Shape DTW`.
+- **Skipped-Unvoiced Mora Transitions & Devoicing (`src/scoring/pitch.rs`, `src/scoring/mora.rs`)**:
+  - Stopped bridging pitch comparisons across unvoiced (`○`) morae such as `ほ`, `っ`, or devoiced high-vowel morae (`し`, `す`, `く`, `た` after `し`), marking adjacent transitions neutral instead of fabricating false pitch jumps or drop errors.
+- **DTW-Aligned Canvas Pitch Overlay & Weighting (`src/audio/dsp.rs`, `src/scoring/pitch.rs`, `src/ui/practice.rs`)**:
+  - Rebalanced pitch error weighting to 70% continuous `Shape DTW` and 30% discrete mora transitions (`MORA_TRANSITION_BLEND_WEIGHT = 0.30`).
+  - Added DTW path-warped `aligned_user_semitones` (`PitchAnalysis`) and outer shared-silence trimming in `PitchContourProgram` so matching user and reference curves align cleanly on the Pitch Contour Overlay.
+- **Simple Particle Substitution & Non-Blocking Sentence Fallback (`src/scoring/mora.rs`, `src/ui/handlers/practice.rs`, `src/ui/practice.rs`)**:
+  - Removed fragile kanji/katakana-preceding heuristics and unconditionally accepted `わ` (`[w, a]`) for `は` and `え` (`[e]`) for `へ` (alongside `を` -> `お`) in sentence mode while keeping isolated word drills (`is_sentence = false`, e.g. `はな`) strict.
+  - Accepted dominant phoneme realizations observed directly on aligned reference audio (`MoraScorer::analyze_reference_morae`) when available.
+  - Removed the blocking `MissingSentenceKana` gate when a card has valid `word_kana` and unannotated kanji in `card.sentence`: `PitchAccent` scores sentence audio normally, and `MoraPurity` / `CombinedShadowing` fall back cleanly to `word_kana` with a non-blocking note.
+
 ## [1.1.1] - 2026-12-05
 
 ### Fixed
