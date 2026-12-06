@@ -28,6 +28,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.1.3" date="2026-12-05">
+      <description>
+        <p>Derives full target sentence morae directly from native reference audio via HuBERT CTC when sentence furigana is missing (instead of falling back to word kana) and restores mora-aligned pitch transition feedback on sentence drills.</p>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-12-05">
       <description>
         <p>Rejects YIN onset/offset octave spikes, fixes unvoiced mora pitch transitions and devoicing, aligns the Canvas pitch overlay via DTW warping, simplifies sentence particle equivalence (は/へ/を), and unblocks cards with valid word kana when sentences contain unannotated kanji.</p>

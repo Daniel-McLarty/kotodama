@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-05
+
+### Fixed
+- **Reference-Audio HuBERT CTC Sentence Target Derivation (`src/scoring/mora.rs`, `src/models/scoring.rs`, `src/ui/handlers/practice.rs`, `src/ui/practice.rs`)**:
+  - Removed the `word_kana` fallback when practicing `Sentence Audio` on sentences without inline furigana or mapped `Sentence Kana`, replacing `MissingSentenceKana` with `MoraTargetResolution::DeriveFromReferenceAudio`.
+  - Added `MoraScorer::derive_reference_mora_target`, `group_ctc_phonemes_into_mora_units`, and `MoraScorer::align_derived_morae` so HuBERT CTC decodes native reference sentence audio (`greedy_ctc_decode` -> `phonemes_to_kana`, falling back directly to CTC phoneme clusters when a cluster lacks a 1:1 kana mapping) to score the full sentence automatically—capturing particles (`は` → `わ`, `へ` → `え`, `を` → `お`), conjugations, and kanji readings with zero text heuristics.
+- **Restored Mora-Aligned Pitch Transition Tracking (`src/ui/handlers/practice.rs`, `src/scoring/pitch.rs`, `src/ui/practice.rs`)**:
+  - Wired CTC-derived reference and user `MoraTimeSpan` projections into `score_pitch_with_mora_alignment` across both `PitchAccent` and `CombinedShadowing` modes on `Word Audio` and `Sentence Audio` (including unannotated kanji sentences), restoring per-mora pitch transition badges and `Mora-Aligned Pitch Feedback`.
+
 ## [1.1.2] - 2026-12-05
 
 ### Fixed
