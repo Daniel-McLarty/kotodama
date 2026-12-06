@@ -335,8 +335,7 @@ fn score_ctc_logits_for_segmented_morae(
         &log_probs,
         &units,
     );
-    let (audio_duration_ms, edge_pad_ms) =
-        timing.unwrap_or_else(|| (matrix.frames as f32 * 20.0, 0.0));
+    let (audio_duration_ms, edge_pad_ms) = timing.unwrap_or((matrix.frames as f32 * 20.0, 0.0));
     let mora_spans = build_mora_time_spans(
         &mora_plans,
         &units,

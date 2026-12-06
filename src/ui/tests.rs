@@ -814,6 +814,19 @@ fn practice_take_scoring_evaluates_synthetic_audio_across_all_modes() -> anyhow:
         assert_eq!(eval.card_id, 3);
         assert_eq!(eval.mode, mode);
         assert!(eval.breakdown.combined_score_percent.is_finite());
+        if mode != PracticeMode::MoraPurity {
+            let pitch = eval
+                .pitch_analysis
+                .as_ref()
+                .expect("pitch_analysis should exist in PitchAccent and CombinedShadowing");
+            let mora_pitch = pitch
+                .mora_pitch
+                .as_ref()
+                .expect("mora_pitch should be populated when a MoraScorer is present");
+            assert_eq!(mora_pitch.morae.len(), 2);
+            assert_eq!(mora_pitch.morae[0].kana, "み");
+            assert_eq!(mora_pitch.morae[1].kana, "ず");
+        }
     }
     Ok(())
 }
@@ -1161,7 +1174,12 @@ fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_on
         duration_ms: 500,
         mora_scorer: None,
     })?;
-    assert!(pitch_only.pitch_analysis.is_some());
+    assert!(
+        pitch_only
+            .pitch_analysis
+            .as_ref()
+            .is_some_and(|p| p.mora_pitch.is_none())
+    );
 
     // MoraPurity surfaces an actionable error when the phoneme model is unavailable.
     assert!(

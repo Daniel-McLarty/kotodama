@@ -16,11 +16,12 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use crate::models::{
-    AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
-    MoraAttempt, MoraChipTone, MoraTargetResolution, NavTab, PhonemeModelStatus, PlaybackSpeed,
-    PracticeDeckStatus, PracticeEvaluationResult, PracticeMicViewState, PracticeMode,
-    PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip, RecordedTake,
-    ReferenceContourPreview, ResolvedTheme, ShadowingCountdownState,
+    AccentDropDiagnosis, AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
+    MoraAttempt, MoraChipTone, MoraPitchAnalysis, MoraTargetResolution, NavTab, PhonemeModelStatus,
+    PitchTransition, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
+    PracticeMicViewState, PracticeMode, PracticeSessionSummary, PracticeShortcutAction,
+    PracticeTargetClip, RecordedTake, ReferenceContourPreview, ResolvedTheme,
+    ShadowingCountdownState,
 };
 use crate::scoring::mora::{
     mora_equivalence_rule, resolve_card_mora_target, segment_kana_into_morae,
@@ -1564,29 +1565,49 @@ fn render_pitch_panel<'a>(
     .spacing(12);
 
     if let Some(analysis) = pitch_analysis {
-        content = content.push(
-            row![
-                metric_pill(
-                    "Pitch Error",
-                    format!("{:.1}%", analysis.pitch_error_percent),
-                    colors.coral_text,
-                    colors,
-                ),
-                metric_pill(
-                    "Pitch Accuracy",
-                    format!("{:.1}%", analysis.accuracy_percent()),
-                    colors.sage,
-                    colors,
-                ),
-                metric_pill(
-                    "DTW Distance",
-                    format!("{:.2} st", analysis.dtw_distance),
-                    colors.text_primary,
-                    colors,
-                ),
-            ]
-            .spacing(10),
-        );
+        let mut metrics = row![
+            metric_pill(
+                "Pitch Error",
+                format!("{:.1}%", analysis.pitch_error_percent),
+                colors.coral_text,
+                colors,
+            ),
+            metric_pill(
+                "Pitch Accuracy",
+                format!("{:.1}%", analysis.accuracy_percent()),
+                colors.sage,
+                colors,
+            ),
+            metric_pill(
+                "Shape DTW",
+                format!("{:.2}", analysis.dtw_distance),
+                colors.text_primary,
+                colors,
+            ),
+        ]
+        .spacing(10);
+
+        if let Some(mora_pitch) = &analysis.mora_pitch {
+            let trans_color = if mora_pitch.transition_accuracy_percent >= 80.0 {
+                colors.sage
+            } else if mora_pitch.transition_accuracy_percent >= 50.0 {
+                colors.amber
+            } else {
+                colors.coral_text
+            };
+            metrics = metrics.push(metric_pill(
+                "Mora Transitions",
+                format!("{:.0}%", mora_pitch.transition_accuracy_percent),
+                trans_color,
+                colors,
+            ));
+        }
+
+        content = content.push(metrics);
+
+        if let Some(mora_pitch) = &analysis.mora_pitch {
+            content = content.push(render_mora_pitch_feedback(mora_pitch, colors));
+        }
     }
 
     container(content)
@@ -1594,6 +1615,97 @@ fn render_pitch_panel<'a>(
         .padding(18)
         .style(theme::card_style)
         .into()
+}
+
+fn render_mora_pitch_feedback<'a>(
+    mora_pitch: &'a MoraPitchAnalysis,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let (diag_fg, diag_bg, diag_border) = match mora_pitch.drop_diagnosis {
+        AccentDropDiagnosis::MatchedUnaccented | AccentDropDiagnosis::MatchedDrop { .. } => {
+            (colors.sage, colors.sage_soft, colors.sage)
+        }
+        AccentDropDiagnosis::DroppedEarly { .. }
+        | AccentDropDiagnosis::DroppedLate { .. }
+        | AccentDropDiagnosis::MissedDrop { .. }
+        | AccentDropDiagnosis::UnexpectedDrop { .. } => {
+            (colors.danger, colors.danger_soft, colors.danger)
+        }
+        AccentDropDiagnosis::TransitionMismatch { .. } => {
+            (colors.amber, colors.amber_soft, colors.amber)
+        }
+    };
+
+    let mut chips = row![].spacing(8).align_y(Alignment::Center);
+    for m in &mora_pitch.morae {
+        let (fg, bg, border) = if m.reference_transition == PitchTransition::Unvoiced
+            && m.user_transition == PitchTransition::Unvoiced
+        {
+            (colors.text_muted, colors.card_surface, colors.border)
+        } else if m.transition_matched {
+            (colors.sage, colors.sage_soft, colors.sage)
+        } else if matches!(
+            m.note.as_deref(),
+            Some("Dropped early" | "Dropped late" | "Unexpected drop")
+        ) {
+            (colors.danger, colors.danger_soft, colors.danger)
+        } else {
+            (colors.amber, colors.amber_soft, colors.amber)
+        };
+
+        let chip_label = if m.transition_matched {
+            format!("{} {}", m.kana, m.user_transition.arrow())
+        } else if let Some(note) = m.note.as_deref() {
+            format!(
+                "{} {} (ref {}) · {}",
+                m.kana,
+                m.user_transition.arrow(),
+                m.reference_transition.arrow(),
+                note
+            )
+        } else {
+            format!(
+                "{} {} (ref {})",
+                m.kana,
+                m.user_transition.arrow(),
+                m.reference_transition.arrow()
+            )
+        };
+
+        chips = chips.push(
+            container(text(chip_label).size(12).color(fg))
+                .padding([5, 10])
+                .style(theme::badge_style(bg, border)),
+        );
+    }
+
+    container(
+        column![
+            row![
+                text("Mora-Aligned Pitch Feedback")
+                    .size(14)
+                    .color(colors.text_primary),
+                space().width(Length::Fill),
+                text(format!(
+                    "{:.0}% transitions matched",
+                    mora_pitch.transition_accuracy_percent
+                ))
+                .size(12)
+                .color(diag_fg),
+            ]
+            .align_y(Alignment::Center),
+            container(text(&mora_pitch.feedback_summary).size(13).color(diag_fg))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::badge_style(diag_bg, diag_border)),
+            chips.wrap().vertical_spacing(8.0),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(theme::muted_card_style)
+    .into()
 }
 
 fn render_shadowing_panel<'a>(
@@ -2321,5 +2433,117 @@ mod tests {
         assert!(state.last_take.is_none());
         assert!(state.last_evaluation.is_none());
         assert_eq!(state.selected_mora_index, Some(0));
+    }
+
+    #[test]
+    fn pitch_panel_renders_with_and_without_mora_pitch_across_themes() -> anyhow::Result<()> {
+        use crate::models::{MoraPitchComparison, PitchAnalysis};
+
+        let mut state = PracticeState::default();
+        let card = sample_card(11, None);
+        state.begin_session(
+            vec![card],
+            PracticeMode::PitchAccent,
+            false,
+            false,
+            Some(1),
+        );
+
+        let base = PitchAnalysis::new(
+            vec![Some(-1.0), Some(1.0), Some(-1.0)],
+            vec![Some(-1.0), Some(-0.5), Some(-0.5)],
+            0.42,
+            19.1,
+            190.0,
+            145.0,
+            Utc::now(),
+        )?;
+
+        for mora_pitch in [
+            None,
+            Some(MoraPitchAnalysis {
+                morae: vec![
+                    MoraPitchComparison {
+                        mora_index: 0,
+                        kana: "こ".to_string(),
+                        reference_median_z: Some(-0.9),
+                        user_median_z: Some(-0.8),
+                        reference_median_semitones: Some(-1.5),
+                        user_median_semitones: Some(-1.2),
+                        reference_transition: PitchTransition::Start,
+                        user_transition: PitchTransition::Start,
+                        transition_matched: true,
+                        note: None,
+                    },
+                    MoraPitchComparison {
+                        mora_index: 1,
+                        kana: "こ".to_string(),
+                        reference_median_z: Some(1.1),
+                        user_median_z: Some(-1.2),
+                        reference_median_semitones: Some(2.0),
+                        user_median_semitones: Some(-1.8),
+                        reference_transition: PitchTransition::Rise,
+                        user_transition: PitchTransition::Drop,
+                        transition_matched: false,
+                        note: Some("Dropped early".to_string()),
+                    },
+                    MoraPitchComparison {
+                        mora_index: 2,
+                        kana: "ろ".to_string(),
+                        reference_median_z: Some(-1.0),
+                        user_median_z: Some(-1.0),
+                        reference_median_semitones: Some(-1.6),
+                        user_median_semitones: Some(-1.5),
+                        reference_transition: PitchTransition::Drop,
+                        user_transition: PitchTransition::Flat,
+                        transition_matched: false,
+                        note: Some("Expected drop here".to_string()),
+                    },
+                ],
+                transition_accuracy_percent: 0.0,
+                drop_diagnosis: AccentDropDiagnosis::DroppedEarly {
+                    user_mora_index: 1,
+                    user_kana: "こ".to_string(),
+                    expected_mora_index: Some(2),
+                    expected_kana: Some("ろ".to_string()),
+                },
+                feedback_summary: "Pitch dropped early on 'こ' (mora 2) — expected drop on 'ろ' (mora 3).".to_string(),
+            }),
+            Some(MoraPitchAnalysis {
+                morae: vec![],
+                transition_accuracy_percent: 100.0,
+                drop_diagnosis: AccentDropDiagnosis::MatchedDrop {
+                    mora_index: 2,
+                    kana: "ろ".to_string(),
+                },
+                feedback_summary: "Pitch drop matched cleanly on 'ろ' (mora 3).".to_string(),
+            }),
+        ] {
+            let pitch_analysis = match mora_pitch {
+                Some(mp) => base.clone().with_mora_pitch(mp, 25.0)?,
+                None => base.clone(),
+            };
+            state.last_evaluation = Some(PracticeEvaluationResult {
+                card_id: 11,
+                mode: PracticeMode::PitchAccent,
+                mora_evaluation: None,
+                pitch_analysis: Some(pitch_analysis),
+                breakdown: CombinedScoreBreakdown {
+                    mode: PracticeMode::PitchAccent,
+                    mora_accuracy_percent: None,
+                    pitch_accuracy_percent: Some(75.0),
+                    pitch_error_percent: Some(25.0),
+                    combined_score_percent: 75.0,
+                    recommended_rating: FsrsRating::Good,
+                },
+                duration_ms: 600,
+                evaluated_at: Utc::now(),
+            });
+
+            for resolved in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+                let _panel = render_pitch_panel(&state, resolved, theme::tokens(resolved));
+            }
+        }
+        Ok(())
     }
 }

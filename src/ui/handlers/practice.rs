@@ -802,11 +802,14 @@ impl KotodamaApp {
                 self.practice_state.is_scoring = true;
                 Task::perform(
                     run_blocking(move || {
-                        let fallback_scorer = if needs_mora_scorer && scorer_arc.is_none() {
+                        let fallback_scorer = if scorer_arc.is_none() {
                             match ready_cache_dir {
-                                Some(dir) => Some(PhonemeCtcMoraScorer::new(
+                                Some(dir) if needs_mora_scorer => Some(PhonemeCtcMoraScorer::new(
                                     OrtPhonemeCtcBackend::load_from_dir(&dir)?,
                                 )),
+                                Some(dir) => OrtPhonemeCtcBackend::load_from_dir(&dir)
+                                    .ok()
+                                    .map(PhonemeCtcMoraScorer::new),
                                 None => None,
                             }
                         } else {
@@ -1051,6 +1054,11 @@ pub(crate) fn evaluate_practice_take(
         },
     };
 
+    let target_kana = match mora::resolve_card_mora_target(input.card, input.target_clip) {
+        MoraTargetResolution::Ready { kana, .. } => Some(kana),
+        MoraTargetResolution::MissingSentenceKana { .. } => None,
+    };
+
     let mora_evaluation = match input.mode {
         PracticeMode::MoraPurity | PracticeMode::CombinedShadowing => {
             let scorer = input.mora_scorer.ok_or_else(|| {
@@ -1058,17 +1066,14 @@ pub(crate) fn evaluate_practice_take(
                     "Japanese phoneme model is not ready yet. Download it in Settings or wait for the first-run download to finish."
                 )
             })?;
-            let target_kana = match mora::resolve_card_mora_target(input.card, input.target_clip) {
-                MoraTargetResolution::Ready { kana, .. } => kana,
-                MoraTargetResolution::MissingSentenceKana { .. } => {
-                    anyhow::bail!(
-                        "No kana reading is available for this sentence. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch back to Word Audio."
-                    );
-                }
-            };
+            let kana = target_kana.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No kana reading is available for this sentence. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch back to Word Audio."
+                )
+            })?;
             Some(scorer.score_morae(&crate::models::MoraScoreRequest {
                 card_id: input.card.card_id,
-                target_kana_sequence: target_kana,
+                target_kana_sequence: kana.to_string(),
                 user_audio: input.scored_audio.clone(),
                 recorded_at: now,
             })?)
@@ -1084,11 +1089,28 @@ pub(crate) fn evaluate_practice_take(
                     input.card.display_label()
                 )
             })?;
-            Some(pitch::score_pitch(
-                ref_buf,
-                &input.scored_audio,
-                &PitchExtractionConfig::default(),
-            )?)
+            let pitch_cfg = PitchExtractionConfig::default();
+            if let (Some(scorer), Some(kana)) = (input.mora_scorer, target_kana.as_deref()) {
+                let user_spans = mora_evaluation
+                    .as_ref()
+                    .map(|m| m.mora_spans.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| scorer.align_morae(kana, &input.scored_audio).ok().flatten());
+                let ref_spans = scorer.align_morae(kana, ref_buf).ok().flatten();
+                Some(pitch::score_pitch_with_mora_alignment(
+                    ref_buf,
+                    &input.scored_audio,
+                    &pitch_cfg,
+                    ref_spans.as_deref(),
+                    user_spans.as_deref(),
+                )?)
+            } else {
+                Some(pitch::score_pitch(
+                    ref_buf,
+                    &input.scored_audio,
+                    &pitch_cfg,
+                )?)
+            }
         }
         PracticeMode::MoraPurity => None,
     };

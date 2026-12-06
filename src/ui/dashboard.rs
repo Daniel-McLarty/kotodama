@@ -1351,7 +1351,7 @@ fn render_pitch_card_detail_panel<'a>(
                 .size(14)
                 .color(colors.text_primary),
             space().width(Length::Fill),
-            text(format!("Latest DTW: {:.2} st", summary.latest_dtw_distance))
+            text(format!("Latest DTW: {:.2}", summary.latest_dtw_distance))
                 .size(12)
                 .color(colors.text_muted),
         ]
@@ -1395,7 +1395,7 @@ fn render_pitch_card_detail_panel<'a>(
                 text(format!("Accuracy: {accuracy:.1}%"))
                     .size(12)
                     .color(colors.sage),
-                text(format!("DTW: {:.2} st", entry.dtw_distance))
+                text(format!("DTW: {:.2}", entry.dtw_distance))
                     .size(12)
                     .color(colors.text_muted),
             ]
