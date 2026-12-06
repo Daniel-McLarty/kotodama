@@ -1054,8 +1054,8 @@ pub(crate) fn evaluate_practice_take(
         },
     };
 
-    let target_kana = match mora::resolve_card_mora_target(input.card, input.target_clip) {
-        MoraTargetResolution::Ready { kana, .. } => Some(kana),
+    let target_resolution = match mora::resolve_card_mora_target(input.card, input.target_clip) {
+        MoraTargetResolution::Ready { kana, is_sentence } => Some((kana, is_sentence)),
         MoraTargetResolution::MissingSentenceKana { .. } => None,
     };
 
@@ -1066,14 +1066,15 @@ pub(crate) fn evaluate_practice_take(
                     "Japanese phoneme model is not ready yet. Download it in Settings or wait for the first-run download to finish."
                 )
             })?;
-            let kana = target_kana.as_deref().ok_or_else(|| {
+            let (kana, is_sentence) = target_resolution.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "No kana reading is available for this sentence. Map a Sentence Kana / Furigana field in Settings → Manage / Re-import Deck, or switch back to Word Audio."
                 )
             })?;
             Some(scorer.score_morae(&crate::models::MoraScoreRequest {
                 card_id: input.card.card_id,
-                target_kana_sequence: kana.to_string(),
+                target_kana_sequence: kana.clone(),
+                is_sentence: *is_sentence,
                 user_audio: input.scored_audio.clone(),
                 recorded_at: now,
             })?)
@@ -1090,13 +1091,23 @@ pub(crate) fn evaluate_practice_take(
                 )
             })?;
             let pitch_cfg = PitchExtractionConfig::default();
-            if let (Some(scorer), Some(kana)) = (input.mora_scorer, target_kana.as_deref()) {
+            if let (Some(scorer), Some((kana, is_sentence))) =
+                (input.mora_scorer, target_resolution.as_ref())
+            {
                 let user_spans = mora_evaluation
                     .as_ref()
                     .map(|m| m.mora_spans.clone())
                     .filter(|s| !s.is_empty())
-                    .or_else(|| scorer.align_morae(kana, &input.scored_audio).ok().flatten());
-                let ref_spans = scorer.align_morae(kana, ref_buf).ok().flatten();
+                    .or_else(|| {
+                        scorer
+                            .align_morae(kana, &input.scored_audio, *is_sentence)
+                            .ok()
+                            .flatten()
+                    });
+                let ref_spans = scorer
+                    .align_morae(kana, ref_buf, *is_sentence)
+                    .ok()
+                    .flatten();
                 Some(pitch::score_pitch_with_mora_alignment(
                     ref_buf,
                     &input.scored_audio,

@@ -593,6 +593,8 @@ pub struct MoraScoreRequest {
     pub card_id: i64,
     /// Expected kana reading sequence for the utterance.
     pub target_kana_sequence: String,
+    /// Whether the target reading represents a sentence rather than an isolated word.
+    pub is_sentence: bool,
     /// Trimmed mono or stereo user microphone recording.
     pub user_audio: DecodedAudio,
     /// UTC timestamp when the recording was captured.

@@ -372,7 +372,7 @@ mod integration_tests {
         assert_eq!(
             mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence),
             MoraTargetResolution::Ready {
-                kana: "みずをのむ。".to_string(),
+                kana: "みずおのむ。".to_string(),
                 is_sentence: true,
             }
         );
@@ -398,20 +398,23 @@ mod integration_tests {
         let word_mora = scorer.score_morae(&MoraScoreRequest {
             card_id: mizu_card.card_id,
             target_kana_sequence: mizu_card.kana.clone(),
+            is_sentence: false,
             user_audio: user_word,
             recorded_at: day1_ts,
         })?;
         assert_eq!(word_mora.attempts.len(), 2);
 
-        let sent_kana = match mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
-            MoraTargetResolution::Ready { kana, .. } => kana,
-            MoraTargetResolution::MissingSentenceKana { .. } => {
-                anyhow::bail!("expected ready sentence kana")
-            }
-        };
+        let (sent_kana, sent_is_sentence) =
+            match mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
+                MoraTargetResolution::Ready { kana, is_sentence } => (kana, is_sentence),
+                MoraTargetResolution::MissingSentenceKana { .. } => {
+                    anyhow::bail!("expected ready sentence kana")
+                }
+            };
         let sent_mora = scorer.score_morae(&MoraScoreRequest {
             card_id: mizu_card.card_id,
             target_kana_sequence: sent_kana,
+            is_sentence: sent_is_sentence,
             user_audio: user_sentence,
             recorded_at: day1_ts,
         })?;

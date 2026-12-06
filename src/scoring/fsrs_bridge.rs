@@ -453,6 +453,7 @@ mod tests {
             PhonemeCtcMoraScorer::new(TestMizuCtcBackend).score_morae(&crate::models::MoraScoreRequest {
             card_id: card.card_id,
             target_kana_sequence: card.kana.clone(),
+            is_sentence: false,
             user_audio: user_audio.clone(),
             recorded_at: now,
         })?;

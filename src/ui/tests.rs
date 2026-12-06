@@ -1307,7 +1307,7 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
             .iter()
             .map(|a| a.expected_kana.as_str())
             .collect();
-        assert_eq!(scored_morae, "みずをのむ");
+        assert_eq!(scored_morae, "みずおのむ");
         assert_eq!(mora_eval.attempts.len(), 5);
     }
 

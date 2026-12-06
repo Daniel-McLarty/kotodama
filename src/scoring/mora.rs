@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 
-use crate::anki::reader::{contains_kanji, extract_kana_reading_from_anki_text};
+use crate::anki::reader::{contains_kanji, extract_kana_reading_from_anki_text, is_kanji_char};
 use crate::audio::dsp;
 #[cfg(test)]
 use crate::models::{KanaMistakeEntry, KanaStats};
@@ -42,6 +42,7 @@ pub trait MoraScorer: Send + Sync {
         &self,
         _target_kana_sequence: &str,
         _audio: &DecodedAudio,
+        _is_sentence: bool,
     ) -> Result<Option<Vec<MoraTimeSpan>>> {
         Ok(None)
     }
@@ -118,6 +119,7 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
             &logits,
             request.recorded_at,
             self.name(),
+            request.is_sentence,
             Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
         )
     }
@@ -126,6 +128,7 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         &self,
         target_kana_sequence: &str,
         audio: &DecodedAudio,
+        is_sentence: bool,
     ) -> Result<Option<Vec<MoraTimeSpan>>> {
         let morae = segment_kana_into_morae(target_kana_sequence);
         if morae.is_empty() {
@@ -138,7 +141,7 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         }
 
         let token_index = build_token_index(&logits.vocab);
-        let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index)?;
+        let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index, is_sentence)?;
         let (log_probs, _) = compute_frame_log_softmax(&logits);
         let unit_spans = viterbi_forced_align_units(
             logits.frames,
@@ -168,6 +171,8 @@ struct TargetPhonemeUnit {
     is_devoicable_vowel: bool,
     is_choonpu: bool,
     is_assimilated_n: bool,
+    is_optional_onset: bool,
+    is_particle_ha_onset: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +181,8 @@ struct MoraPlan {
     unit_range: std::ops::Range<usize>,
     is_ga_row: bool,
     is_devoicing_env: bool,
+    allows_particle_ha: bool,
+    allows_particle_e: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,10 +216,14 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
     }
 
     if let Some(sk) = card.sentence_kana.as_deref() {
-        let extracted = extract_kana_reading_from_anki_text(sk);
+        let particle_normalized = normalize_annotated_sentence_particles(sk);
+        let mut extracted = extract_kana_reading_from_anki_text(&particle_normalized);
         if !segment_kana_into_morae(&extracted).is_empty() && !contains_kanji(&extracted) {
+            if let Some(sentence) = card.sentence.as_deref() {
+                extracted = apply_sentence_particle_hints_to_kana(&extracted, sentence);
+            }
             return MoraTargetResolution::Ready {
-                kana: extracted,
+                kana: normalize_wo_to_o(&extracted),
                 is_sentence: true,
             };
         }
@@ -224,13 +235,14 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut candidate = extract_kana_reading_from_anki_text(sentence);
+        let particle_normalized = normalize_annotated_sentence_particles(sentence);
+        let mut candidate = extract_kana_reading_from_anki_text(&particle_normalized);
         if contains_kanji(&candidate) && !card.word.trim().is_empty() && !word_kana.is_empty() {
             candidate = candidate.replace(card.word.trim(), &word_kana);
         }
         if !contains_kanji(&candidate) && !segment_kana_into_morae(&candidate).is_empty() {
             return MoraTargetResolution::Ready {
-                kana: candidate,
+                kana: normalize_wo_to_o(&candidate),
                 is_sentence: true,
             };
         }
@@ -245,6 +257,268 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
     }
 }
 
+fn is_katakana_letter(ch: char) -> bool {
+    (0x30A1..=0x30F6).contains(&(ch as u32))
+}
+
+fn is_furigana_annotation_text(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|ch| {
+            let code = ch as u32;
+            (0x3041..=0x309F).contains(&code)
+                || (0x30A0..=0x30FF).contains(&code)
+                || ch == 'ー'
+                || ch == '・'
+                || ch.is_whitespace()
+        })
+}
+
+fn ruby_base_ends_with_kanji_or_katakana(ruby_block: &str) -> bool {
+    let mut base_text = String::new();
+    let mut rest = ruby_block;
+    while !rest.is_empty() {
+        if let Some(rt_pos) = rest.find("<rt") {
+            let before_rt = &rest[..rt_pos];
+            push_text_outside_tags(before_rt, &mut base_text);
+            if let Some(end_rt) = rest[rt_pos..].find("</rt>") {
+                rest = &rest[rt_pos + end_rt + "</rt>".len()..];
+            } else {
+                break;
+            }
+        } else {
+            push_text_outside_tags(rest, &mut base_text);
+            break;
+        }
+    }
+    let mut prev_katakana = false;
+    let mut last_flag = false;
+    for ch in base_text.trim_end().chars() {
+        if is_kanji_char(ch) {
+            last_flag = true;
+            prev_katakana = false;
+        } else if is_katakana_letter(ch) {
+            last_flag = true;
+            prev_katakana = true;
+        } else if ch == 'ー' && prev_katakana {
+            last_flag = true;
+        } else {
+            last_flag = false;
+            prev_katakana = false;
+        }
+    }
+    last_flag
+}
+
+fn push_text_outside_tags(fragment: &str, out: &mut String) {
+    let mut rest = fragment;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        if let Some(gt) = rest[lt..].find('>') {
+            rest = &rest[lt + gt + 1..];
+        } else {
+            return;
+        }
+    }
+    out.push_str(rest);
+}
+
+fn normalize_annotated_sentence_particles(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut prev_kanji_or_katakana = false;
+    let mut prev_katakana = false;
+
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("[sound:")
+            && let Some(end) = rest.find(']')
+        {
+            out.push_str(&rest[..=end]);
+            rest = &rest[end + 1..];
+            continue;
+        }
+
+        if rest.starts_with("<ruby")
+            && let Some(end_ruby) = rest.find("</ruby>")
+        {
+            let end_idx = end_ruby + "</ruby>".len();
+            let block = &rest[..end_idx];
+            out.push_str(block);
+            prev_kanji_or_katakana = ruby_base_ends_with_kanji_or_katakana(block);
+            prev_katakana = false;
+            rest = &rest[end_idx..];
+            continue;
+        }
+
+        if ch == '<'
+            && let Some(gt) = rest.find('>')
+        {
+            out.push_str(&rest[..=gt]);
+            rest = &rest[gt + 1..];
+            continue;
+        }
+
+        if (ch == '[' || ch == '（' || ch == '(') && prev_kanji_or_katakana {
+            let close = match ch {
+                '[' => ']',
+                '（' => '）',
+                _ => ')',
+            };
+            if let Some(close_idx) = rest[ch.len_utf8()..].find(close) {
+                let inner = &rest[ch.len_utf8()..ch.len_utf8() + close_idx];
+                if is_furigana_annotation_text(inner) {
+                    let end_idx = ch.len_utf8() + close_idx + close.len_utf8();
+                    out.push_str(&rest[..end_idx]);
+                    rest = &rest[end_idx..];
+                    continue;
+                }
+            }
+        }
+
+        rest = &rest[ch.len_utf8()..];
+        if (ch == 'は' || ch == 'へ') && prev_kanji_or_katakana {
+            out.push(if ch == 'は' { 'わ' } else { 'え' });
+            prev_kanji_or_katakana = false;
+            prev_katakana = false;
+            continue;
+        }
+
+        out.push(ch);
+        if is_kanji_char(ch) {
+            prev_kanji_or_katakana = true;
+            prev_katakana = false;
+        } else if is_katakana_letter(ch) {
+            prev_kanji_or_katakana = true;
+            prev_katakana = true;
+        } else if ch == 'ー' && prev_katakana {
+            prev_kanji_or_katakana = true;
+        } else {
+            prev_kanji_or_katakana = false;
+            prev_katakana = false;
+        }
+    }
+
+    out
+}
+
+fn extract_surface_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("[sound:")
+            && let Some(end) = rest.find(']')
+        {
+            rest = &rest[end + 1..];
+            continue;
+        }
+        if rest.starts_with("<rt")
+            && let Some(end_rt) = rest.find("</rt>")
+        {
+            rest = &rest[end_rt + "</rt>".len()..];
+            continue;
+        }
+        if rest.starts_with("<rp")
+            && let Some(end_rp) = rest.find("</rp>")
+        {
+            rest = &rest[end_rp + "</rp>".len()..];
+            continue;
+        }
+        if ch == '<'
+            && let Some(gt) = rest.find('>')
+        {
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        if ch == '[' || ch == '（' || ch == '(' {
+            let close = match ch {
+                '[' => ']',
+                '（' => '）',
+                _ => ')',
+            };
+            if let Some(close_idx) = rest[ch.len_utf8()..].find(close) {
+                let inner = &rest[ch.len_utf8()..ch.len_utf8() + close_idx];
+                if is_furigana_annotation_text(inner) {
+                    rest = &rest[ch.len_utf8() + close_idx + close.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+
+    out
+}
+
+fn apply_sentence_particle_hints_to_kana(kana: &str, raw_sentence: &str) -> String {
+    let surface = extract_surface_text(raw_sentence);
+    let mut result = kana.to_string();
+
+    for (particle, replacement) in [('は', 'わ'), ('へ', 'え')] {
+        let mut flags = Vec::new();
+        let mut prev_kanji_or_katakana = false;
+        let mut prev_katakana = false;
+
+        for ch in surface.chars() {
+            if ch == particle {
+                flags.push(prev_kanji_or_katakana);
+                prev_kanji_or_katakana = false;
+                prev_katakana = false;
+                continue;
+            }
+            if is_kanji_char(ch) {
+                prev_kanji_or_katakana = true;
+                prev_katakana = false;
+            } else if is_katakana_letter(ch) {
+                prev_kanji_or_katakana = true;
+                prev_katakana = true;
+            } else if ch == 'ー' && prev_katakana {
+                prev_kanji_or_katakana = true;
+            } else {
+                prev_kanji_or_katakana = false;
+                prev_katakana = false;
+            }
+        }
+
+        if flags.is_empty() || !flags.iter().any(|&flag| flag) {
+            continue;
+        }
+
+        let kana_count = result.chars().filter(|&c| c == particle).count();
+        if kana_count != flags.len() {
+            continue;
+        }
+
+        let mut updated = String::with_capacity(result.len());
+        let mut idx = 0_usize;
+        for ch in result.chars() {
+            if ch == particle {
+                if flags[idx] {
+                    updated.push(replacement);
+                } else {
+                    updated.push(ch);
+                }
+                idx += 1;
+            } else {
+                updated.push(ch);
+            }
+        }
+        result = updated;
+    }
+
+    result
+}
+
+fn normalize_wo_to_o(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            'を' | 'ヲ' => 'お',
+            _ => ch,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) fn score_ctc_logits_for_morae(
     card_id: i64,
@@ -253,12 +527,39 @@ pub(crate) fn score_ctc_logits_for_morae(
     recorded_at: DateTime<Utc>,
     scorer_name: &str,
 ) -> Result<MoraEvaluation> {
+    score_ctc_logits_for_morae_with_context(
+        card_id,
+        target_kana_sequence,
+        matrix,
+        recorded_at,
+        scorer_name,
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn score_ctc_logits_for_morae_with_context(
+    card_id: i64,
+    target_kana_sequence: &str,
+    matrix: &CtcLogitsMatrix,
+    recorded_at: DateTime<Utc>,
+    scorer_name: &str,
+    is_sentence: bool,
+) -> Result<MoraEvaluation> {
     let morae = segment_kana_into_morae(target_kana_sequence);
     if morae.is_empty() {
         bail!("Target kana sequence contains no scorable morae");
     }
 
-    score_ctc_logits_for_segmented_morae(card_id, &morae, matrix, recorded_at, scorer_name, None)
+    score_ctc_logits_for_segmented_morae(
+        card_id,
+        &morae,
+        matrix,
+        recorded_at,
+        scorer_name,
+        is_sentence,
+        None,
+    )
 }
 
 fn score_ctc_logits_for_segmented_morae(
@@ -267,6 +568,7 @@ fn score_ctc_logits_for_segmented_morae(
     matrix: &CtcLogitsMatrix,
     recorded_at: DateTime<Utc>,
     scorer_name: &str,
+    is_sentence: bool,
     timing: Option<(f32, f32)>,
 ) -> Result<MoraEvaluation> {
     if matrix.vocab_size == 0 || matrix.vocab.len() != matrix.vocab_size {
@@ -301,7 +603,7 @@ fn score_ctc_logits_for_segmented_morae(
     }
 
     let token_index = build_token_index(&matrix.vocab);
-    let (units, mora_plans) = build_target_phoneme_plan(morae, &token_index)?;
+    let (units, mora_plans) = build_target_phoneme_plan(morae, &token_index, is_sentence)?;
     let (log_probs, probs) = compute_frame_log_softmax(matrix);
     let recognized_phonemes = greedy_ctc_decode(matrix, &probs);
 
@@ -362,21 +664,22 @@ fn score_ctc_logits_for_segmented_morae(
 
     let mut mora_prelim_pass = Vec::with_capacity(mora_plans.len());
     let mut mora_devoiced_used = vec![false; mora_plans.len()];
+    let mut mora_particle_e_used = vec![false; mora_plans.len()];
     let mut accepted_allophone_notes = Vec::new();
 
     for (mora_idx, plan) in mora_plans.iter().enumerate() {
         let slice_units = &units[plan.unit_range.clone()];
         let slice_stats = &unit_stats[plan.unit_range.clone()];
-        let prev_unit_stat = plan
+        let prev_unit = plan
             .unit_range
             .start
             .checked_sub(1)
-            .and_then(|idx| unit_stats.get(idx));
-        let (passed, used_devoiced) = evaluate_mora_preliminary(
+            .and_then(|idx| units.get(idx).zip(unit_stats.get(idx)));
+        let (passed, used_devoiced, used_particle_e) = evaluate_mora_preliminary(
             plan,
             slice_units,
             slice_stats,
-            prev_unit_stat,
+            prev_unit,
             avg_regular_vowel_frames,
             &probs,
             matrix.vocab_size,
@@ -386,6 +689,7 @@ fn score_ctc_logits_for_segmented_morae(
         );
         mora_prelim_pass.push(passed);
         mora_devoiced_used[mora_idx] = used_devoiced;
+        mora_particle_e_used[mora_idx] = used_particle_e;
     }
 
     let mut attempts = Vec::with_capacity(mora_plans.len());
@@ -437,11 +741,29 @@ fn score_ctc_logits_for_segmented_morae(
                         .push("Accepted standard syllabic nasal realization for 'ん'".to_string());
                 }
             }
+            if plan.allows_particle_ha
+                && slice_stats
+                    .first()
+                    .and_then(|s| s.best_symbol.as_deref())
+                    == Some("w")
+            {
+                accepted_allophone_notes
+                    .push("Accepted topic particle [wa] realization for 'は'".to_string());
+            }
+            if mora_particle_e_used[mora_idx] {
+                accepted_allophone_notes
+                    .push("Accepted directional particle [e] realization for 'へ'".to_string());
+            }
             let conf = if mora_devoiced_used[mora_idx] {
                 slice_stats
                     .first()
                     .map_or(avg_gop, |s| s.gop_score)
                     .clamp(0.55, 0.98)
+            } else if mora_particle_e_used[mora_idx] {
+                slice_stats
+                    .last()
+                    .map_or(avg_gop, |s| s.gop_score)
+                    .clamp(0.55, 0.99)
             } else {
                 avg_gop.clamp(0.0, 0.99)
             };
@@ -1042,6 +1364,7 @@ fn build_token_index(vocab: &[String]) -> HashMap<&str, usize> {
 fn build_target_phoneme_plan(
     morae: &[String],
     token_index: &HashMap<&str, usize>,
+    is_sentence: bool,
 ) -> Result<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
     let mut units = Vec::new();
     let mut plans = Vec::with_capacity(morae.len());
@@ -1051,6 +1374,8 @@ fn build_target_phoneme_plan(
         let start_unit = units.len();
         let devoicing_env = is_devoicing_environment(morae, mora_idx);
         let ga_row = is_ga_row(mora);
+        let allows_particle_ha = is_sentence && mora == "は";
+        let allows_particle_e = is_sentence && mora == "へ";
 
         if mora == "ー" {
             let vowel = last_vowel.unwrap_or("a");
@@ -1064,12 +1389,16 @@ fn build_target_phoneme_plan(
                 is_devoicable_vowel: false,
                 is_choonpu: true,
                 is_assimilated_n: false,
+                is_optional_onset: false,
+                is_particle_ha_onset: false,
             });
             plans.push(MoraPlan {
                 kana: mora.clone(),
                 unit_range: start_unit..units.len(),
                 is_ga_row: false,
                 is_devoicing_env: false,
+                allows_particle_ha: false,
+                allows_particle_e: false,
             });
             continue;
         }
@@ -1087,6 +1416,8 @@ fn build_target_phoneme_plan(
             let mut allowed_symbols = vec![sym.to_string()];
             let mut is_devoicable_vowel = false;
             let mut is_assimilated_n = false;
+            let mut is_optional_onset = false;
+            let mut is_particle_ha_onset = false;
 
             if sym == "N" {
                 is_assimilated_n = true;
@@ -1111,6 +1442,11 @@ fn build_target_phoneme_plan(
                     allowed_symbols.push("U".to_string());
                     is_devoicable_vowel = true;
                 }
+            } else if allows_particle_ha && sym == "h" && pos == 0 {
+                allowed_symbols.push("w".to_string());
+                is_particle_ha_onset = true;
+            } else if allows_particle_e && sym == "h" && pos == 0 {
+                is_optional_onset = true;
             } else if !is_vowel
                 && let Some(alt_consonant) = consonant_allophone(sym, phonemes.get(pos + 1).copied())
             {
@@ -1126,6 +1462,8 @@ fn build_target_phoneme_plan(
                 is_devoicable_vowel,
                 is_choonpu: false,
                 is_assimilated_n,
+                is_optional_onset,
+                is_particle_ha_onset,
             });
         }
 
@@ -1134,6 +1472,8 @@ fn build_target_phoneme_plan(
             unit_range: start_unit..units.len(),
             is_ga_row: ga_row,
             is_devoicing_env: devoicing_env,
+            allows_particle_ha,
+            allows_particle_e,
         });
     }
 
@@ -1313,6 +1653,9 @@ fn viterbi_forced_align_units(
     if num_states > 1 {
         dp[1] = emission[1];
     }
+    if units.first().is_some_and(|u| u.is_optional_onset) && num_states > 3 {
+        dp[3] = emission[3];
+    }
 
     for t in 1..frames {
         let prev_row = (t - 1) * num_states;
@@ -1330,12 +1673,33 @@ fn viterbi_forced_align_units(
             if s >= 2 && s % 2 == 1 {
                 let unit_idx = (s - 1) / 2;
                 let prev_unit_idx = unit_idx - 1;
-                let prev_distinct = units[unit_idx].canonical_symbol
-                    != units[prev_unit_idx].canonical_symbol;
+                let prev_distinct = if units[unit_idx].is_particle_ha_onset
+                    || units[prev_unit_idx].is_particle_ha_onset
+                {
+                    true
+                } else {
+                    units[unit_idx].canonical_symbol != units[prev_unit_idx].canonical_symbol
+                };
                 let allow_choonpu_merge = units[unit_idx].is_choonpu;
                 if (prev_distinct || allow_choonpu_merge) && dp[prev_row + s - 2] > best_prev {
                     best_prev = dp[prev_row + s - 2];
                     best_idx = s - 2;
+                }
+
+                if units[prev_unit_idx].is_optional_onset {
+                    if s >= 3 && dp[prev_row + s - 3] > best_prev {
+                        best_prev = dp[prev_row + s - 3];
+                        best_idx = s - 3;
+                    }
+                    if s >= 4 {
+                        let skip_prev_idx = unit_idx - 2;
+                        let skip_distinct = units[unit_idx].canonical_symbol
+                            != units[skip_prev_idx].canonical_symbol;
+                        if skip_distinct && dp[prev_row + s - 4] > best_prev {
+                            best_prev = dp[prev_row + s - 4];
+                            best_idx = s - 4;
+                        }
+                    }
                 }
             }
 
@@ -1375,10 +1739,18 @@ fn viterbi_forced_align_units(
         }
     }
 
-    for (k, span) in spans.iter_mut().enumerate() {
-        if span.0 == usize::MAX {
-            let fallback = (k * frames) / units.len().max(1);
-            *span = (fallback, fallback);
+    for k in 0..spans.len() {
+        if spans[k].0 == usize::MAX {
+            if units[k].is_optional_onset
+                && k + 1 < spans.len()
+                && spans[k + 1].0 != usize::MAX
+            {
+                let next_start = spans[k + 1].0;
+                spans[k] = (next_start, next_start);
+            } else {
+                let fallback = (k * frames) / units.len().max(1);
+                spans[k] = (fallback, fallback);
+            }
         }
     }
 
@@ -1577,33 +1949,34 @@ fn evaluate_mora_preliminary(
     plan: &MoraPlan,
     slice_units: &[TargetPhonemeUnit],
     slice_stats: &[UnitAlignmentStats],
-    prev_unit_stat: Option<&UnitAlignmentStats>,
+    prev_unit: Option<(&TargetPhonemeUnit, &UnitAlignmentStats)>,
     avg_regular_vowel_frames: Option<f32>,
     probs: &[f32],
     vocab_size: usize,
     blank_id: usize,
     vocab: &[String],
     token_index: &HashMap<&str, usize>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     if slice_units.is_empty() || slice_units.len() != slice_stats.len() {
-        return (false, false);
+        return (false, false, false);
     }
 
     if slice_units.len() == 1 && slice_units[0].is_choonpu {
         let stat = &slice_stats[0];
         if !stat.passed {
-            return (false, false);
+            return (false, false, false);
         }
-        let combined_vowel_frames = prev_unit_stat
-            .map_or(0, |prev| prev.active_frames)
+        let combined_vowel_frames = prev_unit
+            .map_or(0, |(_, prev)| prev.active_frames)
             .saturating_add(stat.active_frames) as f32;
         if let Some(avg_frames) = avg_regular_vowel_frames {
             return (
                 combined_vowel_frames >= avg_frames * MIN_CHOONPU_DURATION_RATIO,
                 false,
+                false,
             );
         }
-        return (combined_vowel_frames >= 3.0, false);
+        return (combined_vowel_frames >= 3.0, false, false);
     }
 
     if slice_units.len() == 1 {
@@ -1614,7 +1987,7 @@ fn evaluate_mora_preliminary(
                 .best_symbol
                 .as_deref()
                 .is_some_and(|s| s == "I" || s == "U");
-        return (stat.passed, devoiced);
+        return (stat.passed, devoiced, false);
     }
 
     // Standard CV / CGV mora: require consonant and vowel (with no intervening foreign phoneme), or valid devoiced voiceless consonant.
@@ -1624,7 +1997,31 @@ fn evaluate_mora_preliminary(
     let vowel_stat = &slice_stats[slice_stats.len() - 1];
 
     if !consonant_stat.passed {
-        return (false, false);
+        if plan.allows_particle_e && vowel_stat.passed {
+            let check_start = prev_unit.map_or(0, |(_, ps)| ps.peak_frame.saturating_add(1));
+            let prev_allowed = prev_unit.map_or(&[][..], |(pu, _)| pu.allowed_ids.as_slice());
+            let mut blocked = false;
+            if vowel_stat.peak_frame > check_start {
+                for t in check_start..vowel_stat.peak_frame {
+                    let row = &probs[t * vocab_size..(t + 1) * vocab_size];
+                    let (best_id, best_prob) = argmax_prob(row, blank_id);
+                    if best_id != blank_id
+                        && !is_non_speech_symbol(&vocab[best_id])
+                        && !prev_allowed.contains(&best_id)
+                        && !consonant_unit.allowed_ids.contains(&best_id)
+                        && !vowel_unit.allowed_ids.contains(&best_id)
+                        && best_prob >= 0.35
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if !blocked {
+                return (true, false, true);
+            }
+        }
+        return (false, false, false);
     }
 
     if vowel_stat.passed {
@@ -1638,14 +2035,14 @@ fn evaluate_mora_preliminary(
             vocab,
             probs,
         ) {
-            return (false, false);
+            return (false, false, false);
         }
         let devoiced = vowel_unit.is_devoicable_vowel
             && vowel_stat
                 .best_symbol
                 .as_deref()
                 .is_some_and(|s| s == "I" || s == "U");
-        return (true, devoiced);
+        return (true, devoiced, false);
     }
 
     if plan.is_devoicing_env
@@ -1663,11 +2060,11 @@ fn evaluate_mora_preliminary(
             token_index,
         );
         if max_conflicting_vowel < MAX_CONFLICTING_VOWEL_PROB {
-            return (true, true);
+            return (true, true, false);
         }
     }
 
-    (false, false)
+    (false, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2073,6 +2470,7 @@ mod tests {
         let req = MoraScoreRequest {
             card_id: 7,
             target_kana_sequence: "くじ".to_string(),
+            is_sentence: false,
             user_audio: DecodedAudio {
                 samples: vec![0.1; 1600],
                 sample_rate: 16_000,
@@ -2116,6 +2514,7 @@ mod tests {
         let eval = scorer.score_morae(&MoraScoreRequest {
             card_id: 1,
             target_kana_sequence: "にほんご".to_string(),
+            is_sentence: false,
             user_audio: DecodedAudio {
                 samples: samples_48k,
                 sample_rate: 48_000,
@@ -2317,6 +2716,7 @@ mod tests {
         let tone_eval = scorer.score_morae(&MoraScoreRequest {
             card_id: 999,
             target_kana_sequence: "にほんご".to_string(),
+            is_sentence: false,
             user_audio: DecodedAudio {
                 samples: tone_samples,
                 sample_rate,
@@ -2358,7 +2758,7 @@ mod tests {
         assert_eq!(
             resolve_card_mora_target(&with_sentence_kana, PracticeTargetClip::Sentence),
             MoraTargetResolution::Ready {
-                kana: "あたらしいくつをかった。".to_string(),
+                kana: "あたらしいくつおかった。".to_string(),
                 is_sentence: true,
             }
         );
@@ -2455,7 +2855,7 @@ mod tests {
         };
 
         let aligned = scorer
-            .align_morae("はし", &audio)?
+            .align_morae("はし", &audio, false)?
             .expect("phoneme CTC scorer should return mora spans");
         assert_eq!(aligned.len(), 2);
         assert_eq!(aligned[0].kana, "は");
@@ -2474,10 +2874,163 @@ mod tests {
         let eval = scorer.score_morae(&MoraScoreRequest {
             card_id: 42,
             target_kana_sequence: "はし".to_string(),
+            is_sentence: false,
             user_audio: audio,
             recorded_at: now_ts(),
         })?;
         assert_eq!(eval.mora_spans, aligned);
+        Ok(())
+    }
+
+    #[test]
+    fn sentence_particle_wa_e_wo_normalization_and_mode_boundaries() -> Result<()> {
+        // 1. Kanji/katakana preceding particles in sentence_kana and furigana sentences normalize は->わ, へ->え, を->お.
+        let kanji_sentence_card = AnkiCard {
+            card_id: 201,
+            note_id: 2010,
+            deck_name: "Core 2k".to_string(),
+            word: "私".to_string(),
+            kana: "わたし".to_string(),
+            sentence: Some("私は日本へ本を買いに行く。".to_string()),
+            sentence_kana: Some("わたしはにほんへほんをかいにいく。".to_string()),
+            word_audio: "watashi.mp3".to_string(),
+            sentence_audio: Some("watashi_sent.mp3".to_string()),
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+        };
+        assert_eq!(
+            resolve_card_mora_target(&kanji_sentence_card, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "わたしわにほんえほんおかいにいく。".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        let furigana_katakana_card = AnkiCard {
+            sentence: Some(
+                "<ruby>私<rt>わたし</rt></ruby>はカフェへ<ruby>行<rt>い</rt></ruby>く。".to_string(),
+            ),
+            sentence_kana: None,
+            ..kanji_sentence_card.clone()
+        };
+        assert_eq!(
+            resolve_card_mora_target(&furigana_katakana_card, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "わたしわカフェえいく。".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        let bracket_katakana_card = AnkiCard {
+            sentence: Some("コーヒーは私[わたし]の日本[にほん]へのプレゼント。".to_string()),
+            sentence_kana: None,
+            ..kanji_sentence_card
+        };
+        assert_eq!(
+            resolve_card_mora_target(&bracket_katakana_card, PracticeTargetClip::Sentence),
+            MoraTargetResolution::Ready {
+                kana: "コーヒーわわたしのにほんえのプレゼント。".to_string(),
+                is_sentence: true,
+            }
+        );
+
+        // 2. All-hiragana sentence mode accepts topic 'は' as [w, a] and directional 'へ' as [e] (and [h, a]/[h, e]).
+        let watashi_wa_nihon_e_logits = synthesize_ctc_logits(&[
+            ("w", 2),
+            ("a", 3),
+            ("t", 2),
+            ("a", 3),
+            ("sh", 2),
+            ("i", 3),
+            ("w", 2),
+            ("a", 3),
+            ("n", 2),
+            ("i", 3),
+            ("h", 2),
+            ("o", 3),
+            ("N", 3),
+            ("e", 3),
+            ("i", 3),
+            ("k", 2),
+            ("u", 3),
+        ]);
+        let sentence_eval = score_ctc_logits_for_morae_with_context(
+            202,
+            "わたしはにほんへいく",
+            &watashi_wa_nihon_e_logits,
+            now_ts(),
+            "test-particle-sentence",
+            true,
+        )?;
+        assert!(
+            (sentence_eval.mora_accuracy_percent - 100.0).abs() < 1e-4,
+            "all-hiragana sentence with [wa]/[e] particles should score 100%, got {}% ({:?})",
+            sentence_eval.mora_accuracy_percent,
+            sentence_eval.attempts
+        );
+        assert!(
+            sentence_eval
+                .accepted_allophone_notes
+                .iter()
+                .any(|n| n.contains("[wa] realization for 'は'"))
+        );
+        assert!(
+            sentence_eval
+                .accepted_allophone_notes
+                .iter()
+                .any(|n| n.contains("[e] realization for 'へ'"))
+        );
+
+        // Wrong consonant 'け' (k e) in place of 'へ' must still fail in sentence mode.
+        let nihon_ke_logits = synthesize_ctc_logits(&[
+            ("n", 2),
+            ("i", 3),
+            ("h", 2),
+            ("o", 3),
+            ("N", 3),
+            ("k", 2),
+            ("e", 3),
+            ("i", 3),
+            ("k", 2),
+            ("u", 3),
+        ]);
+        let wrong_ke_eval = score_ctc_logits_for_morae_with_context(
+            203,
+            "にほんへいく",
+            &nihon_ke_logits,
+            now_ts(),
+            "test-wrong-ke",
+            true,
+        )?;
+        assert!(!wrong_ke_eval.attempts[3].is_correct());
+
+        // 3. Word mode remains strict: pronouncing はな as [w, a, n, a] must fail on は.
+        let wana_logits = synthesize_ctc_logits(&[("w", 2), ("a", 3), ("n", 2), ("a", 3)]);
+        let word_fail_eval = score_ctc_logits_for_morae_with_context(
+            204,
+            "はな",
+            &wana_logits,
+            now_ts(),
+            "test-word-strict",
+            false,
+        )?;
+        assert!((word_fail_eval.mora_accuracy_percent - 50.0).abs() < 1e-4);
+        assert!(!word_fail_eval.attempts[0].is_correct());
+        assert_eq!(word_fail_eval.attempts[0].expected_kana, "は");
+        assert_eq!(word_fail_eval.attempts[0].heard_kana.as_deref(), Some("わ"));
+
+        let hana_logits = synthesize_ctc_logits(&[("h", 2), ("a", 3), ("n", 2), ("a", 3)]);
+        let word_pass_eval = score_ctc_logits_for_morae_with_context(
+            205,
+            "はな",
+            &hana_logits,
+            now_ts(),
+            "test-word-strict",
+            false,
+        )?;
+        assert!((word_pass_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
         Ok(())
     }
 }

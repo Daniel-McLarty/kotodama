@@ -1096,7 +1096,7 @@ fn decode_common_html_entities(input: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn is_kanji_char(ch: char) -> bool {
+pub(crate) fn is_kanji_char(ch: char) -> bool {
     let code = ch as u32;
     (0x4E00..=0x9FFF).contains(&code)
         || (0x3400..=0x4DBF).contains(&code)
