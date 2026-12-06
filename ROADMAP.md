@@ -79,11 +79,11 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - [x] Decompose `src/ui/mod.rs` into a thin coordinator + `state.rs`, `messages.rs`, `settings.rs`, and domain-scoped `handlers/`.
   - [x] Remove unjustified `#[allow(dead_code)]` items (wire `scoring/pitch.rs` cleanly or remove dead wrappers) and apply approved DRY cleanups without changing user-facing behavior.
 
-- [ ] **Phase 12: Shape-Aware & Mora-Aligned Pitch Scoring (`v1.1.0`)**
-  - Add variance / z-score normalization (with a minimum semitone floor so monotone speech doesn't amplify noise) to `src/audio/dsp.rs` so calm speakers aren't penalized against expressive voice actors.
-  - Add a Sakoe-Chiba warping band (e.g., 15–25% of contour length) and slope ($\Delta F_0$) weighting to `dtw_pitch_distance` so DTW rewards matching where pitch rises/drops and can't warp a wrong accent into a passing score.
-  - Add mora-aligned pitch evaluation by projecting HuBERT CTC forced-alignment frame spans from `src/scoring/mora.rs` onto the $F_0$ contour, comparing per-mora median pitch transitions (rise / flat / drop) between reference and user audio, and surfacing which mora dropped early or late in the Practice UI.
-  - Add synthetic and fixture-based unit tests verifying that (a) identical accent shapes at different expressiveness ranges score highly, and (b) swapped accent patterns (e.g., High-Low vs. Low-High) are decisively penalized.
+- [x] **Phase 12: Shape-Aware & Mora-Aligned Pitch Scoring (`v1.1.0`)**
+  - [x] Add variance / z-score normalization (with a minimum semitone floor so monotone speech doesn't amplify noise) to `src/audio/dsp.rs` so calm speakers aren't penalized against expressive voice actors.
+  - [x] Add a Sakoe-Chiba warping band (e.g., 15–25% of contour length) and slope ($\Delta F_0$) weighting to `dtw_pitch_distance` so DTW rewards matching where pitch rises/drops and can't warp a wrong accent into a passing score.
+  - [x] Add mora-aligned pitch evaluation by projecting HuBERT CTC forced-alignment frame spans from `src/scoring/mora.rs` onto the $F_0$ contour, comparing per-mora median pitch transitions (rise / flat / drop) between reference and user audio, and surfacing which mora dropped early or late in the Practice UI.
+  - [x] Add synthetic and fixture-based unit tests verifying that (a) identical accent shapes at different expressiveness ranges score highly, and (b) swapped accent patterns (e.g., High-Low vs. Low-High) are decisively penalized.
 
 - [ ] **Phase 13: Cargo Workspace Extraction & Sync-Safe SQLite Schema (`v1.1.1`)**
   - Convert the repo into a Cargo workspace: `crates/kotodama-core` (pure Rust library: `models`, `anki`, `dsp`, `scoring`, `storage`) and `crates/kotodama-desktop` (`ui`, `audio/capture`, `audio/playback`, packaging). Verify CI, `PKGBUILD`, and release workflows stay green.

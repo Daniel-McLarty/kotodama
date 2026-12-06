@@ -1,4 +1,4 @@
-# Kotodama (`v1.0.0`)
+# Kotodama (`v1.1.0`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 
@@ -12,8 +12,9 @@
 - **Mora Purity Testing (Local ONNX Phoneme CTC-GOP)**
   - Evaluates individual kana/mora clarity (such as distinguishing つ, す, and ず) using a local ONNX Japanese phoneme CTC model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0, ~63 MB) with Viterbi forced alignment, per-mora Goodness-of-Pronunciation (GOP) posteriors, and Japanese allophone/devoicing rules (`[g]`/`[ŋ]` for が-row, devoiced い/う in voiceless contexts and です/ます, assimilated ん, and じ/ぢ + ず/づ equivalence).
   - Supports both isolated words and full-sentence kana extraction when practicing **Sentence Audio**.
-- **Word & Sentence Pitch Contour DTW**
-  - Extracts fundamental frequency ($F_0$), normalizes to semitones relative to each speaker's median, and compares your contour against the native reference using Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
+- **Word & Sentence Shape-Aware Pitch Contour DTW**
+  - Extracts fundamental frequency ($F_0$), normalizes speaker range with z-score semitone normalization (floored to prevent monotone noise amplification), and compares contours against native audio using a Sakoe-Chiba banded, slope-weighted Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
+  - When the local Japanese phoneme model is available, projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve to grade per-mora pitch transitions (`↗` / `→` / `↘`) and pinpoint exactly which mora dropped early or late.
 - **Combined Shadowing & Ergonomics**
   - Plays the reference clip with a `3 · 2 · 1` countdown, records your take with optional Voice Activity Detection (VAD) auto-stop after trailing silence, and includes pitch-preserving `0.75x` / `1.0x` playback and **Blind / Audio-Only Mode**.
 - **Independent FSRS Scheduling & Adaptive UI**
@@ -97,7 +98,7 @@ Open **Settings → Microphone & VAD Calibration** before your first speaking se
 
 ## Practice Modes & Phoneme Model Setup
 
-- **Mora Purity** and **Combined Shadowing** use a local ~63 MB ONNX Japanese phoneme model downloaded from Hugging Face on first use (with a live progress bar, cancel control, and offline retry). **Pitch Accent** mode works completely offline without downloading the phoneme model.
+- **Mora Purity** and **Combined Shadowing** use a local ~63 MB ONNX Japanese phoneme model downloaded from Hugging Face on first use (with a live progress bar, cancel control, and offline retry). **Pitch Accent** mode works completely offline without downloading the phoneme model (and automatically enriches feedback with per-mora transition arrows and early/late drop timing once the local phoneme model is cached).
 - Use **Target Clip → Word Audio / Sentence Audio** in Practice to switch between isolated vocabulary drills and full-sentence pronunciation/pitch drills.
 
 ### Keyboard Shortcuts (Practice Tab)

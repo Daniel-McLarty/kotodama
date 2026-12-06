@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-05
+
+### Added
+- **Shape-Aware Pitch Normalization (`src/audio/dsp.rs`, `src/models/audio.rs`)**: Added `normalize_semitones_zscore` with a configurable minimum semitone standard deviation floor (`DEFAULT_MIN_ZSCORE_STD_SEMITONES = 0.75` st) so calm speakers are graded fairly against expressive voice actors while monotone speech never amplifies pitch-tracker jitter.
+- **Sakoe-Chiba Band & Slope-Weighted DTW (`src/audio/dsp.rs`)**: Added a scaled Sakoe-Chiba warping band (`DEFAULT_DTW_BAND_RATIO = 0.20`, 20%) and speaking-rate-invariant normalized-time `ΔF0` slope weighting (`DEFAULT_DTW_SLOPE_WEIGHT = 0.50`) to `dtw_pitch_distance` so swapped or shifted pitch accents cannot warp into passing scores.
+- **HuBERT CTC Mora-Span Alignment & Drop Diagnostics (`src/scoring/mora.rs`, `src/scoring/pitch.rs`, `src/models/scoring.rs`)**: Added `MoraScorer::align_morae`, `MoraTimeSpan`, `MoraPitchAnalysis`, `PitchTransition`, and `AccentDropDiagnosis` (`MatchedUnaccented`, `MatchedDrop`, `DroppedEarly`, `DroppedLate`, `MissedDrop`, `UnexpectedDrop`, `TransitionMismatch`) projecting CTC forced-alignment mora/vowel-nucleus spans onto `F0` contours via `dsp::f0_frame_center_ms`.
+- **Practice UI Mora-Aligned Pitch Feedback (`src/ui/practice.rs`, `src/ui/handlers/practice.rs`)**: Added a **Mora Transitions** metric pill, color-coded accent drop timing summary banner, and per-mora transition badges showing exact early/late pitch drops in **Pitch Accent** and **Combined Shadowing** modes (falling back gracefully offline when the local phoneme model is absent).
+- **Shape-Aware & Mora-Aligned Pitch Tests**: Added synthetic and fixture-based unit tests covering calm-vs-expressive expressiveness invariance, monotone noise-floor safety, swapped accent penalties (`H-L` vs. `L-H`, `H-L-L` vs. `L-H-L`/`L-H-H`), Sakoe-Chiba band enforcement, early/late/missed/unexpected drop diagnosis, unvoiced `っ` handling, and Practice panel rendering.
+
+### Changed
+- **DTW Metric Labels (`src/ui/practice.rs`, `src/ui/dashboard.rs`)**: Updated Practice and Dashboard DTW labels from raw semitone units (`st`) to shape-normalized `Shape DTW` / `DTW` values and blended shape DTW error with mora-transition error (`60% / 40%`) when CTC alignment is available.
+
 ## [1.0.1] - 2026-12-04
 
 ### Added
