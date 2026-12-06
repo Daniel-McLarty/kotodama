@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use fsrs::{FSRS, MemoryState};
@@ -57,6 +59,113 @@ impl FsrsScheduler {
         ])
     }
 
+    /// Applies `applied_rating` to `current` at `now` and returns the deterministic next [`FsrsCardState`].
+    pub fn apply_rating(
+        &self,
+        card_id: i64,
+        current: Option<&FsrsCardState>,
+        applied_rating: FsrsRating,
+        now: DateTime<Utc>,
+    ) -> Result<FsrsCardState> {
+        let previous_state = current
+            .cloned()
+            .unwrap_or_else(|| FsrsCardState::new_unseen(card_id, now));
+        let memory = to_memory_state(&previous_state);
+        let elapsed_days = compute_elapsed_days(&previous_state, now);
+
+        let next_states = self
+            .engine
+            .next_states(memory, self.desired_retention, elapsed_days)
+            .map_err(|err| anyhow::anyhow!("FSRS state transition failed: {err}"))?;
+
+        Ok(transition_from_next_states(
+            card_id,
+            &previous_state,
+            elapsed_days,
+            &next_states,
+            applied_rating,
+            now,
+        ))
+    }
+
+    /// Deterministically replays a card's full FSRS state from its append-only `reviews` log.
+    pub fn replay_card_history(
+        &self,
+        card_id: i64,
+        reviews: &[ReviewLogEntry],
+    ) -> Result<Option<FsrsCardState>> {
+        let mut card_reviews: Vec<&ReviewLogEntry> = reviews
+            .iter()
+            .filter(|review| review.card_id == card_id)
+            .collect();
+        if card_reviews.is_empty() {
+            return Ok(None);
+        }
+
+        card_reviews.sort_by(|left, right| {
+            left.reviewed_at
+                .cmp(&right.reviewed_at)
+                .then_with(|| {
+                    left.event_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(right.event_id.as_deref().unwrap_or(""))
+                })
+                .then_with(|| left.id.unwrap_or(0).cmp(&right.id.unwrap_or(0)))
+        });
+
+        let mut state: Option<FsrsCardState> = None;
+        for review in card_reviews {
+            state = Some(self.apply_rating(
+                card_id,
+                state.as_ref(),
+                review.applied_rating,
+                review.reviewed_at,
+            )?);
+        }
+        Ok(state)
+    }
+
+    /// Deterministically replays every card present in `reviews` into a map keyed by `card_id`.
+    pub fn replay_all_cards(
+        &self,
+        reviews: &[ReviewLogEntry],
+    ) -> Result<BTreeMap<i64, FsrsCardState>> {
+        let mut by_card: BTreeMap<i64, Vec<&ReviewLogEntry>> = BTreeMap::new();
+        for review in reviews {
+            by_card.entry(review.card_id).or_default().push(review);
+        }
+
+        let mut replayed = BTreeMap::new();
+        for (card_id, mut card_reviews) in by_card {
+            card_reviews.sort_by(|left, right| {
+                left.reviewed_at
+                    .cmp(&right.reviewed_at)
+                    .then_with(|| {
+                        left.event_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(right.event_id.as_deref().unwrap_or(""))
+                    })
+                    .then_with(|| left.id.unwrap_or(0).cmp(&right.id.unwrap_or(0)))
+            });
+
+            let mut state: Option<FsrsCardState> = None;
+            for review in card_reviews {
+                state = Some(self.apply_rating(
+                    card_id,
+                    state.as_ref(),
+                    review.applied_rating,
+                    review.reviewed_at,
+                )?);
+            }
+            if let Some(final_state) = state {
+                replayed.insert(card_id, final_state);
+            }
+        }
+        Ok(replayed)
+    }
+
     /// Advances a card's FSRS memory state using `score_percent`, `thresholds`, and optional `manual_override`.
     pub fn schedule_card(
         &self,
@@ -95,39 +204,14 @@ impl FsrsScheduler {
         let was_manual_override =
             manual_override.is_some_and(|override_rating| override_rating != recommended_rating);
 
-        let chosen = match applied_rating {
-            FsrsRating::Again => next_states.again,
-            FsrsRating::Hard => next_states.hard,
-            FsrsRating::Good => next_states.good,
-            FsrsRating::Easy => next_states.easy,
-        };
-
-        let scheduled_days = scheduled_days_for_item(applied_rating, chosen.interval);
-        let due_at = if applied_rating == FsrsRating::Again && chosen.interval < 1.0 {
-            now + Duration::minutes(10)
-        } else {
-            now + Duration::days(i64::from(scheduled_days))
-        };
-
-        let next_lapses = if applied_rating == FsrsRating::Again && previous_state.reps > 0 {
-            previous_state.lapses.saturating_add(1)
-        } else {
-            previous_state.lapses
-        };
-
-        let next_state = FsrsCardState {
+        let next_state = transition_from_next_states(
             card_id,
-            stability: f64::from(chosen.memory.stability),
-            stability_fast: f64::from(chosen.memory.stability_fast),
-            difficulty: f64::from(chosen.memory.difficulty),
+            &previous_state,
             elapsed_days,
-            scheduled_days,
-            reps: previous_state.reps.saturating_add(1),
-            lapses: next_lapses,
-            due_at,
-            last_reviewed_at: Some(now),
-            last_rating: Some(applied_rating),
-        };
+            &next_states,
+            applied_rating,
+            now,
+        );
 
         Ok(FsrsSchedulingOutcome {
             previous_state,
@@ -260,6 +344,49 @@ impl FsrsScheduler {
         )?;
 
         Ok((review_id, outcome, streak))
+    }
+}
+
+fn transition_from_next_states(
+    card_id: i64,
+    previous_state: &FsrsCardState,
+    elapsed_days: u32,
+    next_states: &fsrs::NextStates,
+    applied_rating: FsrsRating,
+    now: DateTime<Utc>,
+) -> FsrsCardState {
+    let chosen = match applied_rating {
+        FsrsRating::Again => &next_states.again,
+        FsrsRating::Hard => &next_states.hard,
+        FsrsRating::Good => &next_states.good,
+        FsrsRating::Easy => &next_states.easy,
+    };
+
+    let scheduled_days = scheduled_days_for_item(applied_rating, chosen.interval);
+    let due_at = if applied_rating == FsrsRating::Again && chosen.interval < 1.0 {
+        now + Duration::minutes(10)
+    } else {
+        now + Duration::days(i64::from(scheduled_days))
+    };
+
+    let next_lapses = if applied_rating == FsrsRating::Again && previous_state.reps > 0 {
+        previous_state.lapses.saturating_add(1)
+    } else {
+        previous_state.lapses
+    };
+
+    FsrsCardState {
+        card_id,
+        stability: f64::from(chosen.memory.stability),
+        stability_fast: f64::from(chosen.memory.stability_fast),
+        difficulty: f64::from(chosen.memory.difficulty),
+        elapsed_days,
+        scheduled_days,
+        reps: previous_state.reps.saturating_add(1),
+        lapses: next_lapses,
+        due_at,
+        last_reviewed_at: Some(now),
+        last_rating: Some(applied_rating),
     }
 }
 
@@ -638,6 +765,77 @@ mod tests {
         assert_eq!(s4.longest_streak_days, 2);
         assert_eq!(s4.cards_practiced_today, 1);
         assert_eq!(s4.last_practice_date, Some(day4));
+        Ok(())
+    }
+
+    fn make_review(
+        card_id: i64,
+        event_id: &str,
+        applied_rating: FsrsRating,
+        reviewed_at: DateTime<Utc>,
+    ) -> ReviewLogEntry {
+        ReviewLogEntry {
+            id: None,
+            event_id: Some(event_id.to_string()),
+            device_id: Some("dev-a".to_string()),
+            card_id,
+            deck_name: "Core 2k".to_string(),
+            word: "橋".to_string(),
+            kana: "はし".to_string(),
+            practice_mode: PracticeMode::CombinedShadowing,
+            mora_accuracy_percent: Some(85.0),
+            pitch_error_percent: Some(12.0),
+            dtw_distance: Some(0.6),
+            combined_score_percent: 86.5,
+            recommended_rating: FsrsRating::Good,
+            applied_rating,
+            was_manual_override: applied_rating != FsrsRating::Good,
+            duration_ms: 1200,
+            reviewed_at,
+        }
+    }
+
+    #[test]
+    fn replay_card_history_matches_live_schedule_card_regardless_of_input_order() -> Result<()> {
+        let scheduler = FsrsScheduler::default_scheduler()?;
+        let thresholds = ScoreThresholds::default();
+        let t0 = ts(2026, 12, 1, 9);
+        let t1 = t0 + Duration::days(1);
+        let t2 = t1 + Duration::days(3);
+        let t3 = t2 + Duration::days(2);
+
+        let o0 = scheduler.schedule_card(42, None, 80.0, &thresholds, None, t0)?;
+        let o1 = scheduler.schedule_card(
+            42,
+            Some(&o0.next_state),
+            95.0,
+            &thresholds,
+            Some(FsrsRating::Good),
+            t1,
+        )?;
+        let o2 = scheduler.schedule_card(42, Some(&o1.next_state), 20.0, &thresholds, None, t2)?;
+        let o3 = scheduler.schedule_card(42, Some(&o2.next_state), 97.0, &thresholds, None, t3)?;
+
+        let r0 = make_review(42, "ev-0", o0.applied_rating, t0);
+        let r1 = make_review(42, "ev-1", o1.applied_rating, t1);
+        let r2 = make_review(42, "ev-2", o2.applied_rating, t2);
+        let r3 = make_review(42, "ev-3", o3.applied_rating, t3);
+
+        // Shuffled order must replay bit-for-bit identically to live scheduling.
+        let replayed = scheduler
+            .replay_card_history(42, &[r3.clone(), r1.clone(), r0.clone(), r2.clone()])?
+            .expect("replayed state should exist");
+        assert_eq!(replayed, o3.next_state);
+        assert!(scheduler.replay_card_history(999, std::slice::from_ref(&r0))?.is_none());
+
+        // Equal timestamps tie-break deterministically by event_id regardless of order.
+        let same_ts = ts(2026, 12, 5, 12);
+        let tie_a = make_review(77, "aaa-event", FsrsRating::Good, same_ts);
+        let tie_b = make_review(77, "bbb-event", FsrsRating::Again, same_ts);
+        let forward = scheduler.replay_all_cards(&[tie_a.clone(), tie_b.clone()])?;
+        let reversed = scheduler.replay_all_cards(&[tie_b, tie_a])?;
+        assert_eq!(forward, reversed);
+        assert_eq!(forward[&77].last_rating, Some(FsrsRating::Again));
         Ok(())
     }
 }
