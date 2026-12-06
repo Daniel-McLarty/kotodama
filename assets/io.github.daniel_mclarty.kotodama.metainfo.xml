@@ -28,6 +28,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.1.1" date="2026-12-05">
+      <description>
+        <p>Fixed sentence-mode Japanese particle pronunciation scoring so topic は (`wa`), directional へ (`e`), and object を (`o`) are accepted naturally without false mistakes while keeping word-mode scoring strict.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-05">
       <description>
         <p>Shape-aware and mora-aligned pitch scoring with z-score semitone normalization, Sakoe-Chiba banded slope-weighted DTW, HuBERT CTC mora-span F0 projection, and early/late drop diagnostics in Practice.</p>

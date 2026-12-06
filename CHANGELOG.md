@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-05
+
+### Fixed
+- **Sentence Particle Pronunciation (`は` → `わ`, `へ` → `え`, `を` → `お`) (`src/scoring/mora.rs`, `src/models/scoring.rs`, `src/ui/handlers/practice.rs`)**:
+  - Tracked sentence context (`MoraScoreRequest.is_sentence`) across `resolve_card_mora_target`, `MoraScorer::align_morae`, and `build_target_phoneme_plan`.
+  - Normalized kanji/katakana-preceded particle `は` → `わ`, `へ` → `え`, and `を` → `お` during sentence target resolution.
+  - Allowed `は` to match `[h, a]` or `[w, a]` and `へ` to match `[h, e]` or `[e]` in all-hiragana sentence contexts without logging false mistakes, while keeping isolated word drills (`is_sentence = false`, e.g., `はな`) strict.
+
 ## [1.1.0] - 2026-12-05
 
 ### Added
