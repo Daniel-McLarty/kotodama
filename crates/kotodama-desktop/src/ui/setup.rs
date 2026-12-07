@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
@@ -1075,7 +1076,10 @@ fn render_preview_card<'a>(
             row![
                 column![
                     text("Word Audio").size(12).color(colors.text_muted),
-                    text(word_audio_label).size(13).color(colors.text_primary),
+                    text(word_audio_label)
+                        .size(13)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .color(colors.text_primary),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -1108,6 +1112,7 @@ fn render_preview_card<'a>(
                     column![
                         text("Sentence Audio").size(12).color(colors.text_muted),
                         text(sentence_audio)
+                            .wrapping(Wrapping::WordOrGlyph)
                             .size(13)
                             .color(colors.text_primary),
                     ]
@@ -1138,6 +1143,7 @@ fn render_preview_card<'a>(
             .fold(column![].spacing(4), |col, issue| {
                 col.push(
                     text(format!("• {}", issue.summary()))
+                        .wrapping(Wrapping::WordOrGlyph)
                         .size(13)
                         .color(colors.amber),
                 )

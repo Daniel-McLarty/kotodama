@@ -19,7 +19,9 @@ use crate::models::{
 
 const ANKI_FIELD_SEPARATOR: char = '\x1f';
 const ANKICONNECT_API_VERSION: u8 = 6;
-const ANKICONNECT_BATCH_SIZE: usize = 250;
+const ANKICONNECT_BATCH_SIZE: usize = 100;
+/// ureq's default 10 MB body limit is too small for `cardsInfo` on large decks.
+const ANKICONNECT_MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct AnkiConnectRequest<'a, P> {
@@ -959,6 +961,8 @@ fn post_ankiconnect<P: Serialize, T: DeserializeOwned>(
 
     let decoded: AnkiConnectResponse<T> = response
         .body_mut()
+        .with_config()
+        .limit(ANKICONNECT_MAX_RESPONSE_BYTES)
         .read_json()
         .with_context(|| format!("Failed to decode AnkiConnect '{action}' JSON response"))?;
 

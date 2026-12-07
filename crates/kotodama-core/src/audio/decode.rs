@@ -3,11 +3,13 @@
 use std::fs::File;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use opus_decoder::OpusDecoder;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
@@ -55,6 +57,12 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
         .as_ref()
         .map(|ch| ch.count() as u16)
         .unwrap_or(0);
+
+    // Symphonia has no Opus decoder; use a pure-Rust one on the demuxed packets.
+    if audio_params.codec == CODEC_ID_OPUS {
+        let pre_skip = track.delay.unwrap_or(0) as usize;
+        return decode_opus_packets(&mut *format, track_id, channels, pre_skip, path);
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -105,6 +113,63 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     Ok(DecodedAudio {
         samples,
         sample_rate,
+        channels,
+    })
+}
+
+/// Decodes the Opus packets of an already-probed container into interleaved `f32` PCM at 48 kHz.
+fn decode_opus_packets(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    channels: u16,
+    pre_skip_frames: usize,
+    path: &Path,
+) -> Result<DecodedAudio> {
+    const OPUS_RATE: u32 = 48_000;
+    /// 120 ms is the longest possible Opus packet.
+    const MAX_FRAMES_PER_PACKET: usize = 5760;
+
+    let channels = channels.clamp(1, 2);
+    let mut decoder = OpusDecoder::new(OPUS_RATE, usize::from(channels))
+        .map_err(|err| anyhow!("Failed to create Opus decoder for {}: {err}", path.display()))?;
+
+    let mut pcm = vec![0.0_f32; MAX_FRAMES_PER_PACKET * usize::from(channels)];
+    let mut samples = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed while reading audio packets from {}", path.display())
+                });
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let frames = decoder
+            .decode_float(&packet.data, &mut pcm, false)
+            .map_err(|err| {
+                anyhow!("Failed while decoding Opus frame in {}: {err}", path.display())
+            })?;
+        samples.extend_from_slice(&pcm[..frames * usize::from(channels)]);
+    }
+
+    let skip = (pre_skip_frames * usize::from(channels)).min(samples.len());
+    samples.drain(..skip);
+
+    if samples.is_empty() {
+        bail!("Audio file {} decoded to zero playable frames", path.display());
+    }
+    Ok(DecodedAudio {
+        samples,
+        sample_rate: OPUS_RATE,
         channels,
     })
 }
