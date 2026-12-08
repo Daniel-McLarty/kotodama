@@ -1684,3 +1684,124 @@ fn progress_reset_requires_verification_and_clears_progress_while_keeping_deck()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn lan_sync_settings_card_and_pairing_modal_render_across_light_and_dark_themes() -> anyhow::Result<()> {
+    use std::net::{IpAddr, Ipv4Addr};
+    use crate::sync::{LanSyncServerConfig, LanSyncServerHandle};
+
+    let (dir, settings_path, deck_path) = temp_config_paths("lan_sync_ui_render");
+    let db_path = dir.join("kotodama.db");
+
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        db.upsert_paired_device(
+            "android-pixel-8",
+            "Pixel 8",
+            &kotodama_core::sync::auth::hash_token("tok-1"),
+            Utc::now(),
+        )?;
+    }
+
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+    assert_eq!(app.paired_devices.len(), 1);
+    let _ = app.update(Message::CloseSetupModal);
+    let _ = app.update(Message::SelectTab(NavTab::Settings));
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let handle = rt.block_on(LanSyncServerHandle::start(LanSyncServerConfig {
+        db_path,
+        media_dir: None,
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        preferred_port: 0,
+        host_name: "UI Test Host".to_string(),
+        enable_mdns: false,
+        pairing_ttl_secs: 120,
+    }))?;
+
+    app.settings.lan_sync_enabled = true;
+    let _ = app.update(Message::LanSyncServerStarted(Ok(Arc::new(handle))));
+    let _ = app.update(Message::OpenPairingModal);
+    assert!(app.show_pairing_modal);
+    assert!(app.pairing_qr_data.is_some());
+    assert!(app.pairing_payload.is_some());
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+
+    let _ = app.update(Message::ToggleLanSync(false));
+    assert!(!app.settings.lan_sync_enabled);
+    assert!(!app.show_pairing_modal);
+    assert!(app.lan_sync_handle.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn lan_sync_pairing_modal_regeneration_copy_and_device_revocation_update_state() -> anyhow::Result<()> {
+    use std::net::{IpAddr, Ipv4Addr};
+    use crate::sync::{LanSyncServerConfig, LanSyncServerHandle};
+
+    let (dir, settings_path, deck_path) = temp_config_paths("lan_sync_ui_actions");
+    let db_path = dir.join("kotodama.db");
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        db.upsert_paired_device(
+            "dev-revoke-1",
+            "Tablet",
+            &kotodama_core::sync::auth::hash_token("tok-r"),
+            Utc::now(),
+        )?;
+    }
+
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+    let rt = tokio::runtime::Runtime::new()?;
+    let handle = rt.block_on(LanSyncServerHandle::start(LanSyncServerConfig {
+        db_path: db_path.clone(),
+        media_dir: None,
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        preferred_port: 0,
+        host_name: "Action Host".to_string(),
+        enable_mdns: false,
+        pairing_ttl_secs: 120,
+    }))?;
+
+    app.settings.lan_sync_enabled = true;
+    let _ = app.update(Message::LanSyncServerStarted(Ok(Arc::new(handle))));
+    let _ = app.update(Message::OpenPairingModal);
+    let first_token = app
+        .pairing_payload
+        .as_ref()
+        .map(|p| p.token.clone())
+        .expect("pairing payload should exist");
+
+    let _ = app.update(Message::RegeneratePairingToken);
+    let second_token = app
+        .pairing_payload
+        .as_ref()
+        .map(|p| p.token.clone())
+        .expect("regenerated payload should exist");
+    assert_ne!(first_token, second_token);
+
+    let _ = app.update(Message::CopyPairingPayload);
+    assert!(app.pairing_code_copied);
+
+    let _ = app.update(Message::ClosePairingModal);
+    assert!(!app.show_pairing_modal);
+    assert!(app.pairing_payload.is_none());
+
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        assert!(db.revoke_paired_device("dev-revoke-1", Utc::now())?);
+        let remaining = db.list_paired_devices()?;
+        let _ = app.update(Message::PairedDevicesLoaded(Ok(remaining)));
+    }
+    assert!(app.paired_devices.is_empty());
+
+    let _ = app.update(Message::ToggleLanSync(false));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

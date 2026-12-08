@@ -677,4 +677,346 @@ mod integration_tests {
         #[cfg(target_os = "linux")]
         assert_eq!(settings.platform_specific.application_id, "kotodama");
     }
+
+    #[test]
+    fn e2e_two_device_lan_sync_pairing_audio_fsrs_convergence_and_revocation() -> Result<()> {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration as StdDuration;
+
+        use kotodama_core::models::{
+            CombinedScoreBreakdown, DeckAudioReport, FieldMapping, LwwExclusionRecord,
+            MoraAttempt, PairingQrPayload, ReviewSyncRequest,
+        };
+        use kotodama_core::sync::client::LanSyncClient;
+
+        use crate::sync::{LanSyncHostEvent, LanSyncServerConfig, LanSyncServerHandle};
+
+        let dir = TempDir::new()?;
+        let media_dir = dir.path().join("collection.media");
+        fs::create_dir_all(&media_dir)?;
+        write_test_wav(&media_dir.join("mizu.wav"), 16_000, 650, 180.0, 0.35)?;
+        write_test_wav(&media_dir.join("mizu_sent.wav"), 16_000, 950, 195.0, 0.35)?;
+        write_test_wav(&media_dir.join("hashi.wav"), 16_000, 650, 190.0, 0.35)?;
+
+        let db_a_path = dir.path().join("desktop.db");
+        let db_b_path = dir.path().join("companion.db");
+        let cache_dir = dir.path().join("companion_audio");
+
+        let mut cards = vec![
+            AnkiCard {
+                card_id: 5001,
+                note_id: 1001,
+                deck_name: "Core 2k".to_string(),
+                word: "水".to_string(),
+                kana: "みず".to_string(),
+                sentence: Some("水を飲む。".to_string()),
+                sentence_kana: Some("みずをのむ。".to_string()),
+                word_audio: "mizu.wav".to_string(),
+                word_audio_sha256: None,
+                sentence_audio: Some("mizu_sent.wav".to_string()),
+                sentence_audio_sha256: None,
+                anki_queue: AnkiCard::LEARNED_QUEUE,
+                audio_issues: Vec::new(),
+                last_pitch_error_percent: None,
+            },
+            AnkiCard {
+                card_id: 5002,
+                note_id: 1002,
+                deck_name: "Core 2k".to_string(),
+                word: "橋".to_string(),
+                kana: "はし".to_string(),
+                sentence: None,
+                sentence_kana: None,
+                word_audio: "hashi.wav".to_string(),
+                word_audio_sha256: None,
+                sentence_audio: None,
+                sentence_audio_sha256: None,
+                anki_queue: AnkiCard::LEARNED_QUEUE,
+                audio_issues: Vec::new(),
+                last_pitch_error_percent: None,
+            },
+            AnkiCard {
+                card_id: 5003,
+                note_id: 1003,
+                deck_name: "Core 2k".to_string(),
+                word: "箸".to_string(),
+                kana: "はし".to_string(),
+                sentence: None,
+                sentence_kana: None,
+                word_audio: "hashi.wav".to_string(),
+                word_audio_sha256: None,
+                sentence_audio: None,
+                sentence_audio_sha256: None,
+                anki_queue: AnkiCard::LEARNED_QUEUE,
+                audio_issues: Vec::new(),
+                last_pitch_error_percent: None,
+            },
+        ];
+        let audio_report: DeckAudioReport = validator::validate_deck_cards(&mut cards, &media_dir);
+        assert_eq!(audio_report.flagged_cards, 0);
+        assert!(cards[0].word_audio_sha256.is_some());
+        assert!(cards[0].sentence_audio_sha256.is_some());
+
+        let deck_config = DeckConfig {
+            deck_name: "Core 2k".to_string(),
+            source: DeckSource::LocalCollection {
+                collection_path: dir.path().join("collection.anki2"),
+                media_dir: media_dir.clone(),
+            },
+            field_mapping: FieldMapping {
+                word_field: "Expression".to_string(),
+                kana_field: "Reading".to_string(),
+                sentence_field: Some("Sentence".to_string()),
+                sentence_kana_field: Some("SentenceKana".to_string()),
+                word_audio_field: "WordAudio".to_string(),
+                sentence_audio_field: Some("SentenceAudio".to_string()),
+            },
+            last_synced_at: Some(Utc::now()),
+            flagged_audio_count: 0,
+        };
+
+        let scheduler = FsrsScheduler::default_scheduler()?;
+        let thresholds = ScoreThresholds::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).single().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).single().unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).single().unwrap();
+
+        {
+            let mut db_a = KotodamaDb::open(&db_a_path)?;
+            db_a.sync_imported_deck(&deck_config, &cards, &audio_report)?;
+            let mut workspace = db_a.load_deck_workspace_metadata()?;
+            workspace.exclude_card("Core 2k", 5002, Some("橋 (はし)".to_string()));
+            db_a.save_deck_workspace_metadata(&workspace)?;
+
+            let b0: CombinedScoreBreakdown = pitch::combine_practice_score(
+                PracticeMode::CombinedShadowing,
+                Some(88.0),
+                Some(10.0),
+                &thresholds,
+            )?;
+            let attempts0 = vec![MoraAttempt {
+                event_id: None,
+                device_id: None,
+                card_id: 5001,
+                expected_kana: "み".to_string(),
+                heard_kana: Some("み".to_string()),
+                confidence: 0.94,
+                recorded_at: t0,
+            }];
+            scheduler.record_review_with_streak_minutes_on_date(
+                &mut db_a,
+                &cards[0],
+                &b0,
+                &attempts0,
+                &thresholds,
+                Some(FsrsRating::Good),
+                Some(0.45),
+                1200,
+                1,
+                DailyGoal::Cards(10),
+                t0,
+                t0.date_naive(),
+            )?;
+        }
+
+        let rt = tokio::runtime::Runtime::new()?;
+
+        // Expired QR token check on zero-TTL host.
+        {
+            let expired_server = rt.block_on(LanSyncServerHandle::start(LanSyncServerConfig {
+                db_path: db_a_path.clone(),
+                media_dir: Some(media_dir.clone()),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                preferred_port: 0,
+                host_name: "ExpiredHost".to_string(),
+                enable_mdns: false,
+                pairing_ttl_secs: 0,
+            }))?;
+            let (expired_qr, _) = expired_server.issue_pairing_qr()?;
+            std::thread::sleep(StdDuration::from_millis(5));
+            assert!(
+                LanSyncClient::pair_with_qr_payload(&expired_qr, "dev-expired", "Old Phone")
+                    .is_err()
+            );
+            expired_server.stop();
+        }
+
+        let server = rt.block_on(LanSyncServerHandle::start(LanSyncServerConfig {
+            db_path: db_a_path.clone(),
+            media_dir: Some(media_dir.clone()),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            preferred_port: 0,
+            host_name: "Desktop Test Host".to_string(),
+            enable_mdns: false,
+            pairing_ttl_secs: 120,
+        }))?;
+
+        // Unauthenticated / invalid bearer requests are rejected.
+        let unauth_client = LanSyncClient::new(server.base_url(), "bogus-bearer-token");
+        assert!(unauth_client.fetch_manifest().is_err());
+
+        // QR pairing -> single-use consumption -> replay rejection.
+        let (qr_payload, _) = server.issue_pairing_qr()?;
+        let qr_json = qr_payload.to_qr_string()?;
+        let scanned_qr = PairingQrPayload::from_qr_string(&qr_json)?;
+        let (client, pair_resp) =
+            LanSyncClient::pair_with_qr_payload(&scanned_qr, "dev-android-1", "Pixel 8")?;
+        assert_eq!(pair_resp.host_name, "Desktop Test Host");
+        assert!(
+            LanSyncClient::pair_with_qr_payload(&scanned_qr, "dev-android-2", "Rogue").is_err()
+        );
+
+        {
+            let db_a = KotodamaDb::open(&db_a_path)?;
+            let paired = db_a.list_paired_devices()?;
+            assert_eq!(paired.len(), 1);
+            assert_eq!(paired[0].device_id, "dev-android-1");
+            let conn = Connection::open(&db_a_path)?;
+            let stored_hash: String = conn.query_row(
+                "SELECT token_hash FROM paired_devices WHERE device_id = 'dev-android-1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_ne!(stored_hash, pair_resp.auth_token);
+        }
+
+        // Pull manifest + incremental content-addressed audio download + error statuses.
+        let manifest = client.fetch_manifest()?;
+        assert_eq!(manifest.cards.len(), 3);
+        assert_eq!(manifest.audio_files.len(), 3);
+        let (downloaded, cached) = client.sync_missing_audio(&manifest, &cache_dir)?;
+        assert_eq!(downloaded, 3);
+        assert_eq!(cached, 0);
+        let (downloaded_again, cached_again) = client.sync_missing_audio(&manifest, &cache_dir)?;
+        assert_eq!(downloaded_again, 0);
+        assert_eq!(cached_again, 3);
+        assert!(client.download_audio(&"f".repeat(64)).is_err());
+        assert!(client.download_audio("../secret").is_err());
+
+        let mut db_b = KotodamaDb::open(&db_b_path)?;
+        let applied = db_b.apply_synced_manifest(&manifest, &scheduler)?;
+        assert_eq!(applied.cards_synced, 3);
+        assert!(db_b.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 5002));
+
+        // Offline concurrent reviews on both Desktop (Device A) and Companion (Device B).
+        {
+            let mut db_a = KotodamaDb::open(&db_a_path)?;
+            let b1 = pitch::combine_practice_score(
+                PracticeMode::MoraPurity,
+                Some(95.0),
+                None,
+                &thresholds,
+            )?;
+            scheduler.record_review_with_streak_minutes_on_date(
+                &mut db_a,
+                &cards[0],
+                &b1,
+                &[],
+                &thresholds,
+                Some(FsrsRating::Good),
+                None,
+                1000,
+                1,
+                DailyGoal::Cards(10),
+                t1,
+                t1.date_naive(),
+            )?;
+        }
+        {
+            let b2 = pitch::combine_practice_score(
+                PracticeMode::CombinedShadowing,
+                Some(50.0),
+                Some(22.0),
+                &thresholds,
+            )?;
+            let attempts2 = vec![MoraAttempt {
+                event_id: None,
+                device_id: None,
+                card_id: 5001,
+                expected_kana: "ず".to_string(),
+                heard_kana: Some("す".to_string()),
+                confidence: 0.44,
+                recorded_at: t2,
+            }];
+            scheduler.record_review_with_streak_minutes_on_date(
+                &mut db_b,
+                &cards[0],
+                &b2,
+                &attempts2,
+                &thresholds,
+                Some(FsrsRating::Hard),
+                Some(1.1),
+                1600,
+                1,
+                DailyGoal::Cards(10),
+                t2,
+                t2.date_naive(),
+            )?;
+            db_b.merge_excluded_cards_lww(&[LwwExclusionRecord {
+                deck_name: "Core 2k".to_string(),
+                card_id: 5003,
+                display_label: "箸 (はし)".to_string(),
+                updated_at_ms: i64::MAX / 2,
+                deleted: false,
+            }])?;
+        }
+
+        // Bidirectional sync + idempotent retry + deterministic FSRS convergence.
+        let summary = client.full_bidirectional_sync(&mut db_b, &cache_dir, &scheduler)?;
+        assert_eq!(summary.review_sync.review_merge.inserted_reviews, 1);
+        assert_eq!(summary.review_sync.review_merge.replayed_cards, 1);
+        assert_eq!(summary.review_sync.exclusions_merge.applied, 1);
+
+        let repeat_push = client.push_reviews(&ReviewSyncRequest {
+            device_id: db_b.device_id()?,
+            review_events: db_b.export_review_events()?,
+            exclusions: db_b.export_lww_exclusions()?,
+            field_mappings: Vec::new(),
+            settings: Vec::new(),
+        })?;
+        assert_eq!(repeat_push.review_merge.inserted_reviews, 0);
+        assert_eq!(repeat_push.review_merge.replayed_cards, 0);
+        assert_eq!(repeat_push.review_merge.duplicate_reviews_skipped, 3);
+
+        {
+            let db_a = KotodamaDb::open(&db_a_path)?;
+            let fsrs_a = db_a
+                .get_fsrs_state(5001)?
+                .ok_or_else(|| anyhow::anyhow!("missing desktop FSRS state"))?;
+            let fsrs_b = db_b
+                .get_fsrs_state(5001)?
+                .ok_or_else(|| anyhow::anyhow!("missing companion FSRS state"))?;
+            assert_eq!(fsrs_a.reps, fsrs_b.reps);
+            assert_eq!(fsrs_a.lapses, fsrs_b.lapses);
+            assert_eq!(fsrs_a.scheduled_days, fsrs_b.scheduled_days);
+            assert_eq!(fsrs_a.due_at, fsrs_b.due_at);
+            assert!((fsrs_a.stability - fsrs_b.stability).abs() < 1e-9);
+            assert!((fsrs_a.stability_fast - fsrs_b.stability_fast).abs() < 1e-9);
+            assert!((fsrs_a.difficulty - fsrs_b.difficulty).abs() < 1e-9);
+            assert_eq!(db_a.list_all_kana_stats()?, db_b.list_all_kana_stats()?);
+            assert!(db_a.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 5003));
+        }
+
+        let host_events = server.drain_events();
+        assert!(
+            host_events
+                .iter()
+                .any(|e| matches!(e, LanSyncHostEvent::DevicePaired { device_id, .. } if device_id == "dev-android-1"))
+        );
+        assert!(
+            host_events
+                .iter()
+                .any(|e| matches!(e, LanSyncHostEvent::ReviewsMerged { inserted_reviews: 1, .. }))
+        );
+
+        // Revoking the paired device immediately invalidates its bearer token.
+        {
+            let mut db_a = KotodamaDb::open(&db_a_path)?;
+            assert!(db_a.revoke_paired_device("dev-android-1", Utc::now())?);
+        }
+        assert!(client.fetch_manifest().is_err());
+
+        server.stop();
+        Ok(())
+    }
 }
