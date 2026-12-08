@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-08
+
+### Added
+- **Pure-Rust LAN Sync Core & Companion Client (`crates/kotodama-core/src/sync/`, `models/sync.rs`, `storage/db/migrations.rs`, `storage/db/sync.rs`)**:
+  - Added portable sync DTOs (`PairingQrPayload`, `PairRequest`/`PairResponse`, `SyncedDeckConfig`, `SyncedCardRecord`, `AudioManifestEntry`, `SyncManifest`, `ReviewSyncRequest`/`ReviewSyncResponse`, `PairedDevice`, `LanSyncServerStatus`) and backwards-compatible `AppSettings` fields (`lan_sync_enabled`, `lan_sync_port`, `lan_sync_host_name`).
+  - Upgraded SQLite schema to version `3` with the `paired_devices` table (`device_id`, `device_name`, hashed `token_hash`, `paired_at`, `last_synced_at`, `revoked_at`) and added paired-device lifecycle queries, SHA-256 media lookup, manifest export/apply, and deterministic multi-device daily streak recomputation.
+  - Implemented `sync::auth` (OS-CSPRNG token generation, SHA-256 token hashing, constant-time comparison, thread-safe single-use TTL `PairingTokenManager`, strict SHA-256 hex & canonical path-traversal guards), `sync::protocol`, and the `ureq`-based `LanSyncClient` ready for Phase 15 FFI/Android reuse.
+- **Desktop Embedded HTTP Sync Host & mDNS Discovery (`crates/kotodama-desktop/src/sync/`)**:
+  - Added an embedded `axum` HTTP host exposing `POST /sync/pair`, `GET /sync/manifest`, `GET /sync/audio/{sha256}`, and `POST /sync/reviews` with bearer token verification, ephemeral port fallback, `ETag`/immutable caching headers, and graceful shutdown.
+  - Added pure-Rust `mdns-sd` advertisement for `_kotodama-sync._tcp.local.` with non-fatal fallback if multicast is unavailable.
+- **Local WiFi Sync Settings UI, QR Pairing Modal & Two-Device E2E Tests (`crates/kotodama-desktop/src/ui/lan_sync.rs`, `ui/handlers/sync.rs`, `main.rs`, `ui/tests.rs`)**:
+  - Added a **Local WiFi Sync** card in **Settings** with enable/disable toggle, live LAN endpoint and mDNS status, **Pair New Device (QR Code)** modal rendered via `iced::widget::qr_code` in a high-contrast quiet zone with expiry countdown, token regeneration, payload copy, and paired-device revocation.
+  - Added end-to-end two-device HTTP sync integration tests (QR pairing, single-use/expiry/revocation auth enforcement, content-addressed audio caching, idempotent review retry, and exact FSRS/`KanaStats` convergence) and Light/Dark UI tests.
+
+### Fixed
+- **Ogg/Opus Playback, Large AnkiConnect Decks, Mic Xruns & Setup Wrapping** *(contributed by **mattias** in PR #1, commits `69e21a9` and `eacec36`)*:
+  - Added pure-Rust Ogg/Opus audio decoding via `opus-decoder` (`crates/kotodama-core/src/audio/decode.rs`) so `.opus` clips in Anki decks decode and play cleanly alongside `.mp3`, `.ogg`, and `.wav`.
+  - Raised `ureq`'s response body limit and lowered the AnkiConnect `cardsInfo` batch size to `100` (`crates/kotodama-core/src/anki/reader.rs`) to prevent response size errors on large decks.
+  - Ignored benign `cpal` stream errors (`StreamError::Xrun`, `RealtimeDenied`, `DeviceChanged`) during microphone monitoring (`crates/kotodama-desktop/src/audio/capture.rs`) so live mic calibration no longer aborts on transient audio glitches.
+  - Wrapped long audio filenames and quality warnings cleanly in the Setup preview card (`crates/kotodama-desktop/src/ui/setup.rs`) and dropped an unused local-path Opus smoke test (`eacec36`).
+
 ## [1.1.4] - 2026-12-06
 
 ### Added

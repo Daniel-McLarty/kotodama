@@ -90,10 +90,11 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - [x] Add a backwards-compatible SQLite migration adding `event_id` (UUID), `device_id`, `updated_at_ms` + `deleted` tombstones on mutable tables, and `audio_sha256` on imported cards.
   - [x] Implement deterministic FSRS state replay from the append-only review log with migration and merge unit tests.
 
-- [ ] **Phase 14: Desktop Local WiFi Sync Server (`v1.2.0`)**
-  - Implement a local LAN sync module (`sync/` in `kotodama-core` + embedded HTTP host in `kotodama-desktop`) with mDNS discovery and one-time QR pairing token auth.
-  - Expose `GET /sync/manifest`, `GET /sync/audio/:sha256`, and `POST /sync/reviews` with idempotent `event_id` deduplication and deterministic FSRS merge.
-  - Add a "Local WiFi Sync" section in Desktop Settings (enable/disable toggle, QR code pairing modal, paired devices list, revoke button) plus end-to-end two-device sync integration tests.
+- [x] **Phase 14: Desktop Local WiFi Sync Server (`v1.2.0`)**
+  - [x] Implement a local LAN sync module (`sync/` in `kotodama-core` + embedded HTTP host in `kotodama-desktop`) with mDNS discovery and one-time QR pairing token auth.
+  - [x] Expose `GET /sync/manifest`, `GET /sync/audio/:sha256`, and `POST /sync/reviews` with idempotent `event_id` deduplication and deterministic FSRS merge.
+  - [x] Add a "Local WiFi Sync" section in Desktop Settings (enable/disable toggle, QR code pairing modal, paired devices list, revoke button) plus end-to-end two-device sync integration tests.
+  - [x] Acknowledge in the CHANGELOG for this version what mattias did in his two commits which made some bug fixes that were then upstreamed.
 
 - [ ] **Phase 15: Android Companion App & Multi-Device Release (`v2.0.0`)**
   - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, FSRS, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).

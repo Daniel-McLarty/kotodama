@@ -1,4 +1,4 @@
-# Kotodama (`v1.1.4`)
+# Kotodama (`v1.2.0`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 
@@ -23,6 +23,8 @@
 - **Analytics Dashboard & Exports**
   - Tracks daily streaks, daily card or minute goals, accuracy-over-time trend charts, per-card pitch error history, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
   - Exports review history, kana confusion matrices, and pitch error logs to **CSV** and **JSON**.
+- **Local WiFi Companion Sync (LAN Host)**
+  - Optional embedded HTTP + mDNS (`_kotodama-sync._tcp.local.`) sync host in **Settings → Local WiFi Sync** with single-use QR code pairing, per-device bearer tokens with instant revocation, content-addressed audio serving (`/sync/audio/:sha256`), and idempotent FSRS review log merging.
 
 ## Download & Install
 
@@ -120,11 +122,18 @@ Open **Settings → Microphone & VAD Calibration** before your first speaking se
 - Use **Dashboard → Export CSV** or **Export JSON** to export review history, per-kana confusion matrices, and pitch error logs.
 - Use **Settings → Reset Progress** (confirmed by typing `RESET`) if you ever want to clear streaks, FSRS states, and analytics while keeping your connected Anki deck and exclusions intact.
 
+## Local WiFi Sync (Desktop Host)
+
+1. Open **Settings → Local WiFi Sync** and toggle **Enable Local WiFi Sync Server** on. Kotodama starts a local HTTP server (preferring port `48721`) and advertises `_kotodama-sync._tcp.local.` over mDNS on your LAN.
+2. Click **Pair New Device (QR Code)** to generate a single-use, 5-minute pairing token and scan the QR code (or copy the pairing payload) from a companion device on the same WiFi network.
+3. Paired devices pull deck metadata, missing SHA-256 audio clips, and merge offline reviews idempotently with deterministic FSRS replay.
+4. Manage or revoke any paired device anytime from **Settings → Local WiFi Sync → Paired Devices** (revoked tokens are rejected immediately).
+
 ## Building from Source
 
 Kotodama is structured as a Cargo workspace:
-- `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia audio decoding, DSP/WSOLA, phoneme/pitch scoring, FSRS scheduling, and sync-safe SQLite storage.
-- `crates/kotodama-desktop`: Native Iced desktop app and `cpal`/`rodio` audio capture and playback.
+- `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia/Opus audio decoding, DSP/WSOLA, phoneme/pitch scoring, FSRS scheduling, sync-safe SQLite storage, and pure-Rust LAN sync protocol/client.
+- `crates/kotodama-desktop`: Native Iced desktop app, `cpal`/`rodio` audio capture and playback, and embedded `axum`/`mdns-sd` Local WiFi Sync host.
 
 ### Prerequisites
 
