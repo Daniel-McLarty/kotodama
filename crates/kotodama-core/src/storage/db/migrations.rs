@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: &str = "2";
+const CURRENT_SCHEMA_VERSION: &str = "3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -155,6 +155,17 @@ CREATE TABLE IF NOT EXISTS excluded_cards (
     deleted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (deck_name, card_id)
 );
+
+CREATE TABLE IF NOT EXISTS paired_devices (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    paired_at TEXT NOT NULL,
+    last_synced_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices (token_hash);
 "#;
 
 pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
@@ -299,7 +310,7 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         params![CURRENT_SCHEMA_VERSION],
     )
     .context("Failed to record schema_version in sync_meta")?;
-    conn.execute_batch("PRAGMA user_version = 2;")
+    conn.execute_batch("PRAGMA user_version = 3;")
         .context("Failed to update SQLite user_version")?;
 
     Ok(())
@@ -606,6 +617,14 @@ mod tests {
             assert!(table_columns(&conn, "imported_cards")?.contains("deleted"));
             assert!(table_columns(&conn, "excluded_cards")?.contains("updated_at_ms"));
             assert!(table_columns(&conn, "app_settings")?.contains("value_json"));
+            assert!(table_columns(&conn, "paired_devices")?.contains("token_hash"));
+            assert!(table_columns(&conn, "paired_devices")?.contains("revoked_at"));
+            let schema_version: String = conn.query_row(
+                "SELECT value FROM sync_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(schema_version, "3");
 
             let linked_count: i64 = conn.query_row(
                 "SELECT COUNT(*)

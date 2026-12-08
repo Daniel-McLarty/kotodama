@@ -4,12 +4,14 @@ mod anki;
 mod audio;
 mod scoring;
 mod storage;
+mod sync;
 mod ui;
 
 pub use anki::*;
 pub use audio::*;
 pub use scoring::*;
 pub use storage::*;
+pub use sync::*;
 pub use ui::*;
 
 /// Formats a concise human-readable label for preview badges, exclusion lists, and pitch history.

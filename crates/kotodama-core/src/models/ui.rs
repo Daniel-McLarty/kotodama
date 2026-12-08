@@ -11,6 +11,7 @@ use super::scoring::{FsrsRating, KanaStats, ScoreThresholds};
 use super::storage::{
     CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak, PitchErrorLogEntry,
 };
+use super::sync::{DEFAULT_LAN_SYNC_PORT, default_lan_sync_port};
 
 /// Top-level navigation tabs in the Kotodama desktop interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,6 +149,15 @@ pub struct AppSettings {
     /// Automatically check the connected Anki source for new learned cards on launch.
     #[serde(default)]
     pub auto_sync_deck_on_launch: bool,
+    /// Enable the local WiFi sync HTTP/mDNS host in Desktop Settings.
+    #[serde(default)]
+    pub lan_sync_enabled: bool,
+    /// Preferred TCP port for the local WiFi sync server.
+    #[serde(default = "default_lan_sync_port")]
+    pub lan_sync_port: u16,
+    /// Optional custom host display name advertised during LAN sync pairing.
+    #[serde(default)]
+    pub lan_sync_host_name: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -164,6 +174,9 @@ impl Default for AppSettings {
             daily_goal: DailyGoal::default(),
             score_thresholds: ScoreThresholds::default(),
             auto_sync_deck_on_launch: false,
+            lan_sync_enabled: false,
+            lan_sync_port: DEFAULT_LAN_SYNC_PORT,
+            lan_sync_host_name: None,
         }
     }
 }
@@ -538,6 +551,9 @@ mod tests {
             daily_goal: DailyGoal::Minutes(15),
             score_thresholds: ScoreThresholds::default(),
             auto_sync_deck_on_launch: true,
+            lan_sync_enabled: true,
+            lan_sync_port: 49123,
+            lan_sync_host_name: Some("Studio Desktop".to_string()),
         };
         let encoded = serde_json::to_string(&settings)?;
         let decoded: AppSettings = serde_json::from_str(&encoded)?;
@@ -558,6 +574,9 @@ mod tests {
         assert!((migrated.mic_input_gain - DEFAULT_MIC_INPUT_GAIN).abs() < 1e-6);
         assert!(!migrated.auto_sync_deck_on_launch);
         assert_eq!(migrated.preferred_input_device, None);
+        assert!(!migrated.lan_sync_enabled);
+        assert_eq!(migrated.lan_sync_port, DEFAULT_LAN_SYNC_PORT);
+        assert_eq!(migrated.lan_sync_host_name, None);
         Ok(())
     }
 

@@ -12,3 +12,5 @@ pub mod models;
 pub mod scoring;
 /// Local SQLite persistence, settings/workspace config helpers, and CSV/JSON exporters.
 pub mod storage;
+/// Pure-Rust LAN WiFi sync authentication, protocol handlers, and companion HTTP client.
+pub mod sync;
