@@ -5,6 +5,7 @@ pub(super) mod dashboard;
 pub(super) mod practice;
 pub(super) mod settings;
 pub(super) mod setup;
+pub(super) mod sync;
 
 use std::path::PathBuf;
 

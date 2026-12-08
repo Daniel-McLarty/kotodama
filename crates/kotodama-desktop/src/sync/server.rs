@@ -268,6 +268,7 @@ impl LanSyncServerHandle {
     }
 
     /// Returns the local base URL (`http://host:port`) where this server accepts connections.
+    #[cfg(test)]
     pub fn base_url(&self) -> String {
         if self.advertise_host.contains(':') && !self.advertise_host.starts_with('[') {
             format!("http://[{}]:{}", self.advertise_host, self.bind_addr.port())

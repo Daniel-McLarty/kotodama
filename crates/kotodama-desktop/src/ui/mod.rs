@@ -3,6 +3,7 @@
 /// Analytics dashboard views for streaks, per-kana clarity, and exports.
 pub mod dashboard;
 mod handlers;
+mod lan_sync;
 mod messages;
 mod modals;
 /// Pronunciation practice views for mora, pitch accent, and shadowing.
@@ -81,10 +82,17 @@ impl KotodamaApp {
             );
         }
 
+        if self.lan_sync_handle.is_some() || self.show_pairing_modal {
+            subs.push(
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::LanSyncPollTick),
+            );
+        }
+
         if self.active_tab == NavTab::Practice
             && !self.show_setup_modal
             && !self.show_about_modal
             && !self.show_reset_progress_modal
+            && !self.show_pairing_modal
         {
             subs.push(iced::event::listen_with(practice_keyboard_event));
         }
@@ -107,6 +115,10 @@ impl KotodamaApp {
             ControlFlow::Continue(msg) => msg,
         };
         let message = match self.handle_setup_message(message) {
+            ControlFlow::Break(task) => return task,
+            ControlFlow::Continue(msg) => msg,
+        };
+        let message = match self.handle_sync_message(message) {
             ControlFlow::Break(task) => return task,
             ControlFlow::Continue(msg) => msg,
         };
@@ -186,6 +198,9 @@ impl KotodamaApp {
         }
         if self.show_reset_progress_modal {
             layers.push(opaque(self.render_reset_progress_modal(colors)));
+        }
+        if self.show_pairing_modal {
+            layers.push(opaque(self.render_pairing_modal(colors)));
         }
         if !self.toasts.is_empty() {
             layers.push(self.render_toast_overlay(colors));

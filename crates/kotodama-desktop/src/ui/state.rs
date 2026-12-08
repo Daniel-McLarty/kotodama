@@ -4,13 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Error;
-use chrono::{Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use iced::Task;
 
 use crate::audio::capture::{self, MicMonitorHandle, RecordingSession};
+use crate::sync::LanSyncServerHandle;
 use kotodama_core::models::{
     AnkiCard, AppErrorToast, AppSettings, DailyStreak, DeckConfig, DeckWorkspaceConfig,
-    InputDeviceInfo, MicLevelSnapshot, NavTab, PhonemeModelStatus, PracticeMode, RecordedTake,
+    InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, NavTab, PairedDevice, PairingQrPayload,
+    PhonemeModelStatus, PracticeMode, RecordedTake,
 };
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -66,6 +68,16 @@ pub struct KotodamaApp {
     pub(super) phoneme_scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
     pub(super) is_loading_phoneme_session: bool,
     pub(super) last_export_status: Option<String>,
+    pub(super) lan_sync_handle: Option<Arc<LanSyncServerHandle>>,
+    pub(super) lan_sync_status: LanSyncServerStatus,
+    pub(super) is_starting_lan_sync: bool,
+    pub(super) paired_devices: Vec<PairedDevice>,
+    pub(super) show_pairing_modal: bool,
+    pub(super) pairing_qr_data: Option<iced::widget::qr_code::Data>,
+    pub(super) pairing_payload: Option<PairingQrPayload>,
+    pub(super) pairing_expires_at: Option<DateTime<Utc>>,
+    pub(super) pairing_code_copied: bool,
+    pub(super) last_lan_sync_activity: Option<String>,
     pub(super) toasts: Vec<AppErrorToast>,
     pub(super) next_toast_id: u64,
 }
@@ -115,6 +127,16 @@ impl Default for KotodamaApp {
             phoneme_scorer: None,
             is_loading_phoneme_session: false,
             last_export_status: None,
+            lan_sync_handle: None,
+            lan_sync_status: LanSyncServerStatus::Stopped,
+            is_starting_lan_sync: false,
+            paired_devices: Vec::new(),
+            show_pairing_modal: false,
+            pairing_qr_data: None,
+            pairing_payload: None,
+            pairing_expires_at: None,
+            pairing_code_copied: false,
+            last_lan_sync_activity: None,
             toasts: Vec::new(),
             next_toast_id: 1,
         }
@@ -176,6 +198,10 @@ impl KotodamaApp {
 
         if app.settings.auto_sync_deck_on_launch && app.deck_workspace.active_deck.is_some() {
             startup_tasks.push(app.launch_sync_active_deck());
+        }
+
+        if app.settings.lan_sync_enabled {
+            startup_tasks.push(app.launch_start_lan_sync_server());
         }
 
         (app, Task::batch(startup_tasks))
@@ -289,6 +315,10 @@ impl KotodamaApp {
                                 Some("Re-connect your Anki deck to rebuild local deck persistence.".to_string()),
                             );
                         }
+                    }
+
+                    if let Ok(devices) = db.list_paired_devices() {
+                        app.paired_devices = devices;
                     }
                 }
                 Err(err) => {

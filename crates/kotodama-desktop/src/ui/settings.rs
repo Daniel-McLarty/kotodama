@@ -99,6 +99,7 @@ impl KotodamaApp {
         };
 
         let deck_sync_card = self.render_deck_sync_card(colors);
+        let lan_sync_card = self.render_lan_sync_card(colors);
         let phoneme_model_card = self.render_phoneme_model_card(colors);
 
         let appearance_card = container(
@@ -282,6 +283,7 @@ impl KotodamaApp {
 
         column![
             deck_sync_card,
+            lan_sync_card,
             phoneme_model_card,
             appearance_card,
             mic_calibration_card,

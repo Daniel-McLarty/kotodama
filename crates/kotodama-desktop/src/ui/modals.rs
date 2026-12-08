@@ -12,7 +12,7 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{self, ThemeTokens};
 
-fn render_modal_overlay<'a>(dialog: Element<'a, Message>) -> Element<'a, Message> {
+pub(super) fn render_modal_overlay<'a>(dialog: Element<'a, Message>) -> Element<'a, Message> {
     container(dialog)
         .width(Length::Fill)
         .height(Length::Fill)

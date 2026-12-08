@@ -365,6 +365,7 @@ impl KotodamaApp {
         self.setup_state.audio_report = Some(audio_report);
         self.last_deck_sync_status = Some(sync_summary);
         self.persist_deck_workspace();
+        self.sync_lan_server_media_dir();
 
         if let Some(summary) = warning_summary {
             self.report_warning(warning_title, summary, Some(warning_hint.to_string()));

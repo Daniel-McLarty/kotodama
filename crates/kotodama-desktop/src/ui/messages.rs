@@ -7,12 +7,14 @@ use std::sync::Arc;
 use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, CsvExportReport, DailyStreak, DashboardSnapshot,
     DashboardTimeRange, DecodedAudio, DeckConfig, DeckSyncReport, FsrsCardState, FsrsRating,
-    FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder, NavTab, PhonemeModelStatus,
-    PlaybackSpeed, PracticeEvaluationResult, PracticeMode, PracticeShortcutAction,
-    PracticeTargetClip, ReferenceContourPreview, ScoreThresholds, ThemePreference,
+    FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
+    PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeMode,
+    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview, ScoreThresholds,
+    ThemePreference,
 };
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
+use crate::sync::LanSyncServerHandle;
 use crate::ui::setup::SetupSourceMode;
 
 /// Completed incremental Anki deck sync payload delivered to the UI update loop.
@@ -305,6 +307,24 @@ pub enum Message {
     ConfirmResetProgress,
     /// Receives the completion result of resetting all local pronunciation progress.
     ResetProgressCompleted(Result<DailyStreak, String>),
+    /// Enables or disables the embedded Desktop Local WiFi Sync HTTP/mDNS server.
+    ToggleLanSync(bool),
+    /// Receives the started LAN sync server handle or startup failure message.
+    LanSyncServerStarted(Result<Arc<LanSyncServerHandle>, String>),
+    /// Opens the QR Code Pairing modal and issues a fresh single-use pairing token.
+    OpenPairingModal,
+    /// Closes the QR Code Pairing modal and invalidates any unused pairing token.
+    ClosePairingModal,
+    /// Issues a fresh single-use pairing token and updates the displayed QR code.
+    RegeneratePairingToken,
+    /// Copies the serialized JSON pairing payload to the system clipboard.
+    CopyPairingPayload,
+    /// Revokes an active paired companion device by `device_id`.
+    RevokePairedDevice(String),
+    /// Receives the refreshed list of active paired companion devices from SQLite.
+    PairedDevicesLoaded(Result<Vec<PairedDevice>, String>),
+    /// Polls running LAN sync server lifecycle events and QR expiry countdown every second.
+    LanSyncPollTick,
     /// Dismisses a single toast notification by ID.
     DismissToast(u64),
     /// Clears all currently visible toast notifications.
