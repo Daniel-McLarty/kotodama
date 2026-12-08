@@ -23,6 +23,7 @@ iced = { workspace = true }
 mdns-sd = { workspace = true }
 rfd = { workspace = true }
 rodio = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
