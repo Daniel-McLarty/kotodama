@@ -10,6 +10,8 @@ pub mod anki;
 pub mod audio;
 /// Domain-scoped models for Anki decks, audio buffers, scoring, storage, and UI state.
 pub mod models;
+/// Built-in Japanese phonetics micro-lessons, mora chart, and deck example matching.
+pub mod learn;
 /// Japanese mora CTC-GOP scoring, pitch-accent analysis, model caching, and FSRS scheduling.
 pub mod scoring;
 /// Local SQLite persistence, settings/workspace config helpers, and CSV/JSON exporters.
