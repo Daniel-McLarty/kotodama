@@ -54,6 +54,16 @@ jobs:
           TREE="$(cargo tree -p kotodama-core --locked)"
           ! echo "$TREE" | grep -Eq '(^|[[:space:]])(iced|cpal|rodio|rfd) v'
 
+      - name: Verify kotodama-scoring dependency purity
+        if: runner.os == 'Linux'
+        run: |
+          TREE="$(cargo tree -p kotodama-scoring --locked)"
+          ! echo "$TREE" | grep -Eq '(^|[[:space:]])(rusqlite|fsrs|dirs|symphonia|opus-decoder|iced|cpal|rodio|rfd) v'
+
+      - name: Verify kotodama-scoring crates.io package dry-run
+        if: runner.os == 'Linux'
+        run: cargo publish --dry-run -p kotodama-scoring --locked
+
       - name: Run unit and integration tests
         run: cargo test --workspace --locked
 
@@ -64,3 +74,15 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
+
+  licenses:
+    name: License Compliance (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check transitive dependency licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
