@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: &str = "3";
+const CURRENT_SCHEMA_VERSION: &str = "4";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -151,9 +151,21 @@ CREATE TABLE IF NOT EXISTS excluded_cards (
     deck_name TEXT NOT NULL,
     card_id INTEGER NOT NULL,
     display_label TEXT NOT NULL DEFAULT '',
+    exclusion_reason TEXT NOT NULL DEFAULT '',
     updated_at_ms INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (deck_name, card_id)
+);
+
+CREATE TABLE IF NOT EXISTS reference_audio_verifications (
+    audio_sha256 TEXT NOT NULL,
+    canonical_target_key TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    mora_accuracy_percent REAL,
+    pitch_matched INTEGER,
+    issues_json TEXT NOT NULL DEFAULT '[]',
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY (audio_sha256, canonical_target_key)
 );
 
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -277,6 +289,12 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
     ensure_column_exists(
         conn,
         "excluded_cards",
+        "exclusion_reason",
+        "ALTER TABLE excluded_cards ADD COLUMN exclusion_reason TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_exists(
+        conn,
+        "excluded_cards",
         "updated_at_ms",
         "ALTER TABLE excluded_cards ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
     )?;
@@ -310,7 +328,7 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         params![CURRENT_SCHEMA_VERSION],
     )
     .context("Failed to record schema_version in sync_meta")?;
-    conn.execute_batch("PRAGMA user_version = 3;")
+    conn.execute_batch("PRAGMA user_version = 4;")
         .context("Failed to update SQLite user_version")?;
 
     Ok(())
@@ -616,6 +634,8 @@ mod tests {
             assert!(table_columns(&conn, "imported_cards")?.contains("sentence_audio_sha256"));
             assert!(table_columns(&conn, "imported_cards")?.contains("deleted"));
             assert!(table_columns(&conn, "excluded_cards")?.contains("updated_at_ms"));
+            assert!(table_columns(&conn, "excluded_cards")?.contains("exclusion_reason"));
+            assert!(table_columns(&conn, "reference_audio_verifications")?.contains("issues_json"));
             assert!(table_columns(&conn, "app_settings")?.contains("value_json"));
             assert!(table_columns(&conn, "paired_devices")?.contains("token_hash"));
             assert!(table_columns(&conn, "paired_devices")?.contains("revoked_at"));
@@ -624,7 +644,7 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(schema_version, "3");
+            assert_eq!(schema_version, "4");
 
             let linked_count: i64 = conn.query_row(
                 "SELECT COUNT(*)

@@ -142,6 +142,14 @@ pub fn validate_deck_cards(cards: &mut [AnkiCard], media_dir: &Path) -> DeckAudi
                     AudioQualityIssue::DecodeFailed { .. } => {
                         report.decode_failures = report.decode_failures.saturating_add(1);
                     }
+                    AudioQualityIssue::CanonicalMoraMismatch { .. } => {
+                        report.canonical_mora_mismatches =
+                            report.canonical_mora_mismatches.saturating_add(1);
+                    }
+                    AudioQualityIssue::CanonicalPitchMismatch { .. } => {
+                        report.canonical_pitch_mismatches =
+                            report.canonical_pitch_mismatches.saturating_add(1);
+                    }
                 }
             }
         }

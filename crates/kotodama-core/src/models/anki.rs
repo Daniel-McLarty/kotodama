@@ -220,6 +220,21 @@ pub struct DeckAudioReport {
     pub clipped_clips: usize,
     /// Number of clips that failed audio decoding.
     pub decode_failures: usize,
+    /// Number of clips flagged for canonical reading/phoneme mismatch against `jpreprocess`.
+    #[serde(default)]
+    pub canonical_mora_mismatches: usize,
+    /// Number of clips flagged for canonical `H`/`L` pitch-accent mismatch against `jpreprocess`.
+    #[serde(default)]
+    pub canonical_pitch_mismatches: usize,
+    /// Number of clips newly evaluated by the canonical reference verifier during this sync.
+    #[serde(default)]
+    pub verified_clips: usize,
+    /// Number of clips whose canonical verification was reused from the SQLite SHA-256 cache.
+    #[serde(default)]
+    pub cached_verifications: usize,
+    /// Number of cards automatically excluded due to failed canonical reference verification.
+    #[serde(default)]
+    pub auto_excluded_cards: usize,
 }
 
 impl DeckAudioReport {
@@ -240,14 +255,29 @@ impl DeckAudioReport {
             );
         }
 
+        if self.canonical_mora_mismatches == 0 && self.canonical_pitch_mismatches == 0 {
+            return format!(
+                "{} of {} cards flagged ({} missing, {} < 200ms, {} clipped, {} decode errors).",
+                self.flagged_cards,
+                self.total_cards,
+                self.missing_files,
+                self.too_short_clips,
+                self.clipped_clips,
+                self.decode_failures
+            );
+        }
+
         format!(
-            "{} of {} cards flagged ({} missing, {} < 200ms, {} clipped, {} decode errors).",
+            "{} of {} cards flagged ({} missing, {} < 200ms, {} clipped, {} decode errors, {} reading mismatches, {} pitch mismatches; {} auto-excluded).",
             self.flagged_cards,
             self.total_cards,
             self.missing_files,
             self.too_short_clips,
             self.clipped_clips,
-            self.decode_failures
+            self.decode_failures,
+            self.canonical_mora_mismatches,
+            self.canonical_pitch_mismatches,
+            self.auto_excluded_cards
         )
     }
 }
@@ -302,6 +332,9 @@ pub struct DeckWorkspaceConfig {
     /// Cached display labels for excluded Anki cards keyed by card ID.
     #[serde(default)]
     pub excluded_card_labels: BTreeMap<i64, String>,
+    /// Optional human-readable reason explaining why an excluded card was flagged.
+    #[serde(default)]
+    pub excluded_card_reasons: BTreeMap<i64, String>,
 }
 
 impl DeckWorkspaceConfig {
@@ -321,10 +354,26 @@ impl DeckWorkspaceConfig {
 
     /// Excludes `card_id` from `deck_name` with an optional display label, returning `true` if newly added.
     pub fn exclude_card(&mut self, deck_name: &str, card_id: i64, label: Option<String>) -> bool {
+        self.exclude_card_with_reason(deck_name, card_id, label, None)
+    }
+
+    /// Excludes `card_id` from `deck_name` with an optional display label and failure reason.
+    pub fn exclude_card_with_reason(
+        &mut self,
+        deck_name: &str,
+        card_id: i64,
+        label: Option<String>,
+        reason: Option<String>,
+    ) -> bool {
         if let Some(text) = label
             && !text.trim().is_empty()
         {
             self.excluded_card_labels.insert(card_id, text);
+        }
+        if let Some(reason_text) = reason
+            && !reason_text.trim().is_empty()
+        {
+            self.excluded_card_reasons.insert(card_id, reason_text);
         }
         self.excluded_card_ids
             .entry(deck_name.to_string())
@@ -343,6 +392,7 @@ impl DeckWorkspaceConfig {
         }
         if removed && !self.is_card_excluded_anywhere(card_id) {
             self.excluded_card_labels.remove(&card_id);
+            self.excluded_card_reasons.remove(&card_id);
         }
         removed
     }
@@ -356,6 +406,7 @@ impl DeckWorkspaceConfig {
         for card_id in removed_ids {
             if !self.is_card_excluded_anywhere(card_id) {
                 self.excluded_card_labels.remove(&card_id);
+                self.excluded_card_reasons.remove(&card_id);
             }
         }
         count
@@ -365,10 +416,19 @@ impl DeckWorkspaceConfig {
     pub fn exclude_invalid_audio_cards(&mut self, deck_name: &str, cards: &[AnkiCard]) -> usize {
         let mut added = 0_usize;
         for card in cards {
-            if card.has_audio_warnings()
-                && self.exclude_card(deck_name, card.card_id, Some(card.display_label()))
-            {
-                added = added.saturating_add(1);
+            if card.has_audio_warnings() {
+                let reason = card
+                    .audio_issues
+                    .first()
+                    .map(AudioQualityIssue::summary);
+                if self.exclude_card_with_reason(
+                    deck_name,
+                    card.card_id,
+                    Some(card.display_label()),
+                    reason,
+                ) {
+                    added = added.saturating_add(1);
+                }
             }
         }
         added
@@ -398,6 +458,17 @@ impl DeckWorkspaceConfig {
 
     /// Returns sorted `(card_id, display_label)` entries for all excluded cards in `deck_name`.
     pub fn excluded_entries_for_deck(&self, deck_name: &str) -> Vec<(i64, String)> {
+        self.excluded_entries_with_reasons_for_deck(deck_name)
+            .into_iter()
+            .map(|(id, label, _)| (id, label))
+            .collect()
+    }
+
+    /// Returns sorted `(card_id, display_label, optional_reason)` entries for all excluded cards in `deck_name`.
+    pub fn excluded_entries_with_reasons_for_deck(
+        &self,
+        deck_name: &str,
+    ) -> Vec<(i64, String, Option<String>)> {
         let Some(excluded) = self.excluded_card_ids.get(deck_name) else {
             return Vec::new();
         };
@@ -409,7 +480,12 @@ impl DeckWorkspaceConfig {
                     .get(&card_id)
                     .cloned()
                     .unwrap_or_else(|| format!("Card #{card_id}"));
-                (card_id, label)
+                let reason = self
+                    .excluded_card_reasons
+                    .get(&card_id)
+                    .filter(|r| !r.trim().is_empty())
+                    .cloned();
+                (card_id, label, reason)
             })
             .collect()
     }
@@ -441,6 +517,24 @@ pub enum AudioQualityIssue {
         /// Human-readable reason describing the decode failure.
         reason: String,
     },
+    /// Reference clip did not match its canonical `jpreprocess` reading/phoneme target.
+    CanonicalMoraMismatch {
+        /// Reference clip mora clarity percentage against the canonical reading.
+        mora_accuracy_percent: f32,
+        /// Expected canonical kana reading.
+        expected_kana: String,
+        /// Summary of phonemes recognized by CTC.
+        recognized_summary: String,
+    },
+    /// Reference clip did not match its canonical `jpreprocess` `H`/`L` pitch-accent pattern.
+    CanonicalPitchMismatch {
+        /// Expected canonical `H`/`L` pitch pattern.
+        expected_pattern: String,
+        /// Observed Viterbi `H`/`L` pitch pattern.
+        observed_pattern: String,
+        /// Concise diagnosis of the pitch mismatch.
+        detail: String,
+    },
 }
 
 impl AudioQualityIssue {
@@ -455,8 +549,49 @@ impl AudioQualityIssue {
                 format!("Clipped audio (peak {peak_ratio:.2})")
             }
             Self::DecodeFailed { reason } => format!("Decode failed: {reason}"),
+            Self::CanonicalMoraMismatch {
+                mora_accuracy_percent,
+                expected_kana,
+                recognized_summary,
+            } => {
+                if recognized_summary.trim().is_empty() {
+                    format!(
+                        "Reading/audio mismatch ({mora_accuracy_percent:.0}% match for '{expected_kana}')"
+                    )
+                } else {
+                    format!(
+                        "Reading/audio mismatch ({mora_accuracy_percent:.0}% match for '{expected_kana}'; heard [{recognized_summary}])"
+                    )
+                }
+            }
+            Self::CanonicalPitchMismatch {
+                expected_pattern,
+                observed_pattern,
+                detail,
+            } => format!(
+                "Pitch accent mismatch (expected {expected_pattern}, heard {observed_pattern}: {detail})"
+            ),
         }
     }
+}
+
+/// Cached SQLite verification outcome for a reference audio clip keyed by `(audio_sha256, canonical_target_key)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceVerificationRecord {
+    /// Lowercase SHA-256 hex digest of the verified audio clip.
+    pub audio_sha256: String,
+    /// Deterministic key encoding canonical kana and `H`/`L` pitch pattern.
+    pub canonical_target_key: String,
+    /// Whether the reference audio passed canonical verification.
+    pub passed: bool,
+    /// Canonical mora clarity percentage (`0.0..=100.0`) measured on the reference clip.
+    pub mora_accuracy_percent: Option<f32>,
+    /// Whether the reference clip matched the canonical `H`/`L` pitch-accent pattern (`None` if unvoiced/skipped).
+    pub pitch_matched: Option<bool>,
+    /// Any canonical verification issues recorded for this clip.
+    pub issues: Vec<AudioQualityIssue>,
+    /// UTC timestamp when this verification ran.
+    pub verified_at: DateTime<Utc>,
 }
 
 /// Graduated Anki card imported into Kotodama for pronunciation practice.
@@ -662,6 +797,7 @@ mod tests {
             too_short_clips: 1,
             clipped_clips: 1,
             decode_failures: 0,
+            ..DeckAudioReport::default()
         };
         assert!(flagged.has_issues());
         assert_eq!(
@@ -716,6 +852,7 @@ mod tests {
                 (101_i64, "靴 (くつ)".to_string()),
                 (202_i64, "橋 (はし)".to_string()),
             ]),
+            excluded_card_reasons: BTreeMap::new(),
         };
 
         let encoded = serde_json::to_string(&workspace)?;

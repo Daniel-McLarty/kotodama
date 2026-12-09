@@ -223,6 +223,7 @@ mod tests {
                 (5001_i64, "靴 (くつ)".to_string()),
                 (5003_i64, "橋 (はし)".to_string()),
             ]),
+            ..DeckWorkspaceConfig::default()
         };
 
         save_deck_workspace(&path, &workspace)?;

@@ -15,7 +15,7 @@ use crate::models::{
     AnkiCard, AudioQualityIssue, CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak,
     DashboardSnapshot, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport,
     DeckWorkspaceConfig, ExportBundle, FieldMapping, FsrsCardState, FsrsRating, KanaStats,
-    MoraAttempt, PitchErrorLogEntry, PracticeMode, ReviewLogEntry,
+    MoraAttempt, PitchErrorLogEntry, PracticeMode, ReferenceVerificationRecord, ReviewLogEntry,
 };
 
 /// Local SQLite store managing independent FSRS scheduling, streaks, review history, and kana stats.
@@ -197,7 +197,7 @@ impl KotodamaDb {
         let mut excluded_stmt = self
             .conn
             .prepare(
-                "SELECT deck_name, card_id, display_label
+                "SELECT deck_name, card_id, display_label, exclusion_reason
                  FROM excluded_cards
                  WHERE deleted = 0
                  ORDER BY deck_name ASC, card_id ASC",
@@ -209,13 +209,15 @@ impl KotodamaDb {
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })
             .context("Failed to query excluded_cards")?;
         let mut excluded_card_ids: BTreeMap<String, std::collections::BTreeSet<i64>> = BTreeMap::new();
         let mut excluded_card_labels: BTreeMap<i64, String> = BTreeMap::new();
+        let mut excluded_card_reasons: BTreeMap<i64, String> = BTreeMap::new();
         for row in excluded_rows {
-            let (deck_name, card_id, display_label) =
+            let (deck_name, card_id, display_label, exclusion_reason) =
                 row.context("Failed to read excluded_cards row")?;
             excluded_card_ids
                 .entry(deck_name)
@@ -224,6 +226,9 @@ impl KotodamaDb {
             if !display_label.trim().is_empty() {
                 excluded_card_labels.insert(card_id, display_label);
             }
+            if !exclusion_reason.trim().is_empty() {
+                excluded_card_reasons.insert(card_id, exclusion_reason);
+            }
         }
 
         Ok(DeckWorkspaceConfig {
@@ -231,6 +236,7 @@ impl KotodamaDb {
             saved_mappings,
             excluded_card_ids,
             excluded_card_labels,
+            excluded_card_reasons,
         })
     }
 
@@ -255,6 +261,168 @@ impl KotodamaDb {
                 .map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// Looks up a cached [`ReferenceVerificationRecord`] by `(audio_sha256, canonical_target_key)`.
+    pub fn get_reference_verification(
+        &self,
+        audio_sha256: &str,
+        canonical_target_key: &str,
+    ) -> Result<Option<ReferenceVerificationRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
+                        pitch_matched, issues_json, verified_at
+                 FROM reference_audio_verifications
+                 WHERE audio_sha256 = ?1 AND canonical_target_key = ?2",
+                params![audio_sha256, canonical_target_key],
+                |r| {
+                    let sha: String = r.get(0)?;
+                    let key: String = r.get(1)?;
+                    let passed = r.get::<_, i64>(2)? != 0;
+                    let mora_acc = r.get::<_, Option<f64>>(3)?.map(|v| v as f32);
+                    let pitch_matched = r.get::<_, Option<i64>>(4)?.map(|v| v != 0);
+                    let issues_json: String = r.get(5)?;
+                    let verified_raw: String = r.get(6)?;
+                    Ok((sha, key, passed, mora_acc, pitch_matched, issues_json, verified_raw))
+                },
+            )
+            .optional()
+            .context("Failed to query reference_audio_verifications")?;
+
+        row.map(
+            |(sha, key, passed, mora_accuracy_percent, pitch_matched, issues_json, verified_raw)| {
+                let issues: Vec<AudioQualityIssue> =
+                    serde_json::from_str(&issues_json).unwrap_or_default();
+                let verified_at = parse_utc(&verified_raw)?;
+                Ok(ReferenceVerificationRecord {
+                    audio_sha256: sha,
+                    canonical_target_key: key,
+                    passed,
+                    mora_accuracy_percent,
+                    pitch_matched,
+                    issues,
+                    verified_at,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// Persists or updates a [`ReferenceVerificationRecord`] in SQLite.
+    pub fn upsert_reference_verification(
+        &self,
+        record: &ReferenceVerificationRecord,
+    ) -> Result<()> {
+        let issues_json = serde_json::to_string(&record.issues)
+            .context("Failed to serialize ReferenceVerificationRecord issues")?;
+        let pitch_int: Option<i64> = record.pitch_matched.map(i64::from);
+        let mora_f64: Option<f64> = record.mora_accuracy_percent.map(f64::from);
+        self.conn
+            .execute(
+                "INSERT INTO reference_audio_verifications (
+                     audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
+                     pitch_matched, issues_json, verified_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(audio_sha256, canonical_target_key) DO UPDATE SET
+                     passed = excluded.passed,
+                     mora_accuracy_percent = excluded.mora_accuracy_percent,
+                     pitch_matched = excluded.pitch_matched,
+                     issues_json = excluded.issues_json,
+                     verified_at = excluded.verified_at",
+                params![
+                    record.audio_sha256,
+                    record.canonical_target_key,
+                    i64::from(record.passed),
+                    mora_f64,
+                    pitch_int,
+                    issues_json,
+                    format_utc(record.verified_at),
+                ],
+            )
+            .context("Failed to upsert reference_audio_verifications row")?;
+        Ok(())
+    }
+
+    /// Non-destructively auto-excludes failed reference cards while respecting manual restores (`deleted = 1`)
+    /// unless the card's audio/content changed (`force_recheck_card_ids`).
+    pub fn apply_canonical_auto_exclusions(
+        &mut self,
+        deck_name: &str,
+        failures: &[(i64, String, String)],
+        force_recheck_card_ids: &HashSet<i64>,
+    ) -> Result<usize> {
+        if failures.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = now_millis();
+        let tx = self
+            .conn
+            .transaction()
+            .context("Failed to start canonical auto-exclusion transaction")?;
+
+        let mut existing: HashMap<i64, (bool, String)> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT card_id, deleted, exclusion_reason
+                     FROM excluded_cards
+                     WHERE deck_name = ?1",
+                )
+                .context("Failed to prepare excluded_cards lookup for auto-exclusion")?;
+            let rows = stmt
+                .query_map(params![deck_name], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .context("Failed to query excluded_cards for auto-exclusion")?;
+            for row in rows {
+                let (cid, deleted, reason) = row.context("Failed to read excluded_cards row")?;
+                existing.insert(cid, (deleted, reason));
+            }
+        }
+
+        let mut upsert_stmt = tx
+            .prepare(
+                "INSERT INTO excluded_cards (
+                     deck_name, card_id, display_label, exclusion_reason, updated_at_ms, deleted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                 ON CONFLICT(deck_name, card_id) DO UPDATE SET
+                     display_label = excluded.display_label,
+                     exclusion_reason = excluded.exclusion_reason,
+                     updated_at_ms = excluded.updated_at_ms,
+                     deleted = 0",
+            )
+            .context("Failed to prepare canonical auto-exclusion upsert")?;
+
+        let mut applied = 0_usize;
+        for (card_id, display_label, reason) in failures {
+            match existing.get(card_id) {
+                Some((true, _)) if !force_recheck_card_ids.contains(card_id) => {
+                    // User manually restored this unchanged card; do not re-exclude.
+                    continue;
+                }
+                Some((false, prev_reason)) if prev_reason == reason => {
+                    continue;
+                }
+                _ => {
+                    upsert_stmt
+                        .execute(params![deck_name, card_id, display_label, reason, now_ms])
+                        .with_context(|| {
+                            format!("Failed to auto-exclude card {card_id} in deck '{deck_name}'")
+                        })?;
+                    applied = applied.saturating_add(1);
+                }
+            }
+        }
+        drop(upsert_stmt);
+        tx.commit()
+            .context("Failed to commit canonical auto-exclusion transaction")?;
+        Ok(applied)
     }
 
     /// Loads persisted learned [`AnkiCard`] rows for `deck_name`, hydrated with latest pitch errors.
@@ -894,10 +1062,12 @@ fn sync_excluded_cards_tombstones_tx(
     workspace: &DeckWorkspaceConfig,
     now_ms: i64,
 ) -> Result<()> {
-    let mut existing: HashMap<(String, i64), (String, bool)> = HashMap::new();
+    let mut existing: HashMap<(String, i64), (String, String, bool)> = HashMap::new();
     {
         let mut stmt = tx
-            .prepare("SELECT deck_name, card_id, display_label, deleted FROM excluded_cards")
+            .prepare(
+                "SELECT deck_name, card_id, display_label, exclusion_reason, deleted FROM excluded_cards",
+            )
             .context("Failed to prepare excluded_cards tombstone diff query")?;
         let rows = stmt
             .query_map([], |row| {
@@ -905,24 +1075,27 @@ fn sync_excluded_cards_tombstones_tx(
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
                 ))
             })
             .context("Failed to query existing excluded_cards rows")?;
         for row in rows {
-            let (deck_name, card_id, display_label, deleted) =
+            let (deck_name, card_id, display_label, exclusion_reason, deleted) =
                 row.context("Failed to read excluded_cards row")?;
-            existing.insert((deck_name, card_id), (display_label, deleted));
+            existing.insert((deck_name, card_id), (display_label, exclusion_reason, deleted));
         }
     }
 
     let mut desired: HashSet<(String, i64)> = HashSet::new();
     let mut upsert_stmt = tx
         .prepare(
-            "INSERT INTO excluded_cards (deck_name, card_id, display_label, updated_at_ms, deleted)
-             VALUES (?1, ?2, ?3, ?4, 0)
+            "INSERT INTO excluded_cards (
+                 deck_name, card_id, display_label, exclusion_reason, updated_at_ms, deleted
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0)
              ON CONFLICT(deck_name, card_id) DO UPDATE SET
                  display_label = excluded.display_label,
+                 exclusion_reason = excluded.exclusion_reason,
                  updated_at_ms = excluded.updated_at_ms,
                  deleted = 0",
         )
@@ -936,13 +1109,20 @@ fn sync_excluded_cards_tombstones_tx(
                 .get(&card_id)
                 .map(String::as_str)
                 .unwrap_or("");
+            let reason = workspace
+                .excluded_card_reasons
+                .get(&card_id)
+                .map(String::as_str)
+                .unwrap_or("");
             let needs_write = match existing.get(&(deck_name.clone(), card_id)) {
                 None => true,
-                Some((prev_label, prev_deleted)) => *prev_deleted || prev_label != label,
+                Some((prev_label, prev_reason, prev_deleted)) => {
+                    *prev_deleted || prev_label != label || prev_reason != reason
+                }
             };
             if needs_write {
                 upsert_stmt
-                    .execute(params![deck_name, card_id, label, now_ms])
+                    .execute(params![deck_name, card_id, label, reason, now_ms])
                     .with_context(|| {
                         format!("Failed to persist excluded card {card_id} for deck '{deck_name}'")
                     })?;
@@ -957,7 +1137,7 @@ fn sync_excluded_cards_tombstones_tx(
              WHERE deck_name = ?2 AND card_id = ?3",
         )
         .context("Failed to prepare excluded_cards tombstone statement")?;
-    for ((deck_name, card_id), (_, prev_deleted)) in existing {
+    for ((deck_name, card_id), (_, _, prev_deleted)) in existing {
         if !prev_deleted && !desired.contains(&(deck_name.clone(), card_id)) {
             tombstone_stmt
                 .execute(params![now_ms, deck_name, card_id])
@@ -2515,6 +2695,71 @@ mod tests {
         assert_eq!(loaded_workspace.active_deck, Some(config));
         assert!(loaded_workspace.is_card_excluded("Core 2k", 2));
         assert_eq!(db.load_imported_cards("Core 2k")?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_verification_cache_and_auto_exclusions_respect_manual_restores() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let now = ts(2026, 12, 8, 12);
+        let record = ReferenceVerificationRecord {
+            audio_sha256: "deadbeef".to_string(),
+            canonical_target_key: "くつ:LH".to_string(),
+            passed: false,
+            mora_accuracy_percent: Some(25.0),
+            pitch_matched: Some(false),
+            issues: vec![AudioQualityIssue::CanonicalMoraMismatch {
+                mora_accuracy_percent: 25.0,
+                expected_kana: "くつ".to_string(),
+                recognized_summary: "a r i".to_string(),
+            }],
+            verified_at: now,
+        };
+        assert!(db.get_reference_verification("deadbeef", "くつ:LH")?.is_none());
+        db.upsert_reference_verification(&record)?;
+        assert_eq!(
+            db.get_reference_verification("deadbeef", "くつ:LH")?,
+            Some(record)
+        );
+
+        let failure = vec![(
+            42_i64,
+            "靴 (くつ)".to_string(),
+            "Reading/audio mismatch (25% match for 'くつ')".to_string(),
+        )];
+        let empty_recheck = HashSet::new();
+        assert_eq!(
+            db.apply_canonical_auto_exclusions("Core 2k", &failure, &empty_recheck)?,
+            1
+        );
+        let ws = db.load_deck_workspace_metadata()?;
+        assert!(ws.is_card_excluded("Core 2k", 42));
+        assert_eq!(
+            ws.excluded_entries_with_reasons_for_deck("Core 2k"),
+            vec![(
+                42,
+                "靴 (くつ)".to_string(),
+                Some("Reading/audio mismatch (25% match for 'くつ')".to_string())
+            )]
+        );
+
+        // User manually restores card 42 -> tombstone (deleted = 1) must block re-exclusion on unchanged audio.
+        let mut restored_ws = ws;
+        assert!(restored_ws.restore_card("Core 2k", 42));
+        db.save_deck_workspace_metadata(&restored_ws)?;
+        assert_eq!(
+            db.apply_canonical_auto_exclusions("Core 2k", &failure, &empty_recheck)?,
+            0
+        );
+        assert!(!db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 42));
+
+        // If the audio/content changes (in force_recheck_card_ids), auto-exclusion re-applies.
+        let recheck = HashSet::from([42_i64]);
+        assert_eq!(
+            db.apply_canonical_auto_exclusions("Core 2k", &failure, &recheck)?,
+            1
+        );
+        assert!(db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 42));
         Ok(())
     }
 }
