@@ -22,7 +22,7 @@ use kotodama_core::models::{
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
 use kotodama_core::scoring::model_manager::ModelDownloadHandle;
 use kotodama_core::scoring::mora::{PhonemeCtcBackend, PhonemeCtcMoraScorer};
-use kotodama_core::scoring::pitch;
+use kotodama_core::scoring::practice;
 use kotodama_core::storage::{self, db::KotodamaDb};
 use crate::ui::messages::{DeckSyncOutcome, Message, PreparedPracticeDeck};
 use crate::ui::practice::PracticePhase;
@@ -686,7 +686,7 @@ fn practice_daily_goal_minutes_and_card_cap_enforce_and_allow_extra_override() -
 
     let mut db = KotodamaDb::open_in_memory()?;
     let scheduler = FsrsScheduler::default_scheduler()?;
-    let breakdown = pitch::combine_practice_score(
+    let breakdown = practice::combine_practice_score(
         PracticeMode::PitchAccent,
         None,
         Some(12.0),
@@ -1627,7 +1627,7 @@ fn progress_reset_requires_verification_and_clears_progress_while_keeping_deck()
         let _ = db.sync_imported_deck(&config, std::slice::from_ref(&card), &report)?;
 
         let scheduler = FsrsScheduler::default_scheduler()?;
-        let breakdown = pitch::combine_practice_score(
+        let breakdown = practice::combine_practice_score(
             PracticeMode::PitchAccent,
             None,
             Some(12.0),

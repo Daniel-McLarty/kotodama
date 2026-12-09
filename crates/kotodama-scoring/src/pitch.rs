@@ -2,16 +2,15 @@
 
 use anyhow::{Result, bail};
 
-use crate::audio::dsp::{
+use crate::dsp::{
     analyze_pitch_contour, f0_frame_center_ms, normalize_semitones_zscore,
     reject_semitone_octave_spikes,
 };
 use crate::models::{
-    AccentDropDiagnosis, CanonicalUtterance, CombinedScoreBreakdown, DecodedAudio,
-    MoraPitchAnalysis, MoraPitchComparison, MoraTimeSpan, PitchAnalysis, PitchExtractionConfig,
-    PitchLevel, PitchTransition, PracticeMode, ScoreThresholds,
+    AccentDropDiagnosis, CanonicalUtterance, DecodedAudio, MoraPitchAnalysis, MoraPitchComparison,
+    MoraTimeSpan, PitchAnalysis, PitchExtractionConfig, PitchLevel, PitchTransition,
 };
-use crate::scoring::mora;
+use crate::mora;
 
 const MORA_TRANSITION_BLEND_WEIGHT: f32 = 0.30;
 const VITERBI_HIGH_MU: f32 = 0.85;
@@ -662,108 +661,10 @@ fn median_value(values: &mut [f32]) -> Option<f32> {
     }
 }
 
-/// Computes the mean pitch accent error percentage across `logs`, or `None` when empty.
-#[cfg(test)]
-fn average_pitch_error_percent(logs: &[crate::models::PitchErrorLogEntry]) -> Option<f32> {
-    if logs.is_empty() {
-        return None;
-    }
-    let sum: f64 = logs
-        .iter()
-        .map(|entry| f64::from(entry.pitch_error_percent))
-        .sum();
-    Some((sum / logs.len() as f64) as f32)
-}
-
-/// Combines mora clarity and pitch contour metrics into a weighted score and FSRS rating.
-pub fn combine_practice_score(
-    mode: PracticeMode,
-    mora_accuracy_percent: Option<f32>,
-    pitch_error_percent: Option<f32>,
-    thresholds: &ScoreThresholds,
-) -> Result<CombinedScoreBreakdown> {
-    thresholds.validate()?;
-
-    if let Some(mora) = mora_accuracy_percent
-        && (!mora.is_finite() || !(0.0..=100.0).contains(&mora))
-    {
-        bail!("Mora accuracy percentage must be within 0.0..=100.0");
-    }
-    if let Some(pitch_err) = pitch_error_percent
-        && (!pitch_err.is_finite() || !(0.0..=100.0).contains(&pitch_err))
-    {
-        bail!("Pitch error percentage must be within 0.0..=100.0");
-    }
-
-    let pitch_accuracy_percent = pitch_error_percent.map(|err| (100.0 - err).clamp(0.0, 100.0));
-
-    let combined_score_percent = match mode {
-        PracticeMode::MoraPurity => mora_accuracy_percent
-            .ok_or_else(|| anyhow::anyhow!("Mora accuracy is required for Mora Purity mode"))?,
-        PracticeMode::PitchAccent => pitch_accuracy_percent
-            .ok_or_else(|| anyhow::anyhow!("Pitch error is required for Pitch Accent mode"))?,
-        PracticeMode::CombinedShadowing => {
-            let mora = mora_accuracy_percent.ok_or_else(|| {
-                anyhow::anyhow!("Mora accuracy is required for Combined Shadowing mode")
-            })?;
-            let pitch_acc = pitch_accuracy_percent.ok_or_else(|| {
-                anyhow::anyhow!("Pitch error is required for Combined Shadowing mode")
-            })?;
-            (0.5 * mora + 0.5 * pitch_acc).clamp(0.0, 100.0)
-        }
-    };
-
-    let recommended_rating = thresholds.rate_score(combined_score_percent);
-    Ok(CombinedScoreBreakdown {
-        mode,
-        mora_accuracy_percent,
-        pitch_accuracy_percent,
-        pitch_error_percent,
-        combined_score_percent,
-        recommended_rating,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-
     use super::*;
-    use crate::models::{FsrsRating, PitchErrorLogEntry};
-    use crate::scoring::g2p;
-
-    #[test]
-    fn combine_practice_score_handles_all_three_modes_and_validates_inputs() -> Result<()> {
-        let thresholds = ScoreThresholds::default();
-        let mora_only = combine_practice_score(PracticeMode::MoraPurity, Some(82.0), None, &thresholds)?;
-        assert_eq!(mora_only.recommended_rating, FsrsRating::Good);
-        let pitch_only = combine_practice_score(PracticeMode::PitchAccent, None, Some(8.0), &thresholds)?;
-        assert_eq!(pitch_only.recommended_rating, FsrsRating::Easy);
-        let shadowing = combine_practice_score(PracticeMode::CombinedShadowing, Some(60.0), Some(40.0), &thresholds)?;
-        assert_eq!(shadowing.recommended_rating, FsrsRating::Hard);
-        assert!(combine_practice_score(PracticeMode::MoraPurity, None, Some(10.0), &thresholds).is_err());
-        assert!(combine_practice_score(PracticeMode::PitchAccent, Some(90.0), None, &thresholds).is_err());
-        assert!(combine_practice_score(PracticeMode::MoraPurity, Some(105.0), None, &thresholds).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn average_pitch_error_percent_computes_mean_or_none() {
-        assert_eq!(average_pitch_error_percent(&[]), None);
-        let mk = |review_id, pitch_error_percent, dtw_distance| PitchErrorLogEntry {
-            review_id,
-            event_id: None,
-            device_id: None,
-            card_id: 10,
-            deck_name: "Core 2k".to_string(),
-            word: "橋".to_string(),
-            kana: "はし".to_string(),
-            pitch_error_percent,
-            dtw_distance,
-            reviewed_at: Utc::now(),
-        };
-        assert_eq!(average_pitch_error_percent(&[mk(1, 12.0, 0.72), mk(2, 18.0, 1.08)]), Some(15.0));
-    }
+    use crate::g2p;
 
     fn mora_audio_fixture(
         sample_rate: u32,
@@ -814,8 +715,8 @@ mod tests {
         cfg: &PitchExtractionConfig,
     ) -> Result<MoraPitchAnalysis> {
         let (audio, spans) = mora_audio_fixture(16_000, segments, 0.5);
-        let f0 = crate::audio::dsp::extract_f0_contour(&audio, cfg)?;
-        let (st, _) = crate::audio::dsp::normalize_to_semitones(&f0)?;
+        let f0 = crate::dsp::extract_f0_contour(&audio, cfg)?;
+        let (st, _) = crate::dsp::normalize_to_semitones(&f0)?;
         let (z, _) = normalize_semitones_zscore(&st, cfg.min_zscore_std_semitones)?;
         evaluate_canonical_pitch_alignment(&st, &z, 16_000, &spans, canonical, cfg)
     }

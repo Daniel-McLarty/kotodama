@@ -3,24 +3,16 @@
 mod ctc;
 mod kana;
 
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
 
-use crate::anki::reader::extract_kana_reading_from_anki_text;
-use crate::audio::dsp;
-#[cfg(test)]
-use crate::models::KanaStats;
+use crate::dsp;
 use crate::models::{
-    AnkiCard, CanonicalUtterance, CtcLogitsMatrix, DecodedAudio, DerivedMoraUnit, MoraAttempt,
-    MoraEvaluation, MoraScoreRequest, MoraTargetResolution, MoraTimeSpan, PracticeTargetClip,
-    ReferenceMoraAlignment,
+    CanonicalUtterance, CtcLogitsMatrix, DecodedAudio, DerivedMoraUnit, MoraEvaluation,
+    MoraJudgement, MoraScoreRequest, MoraTimeSpan, ReferenceMoraAlignment,
 };
-use crate::scoring::g2p;
 
 use ctc::{
     build_mora_time_spans, compute_frame_log_softmax, greedy_ctc_decode,
@@ -191,12 +183,10 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         };
 
         score_ctc_logits_with_plan(
-            request.card_id,
             &logits,
             &token_index,
             &units,
             &mora_plans,
-            request.recorded_at,
             self.name(),
             Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
             Some(&request.user_audio),
@@ -308,44 +298,10 @@ pub(super) struct MoraPlan {
     next_onset_is_stop_or_affricate: bool,
 }
 
-/// Resolves the scorable Japanese kana sequence and canonical G2P target for `card` under `clip`.
-pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> MoraTargetResolution {
-    let is_sentence = clip == PracticeTargetClip::Sentence;
-    if let Ok(Some(canonical)) = g2p::resolve_canonical_card_target(card, clip)
-        && !canonical.morae.is_empty()
-    {
-        return MoraTargetResolution::Ready {
-            kana: canonical.canonical_kana.clone(),
-            is_sentence,
-            canonical: Some(canonical),
-        };
-    }
-
-    if clip == PracticeTargetClip::Word {
-        let extracted = extract_kana_reading_from_anki_text(&card.kana);
-        let fallback = if extracted.trim().is_empty() {
-            card.kana.trim().to_string()
-        } else {
-            extracted
-        };
-        return MoraTargetResolution::Ready {
-            kana: fallback,
-            is_sentence: false,
-            canonical: None,
-        };
-    }
-
-    MoraTargetResolution::DeriveFromReferenceAudio {
-        sentence_text: card.sentence.clone().unwrap_or_default(),
-    }
-}
-
 /// Scores precomputed CTC phoneme logits against `target_kana_sequence`.
 pub fn score_ctc_logits_for_morae(
-    card_id: i64,
     target_kana_sequence: &str,
     matrix: &CtcLogitsMatrix,
-    recorded_at: DateTime<Utc>,
     scorer_name: &str,
 ) -> Result<MoraEvaluation> {
     let morae = segment_kana_into_morae(target_kana_sequence);
@@ -356,16 +312,14 @@ pub fn score_ctc_logits_for_morae(
     let token_index = build_token_index(&matrix.vocab);
     let (units, mora_plans) = build_target_phoneme_plan(&morae, &token_index, false)?;
     score_ctc_logits_with_plan(
-        card_id, matrix, &token_index, &units, &mora_plans, recorded_at, scorer_name, None, None,
+        matrix, &token_index, &units, &mora_plans, scorer_name, None, None,
     )
 }
 
 /// Scores precomputed CTC phoneme logits directly against a `jpreprocess` [`CanonicalUtterance`].
 pub fn score_ctc_logits_for_canonical(
-    card_id: i64,
     canonical: &CanonicalUtterance,
     matrix: &CtcLogitsMatrix,
-    recorded_at: DateTime<Utc>,
     scorer_name: &str,
 ) -> Result<MoraEvaluation> {
     if canonical.morae.is_empty() {
@@ -375,21 +329,21 @@ pub fn score_ctc_logits_for_canonical(
     let token_index = build_token_index(&matrix.vocab);
     let (units, mora_plans) = build_canonical_phoneme_plan(canonical, &token_index)?;
     score_ctc_logits_with_plan(
-        card_id, matrix, &token_index, &units, &mora_plans, recorded_at, scorer_name, None, None,
+        matrix, &token_index, &units, &mora_plans, scorer_name, None, None,
     )
 }
 
-fn normalize_mora_attempt(mut attempt: MoraAttempt) -> MoraAttempt {
-    attempt.expected_kana = normalize_to_hiragana(attempt.expected_kana.trim());
-    if let Some(heard) = attempt.heard_kana.take() {
+fn normalize_mora_judgement(mut judgement: MoraJudgement) -> MoraJudgement {
+    judgement.expected_kana = normalize_to_hiragana(judgement.expected_kana.trim());
+    if let Some(heard) = judgement.heard_kana.take() {
         let norm_heard = normalize_to_hiragana(heard.trim());
-        attempt.heard_kana = Some(if are_kana_equivalent(&attempt.expected_kana, &norm_heard) {
-            attempt.expected_kana.clone()
+        judgement.heard_kana = Some(if are_kana_equivalent(&judgement.expected_kana, &norm_heard) {
+            judgement.expected_kana.clone()
         } else {
             norm_heard
         });
     }
-    attempt
+    judgement
 }
 
 fn group_ctc_phonemes_into_mora_units(phonemes: &[String]) -> Vec<DerivedMoraUnit> {
@@ -686,13 +640,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use chrono::{DateTime, TimeZone, Utc};
-
     use super::*;
+    use crate::assets::{OrtPhonemeCtcBackend, download_default_model, inspect_cached_model};
+    use crate::g2p;
     use crate::models::DecodedAudio;
-    use crate::scoring::model_manager::{
-        OrtPhonemeCtcBackend, download_default_model, inspect_cached_model,
-    };
 
     const FULL_OPENJTALK_VOCAB: [&str; 48] = [
         "PAD", "UNK", "SOS", "EOS", "a", "i", "u", "e", "o", "I", "U", "k", "g", "s", "z", "t",
@@ -700,12 +651,6 @@ mod tests {
         "ky", "gy", "hy", "by", "py", "my", "ny", "ry", "fy", "ty", "dy", "kw", "gw", "pau",
         "sil",
     ];
-
-    fn now_ts() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 29, 8, 0, 0)
-            .single()
-            .unwrap_or_else(Utc::now)
-    }
 
     fn full_vocab() -> Vec<String> {
         FULL_OPENJTALK_VOCAB.iter().map(|s| (*s).to_string()).collect()
@@ -753,18 +698,6 @@ mod tests {
         }
     }
 
-    fn aggregate_kana_stats(attempts: &[MoraAttempt]) -> BTreeMap<String, KanaStats> {
-        let mut map: BTreeMap<String, KanaStats> = BTreeMap::new();
-        for attempt in attempts {
-            let normalized = normalize_mora_attempt(attempt.clone());
-            let stats = map
-                .entry(normalized.expected_kana.clone())
-                .or_insert_with(|| KanaStats::new(&normalized.expected_kana));
-            stats.record_attempt(&normalized);
-        }
-        map
-    }
-
     #[test]
     fn kana_normalization_and_mora_segmentation_handle_digraphs_and_katakana() {
         assert_eq!(normalize_to_hiragana("コーヒー"), "こーひー");
@@ -793,13 +726,11 @@ mod tests {
             .map(|i| (TAU * 200.0 * i as f32 / 48_000.0).sin() * 0.3)
             .collect();
         let eval = scorer.score_morae(&MoraScoreRequest {
-            card_id: 1,
             target_kana_sequence: "にほんご".to_string(),
             is_sentence: false,
             target_mora_units: None,
             canonical_utterance: None,
             user_audio: DecodedAudio { samples: samples_48k, sample_rate: 48_000, channels: 1 },
-            recorded_at: now_ts(),
         })?;
         assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
         assert_eq!(eval.recognized_phonemes, vec!["n", "i", "h", "o", "N", "g", "o"]);
@@ -813,7 +744,7 @@ mod tests {
             ("しゃしん", vec![("sh", 2), ("a", 3), ("sh", 2), ("i", 3), ("N", 3)]),
             ("コーヒー", vec![("k", 2), ("o", 8), ("h", 2), ("i", 8)]),
         ] {
-            let res = score_ctc_logits_for_morae(2, word, &synthesize_ctc_logits(&seq), now_ts(), "test")?;
+            let res = score_ctc_logits_for_morae(word, &synthesize_ctc_logits(&seq), "test")?;
             assert!((res.mora_accuracy_percent - 100.0).abs() < 1e-4, "{word}: {:?}", res.attempts);
         }
         Ok(())
@@ -822,18 +753,15 @@ mod tests {
     #[test]
     fn llr_gop_catches_minimal_pairs_and_dropped_morae() -> Result<()> {
         let kusu_logits = synthesize_ctc_logits(&[("k", 2), ("u", 3), ("s", 2), ("u", 3)]);
-        let eval = score_ctc_logits_for_morae(9, "くつ", &kusu_logits, now_ts(), "test")?;
+        let eval = score_ctc_logits_for_morae("くつ", &kusu_logits, "test")?;
         assert!((eval.mora_accuracy_percent - 50.0).abs() < 1e-4);
         assert_eq!(eval.attempts[1].heard_kana.as_deref(), Some("す"));
-        let stats = aggregate_kana_stats(&eval.attempts);
-        assert_eq!(stats["つ"].format_breakdown(), "つ: 0% correct — 100% す");
-        assert_eq!(stats["つ"].top_mistakes(5).len(), 1);
 
         let zu_logits = synthesize_ctc_logits(&[("z", 2), ("u", 3)]);
-        assert!(!score_ctc_logits_for_morae(10, "じ", &zu_logits, now_ts(), "test")?.attempts[0].is_correct());
+        assert!(!score_ctc_logits_for_morae("じ", &zu_logits, "test")?.attempts[0].is_correct());
 
         let nihogo_logits = synthesize_ctc_logits(&[("n", 2), ("i", 3), ("h", 2), ("o", 3), ("g", 2), ("o", 3)]);
-        let dropped_n = score_ctc_logits_for_morae(11, "にほんご", &nihogo_logits, now_ts(), "test")?;
+        let dropped_n = score_ctc_logits_for_morae("にほんご", &nihogo_logits, "test")?;
         assert!(dropped_n.attempts[0].is_correct() && dropped_n.attempts[1].is_correct());
         assert!(!dropped_n.attempts[2].is_correct());
         assert_eq!(dropped_n.attempts[2].expected_kana, "ん");
@@ -847,14 +775,14 @@ mod tests {
         let obasan = g2p::analyze_japanese_text("おばさん")?;
         for (reg, long) in [(3_usize, 6_usize), (6_usize, 12_usize)] {
             let logits = synthesize_ctc_logits(&[("o", reg), ("b", 2), ("a", long), ("s", 2), ("a", reg), ("N", reg)]);
-            let eval = score_ctc_logits_for_canonical(20, &obaasan, &logits, now_ts(), "test")?;
+            let eval = score_ctc_logits_for_canonical(&obaasan, &logits, "test")?;
             assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
         }
         let short_logits = synthesize_ctc_logits(&[("o", 3), ("b", 2), ("a", 3), ("s", 2), ("a", 3), ("N", 3)]);
-        assert!(!score_ctc_logits_for_canonical(21, &obaasan, &short_logits, now_ts(), "test")?.attempts[2].is_correct());
+        assert!(!score_ctc_logits_for_canonical(&obaasan, &short_logits, "test")?.attempts[2].is_correct());
 
         let long_logits = synthesize_ctc_logits(&[("o", 3), ("b", 2), ("a", 6), ("s", 2), ("a", 3), ("N", 3)]);
-        assert!(!score_ctc_logits_for_canonical(22, &obasan, &long_logits, now_ts(), "test")?.attempts[1].is_correct());
+        assert!(!score_ctc_logits_for_canonical(&obasan, &long_logits, "test")?.attempts[1].is_correct());
 
         let kitte = g2p::analyze_japanese_text("切手")?;
         let kitte_logits = synthesize_ctc_logits(&[("k", 2), ("i", 4), ("cl", 4), ("t", 2), ("e", 4)]);
@@ -870,62 +798,56 @@ mod tests {
             silent_gap_pcm.push(if (0.35..=0.64).contains(&frac) { 0.0 } else { s });
         }
 
-        let mock_eval = |card_id: i64, samples: Vec<f32>| {
+        let mock_eval = |samples: Vec<f32>| {
             PhonemeCtcMoraScorer::new(RecordingMockCtcBackend {
                 response_logits: kitte_logits.clone(),
                 observed_inputs: Mutex::new(Vec::new()),
             })
             .score_morae(&MoraScoreRequest {
-                card_id,
                 target_kana_sequence: kitte.canonical_kana.clone(),
                 is_sentence: false,
                 target_mora_units: None,
                 canonical_utterance: Some(kitte.clone()),
                 user_audio: DecodedAudio { samples, sample_rate: rate, channels: 1 },
-                recorded_at: now_ts(),
             })
         };
-        assert!((mock_eval(23, silent_gap_pcm)?.mora_accuracy_percent - 100.0).abs() < 1e-4);
-        assert!(!mock_eval(24, continuous_pcm)?.attempts[1].is_correct());
+        assert!((mock_eval(silent_gap_pcm)?.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert!(!mock_eval(continuous_pcm)?.attempts[1].is_correct());
 
         let kite_logits = synthesize_ctc_logits(&[("k", 2), ("i", 4), ("t", 2), ("e", 4)]);
-        assert!(!score_ctc_logits_for_morae(25, "きって", &kite_logits, now_ts(), "test")?.attempts[1].is_correct());
+        assert!(!score_ctc_logits_for_morae("きって", &kite_logits, "test")?.attempts[1].is_correct());
         Ok(())
     }
 
     #[test]
     fn ctc_scorer_honors_devoicing_assimilated_n_and_yotsugana_allophones() -> Result<()> {
         let desu_eval = score_ctc_logits_for_morae(
-            10,
             "です",
             &synthesize_ctc_logits(&[("d", 2), ("e", 3), ("s", 3), ("U", 2)]),
-            now_ts(),
             "test",
         )?;
         assert!((desu_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
         assert!(desu_eval.accepted_allophone_notes.iter().any(|n| n.contains("devoiced 'す'")));
 
         let suki_dropped_u = synthesize_ctc_logits(&[("s", 4), ("k", 2), ("i", 3)]);
-        assert!((score_ctc_logits_for_morae(11, "すき", &suki_dropped_u, now_ts(), "test")?.mora_accuracy_percent - 100.0).abs() < 1e-4);
-        assert!(!score_ctc_logits_for_morae(111, "すき", &synthesize_ctc_logits(&[("s", 2), ("a", 3), ("k", 2), ("i", 3)]), now_ts(), "test")?.attempts[0].is_correct());
-        assert!(!score_ctc_logits_for_morae(12, "すず", &synthesize_ctc_logits(&[("s", 2), ("U", 2), ("z", 2), ("u", 3)]), now_ts(), "test")?.attempts[0].is_correct());
+        assert!((score_ctc_logits_for_morae("すき", &suki_dropped_u, "test")?.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert!(!score_ctc_logits_for_morae("すき", &synthesize_ctc_logits(&[("s", 2), ("a", 3), ("k", 2), ("i", 3)]), "test")?.attempts[0].is_correct());
+        assert!(!score_ctc_logits_for_morae("すず", &synthesize_ctc_logits(&[("s", 2), ("U", 2), ("z", 2), ("u", 3)]), "test")?.attempts[0].is_correct());
 
         let sanpo_eval = score_ctc_logits_for_morae(
-            13,
             "さんぽ",
             &synthesize_ctc_logits(&[("s", 2), ("a", 3), ("m", 3), ("p", 2), ("o", 3)]),
-            now_ts(),
             "test",
         )?;
         assert!((sanpo_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
         assert!(sanpo_eval.accepted_allophone_notes.iter().any(|n| n.contains("assimilated")));
 
-        for (id, word, seq) in [
-            (14, "ほんとう", vec![("h", 2), ("o", 3), ("n", 3), ("t", 2), ("o", 3), ("u", 3)]),
-            (15, "ちぢむ", vec![("ch", 2), ("i", 3), ("j", 2), ("i", 3), ("m", 2), ("u", 3)]),
-            (16, "つづく", vec![("ts", 2), ("u", 3), ("z", 2), ("u", 3), ("k", 2), ("u", 3)]),
+        for (word, seq) in [
+            ("ほんとう", vec![("h", 2), ("o", 3), ("n", 3), ("t", 2), ("o", 3), ("u", 3)]),
+            ("ちぢむ", vec![("ch", 2), ("i", 3), ("j", 2), ("i", 3), ("m", 2), ("u", 3)]),
+            ("つづく", vec![("ts", 2), ("u", 3), ("z", 2), ("u", 3), ("k", 2), ("u", 3)]),
         ] {
-            let eval = score_ctc_logits_for_morae(id, word, &synthesize_ctc_logits(&seq), now_ts(), "test")?;
+            let eval = score_ctc_logits_for_morae(word, &synthesize_ctc_logits(&seq), "test")?;
             assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4, "{word}");
         }
         Ok(())
@@ -934,47 +856,14 @@ mod tests {
     #[test]
     fn mismatched_english_wrong_japanese_and_silence_fail_near_zero_percent() -> Result<()> {
         let english = synthesize_ctc_logits(&[("s", 2), ("a", 2), ("m", 2), ("s", 2), ("i", 2), ("N", 2), ("e", 2), ("r", 2), ("s", 2)]);
-        assert!(score_ctc_logits_for_morae(101, "にほんご", &english, now_ts(), "test")?.mora_accuracy_percent <= 1.0);
+        assert!(score_ctc_logits_for_morae("にほんご", &english, "test")?.mora_accuracy_percent <= 1.0);
 
         let wrong_jp = synthesize_ctc_logits(&[("a", 2), ("r", 2), ("i", 2), ("g", 2), ("a", 2), ("t", 2), ("o", 2), ("u", 2)]);
-        assert!(score_ctc_logits_for_morae(102, "にほんご", &wrong_jp, now_ts(), "test")?.mora_accuracy_percent <= 1.0);
+        assert!(score_ctc_logits_for_morae("にほんご", &wrong_jp, "test")?.mora_accuracy_percent <= 1.0);
 
         let silent = synthesize_ctc_logits(&[]);
-        assert!((score_ctc_logits_for_morae(103, "みず", &silent, now_ts(), "test")?.mora_accuracy_percent - 0.0).abs() < 1e-4);
+        assert!((score_ctc_logits_for_morae("みず", &silent, "test")?.mora_accuracy_percent - 0.0).abs() < 1e-4);
         Ok(())
-    }
-
-    #[test]
-    fn resolve_card_mora_target_uses_canonical_g2p_for_kanji_sentences_and_particles() {
-        let card = AnkiCard {
-            card_id: 1,
-            note_id: 10,
-            deck_name: "Core 2k".to_string(),
-            word: "靴".to_string(),
-            kana: "くつ".to_string(),
-            sentence: Some("昨日新しい靴を買いました。".to_string()),
-            sentence_kana: None,
-            word_audio: "kutsu.mp3".to_string(),
-            word_audio_sha256: None,
-            sentence_audio: Some("kutsu_ex.mp3".to_string()),
-            sentence_audio_sha256: None,
-            anki_queue: AnkiCard::LEARNED_QUEUE,
-            audio_issues: Vec::new(),
-            last_pitch_error_percent: None,
-        };
-        assert!(matches!(
-            resolve_card_mora_target(&card, PracticeTargetClip::Word),
-            MoraTargetResolution::Ready { kana, is_sentence: false, canonical: Some(_) } if kana == "くつ"
-        ));
-        assert!(matches!(
-            resolve_card_mora_target(&card, PracticeTargetClip::Sentence),
-            MoraTargetResolution::Ready { kana, is_sentence: true, canonical: Some(_) } if kana.contains("あたらしいくつおかいました")
-        ));
-        let no_sentence = AnkiCard { sentence: None, sentence_kana: None, ..card };
-        assert!(matches!(
-            resolve_card_mora_target(&no_sentence, PracticeTargetClip::Sentence),
-            MoraTargetResolution::DeriveFromReferenceAudio { .. }
-        ));
     }
 
     #[test]
@@ -997,13 +886,11 @@ mod tests {
         let derived = unmapped_scorer.derive_reference_mora_target(&audio)?.expect("derived");
         let units = derived.derived_mora_units.expect("units");
         let eval = unmapped_scorer.score_morae(&MoraScoreRequest {
-            card_id: 302,
             target_kana_sequence: units.iter().map(|u| u.label.as_str()).collect(),
             is_sentence: true,
             target_mora_units: Some(units),
             canonical_utterance: None,
             user_audio: audio,
-            recorded_at: now_ts(),
         })?;
         assert!((eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
         Ok(())
@@ -1024,13 +911,11 @@ mod tests {
             .map(|i| (TAU * 440.0 * i as f32 / sample_rate as f32).sin() * 0.25)
             .collect();
         let tone_eval = scorer.score_morae(&MoraScoreRequest {
-            card_id: 999,
             target_kana_sequence: "にほんご".to_string(),
             is_sentence: false,
             target_mora_units: None,
             canonical_utterance: None,
             user_audio: DecodedAudio { samples: tone_samples, sample_rate, channels: 1 },
-            recorded_at: now_ts(),
         })?;
         assert!(tone_eval.mora_accuracy_percent <= 1.0);
         Ok(())

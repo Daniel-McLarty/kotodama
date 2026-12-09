@@ -435,9 +435,10 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::models::{CtcLogitsMatrix, DecodedAudio, PitchExtractionConfig, PracticeMode};
+    use crate::models::{CtcLogitsMatrix, DecodedAudio, MoraAttempt, PitchExtractionConfig, PracticeMode};
     use crate::scoring::mora::{MoraScorer, PhonemeCtcBackend, PhonemeCtcMoraScorer};
-    use crate::scoring::pitch::{combine_practice_score, score_pitch};
+    use crate::scoring::pitch::score_pitch;
+    use crate::scoring::practice::combine_practice_score;
 
     struct TestMizuCtcBackend;
 
@@ -582,14 +583,18 @@ mod tests {
 
         let mora_eval =
             PhonemeCtcMoraScorer::new(TestMizuCtcBackend).score_morae(&crate::models::MoraScoreRequest {
-            card_id: card.card_id,
             target_kana_sequence: card.kana.clone(),
             is_sentence: false,
             target_mora_units: None,
             canonical_utterance: None,
             user_audio: user_audio.clone(),
-            recorded_at: now,
         })?;
+
+        let mora_attempts: Vec<MoraAttempt> = mora_eval
+            .attempts
+            .iter()
+            .map(|j| MoraAttempt::from_judgement(j, card.card_id, now))
+            .collect();
 
         let pitch = score_pitch(&ref_audio, &user_audio, &PitchExtractionConfig::default())?;
         let breakdown = combine_practice_score(
@@ -603,7 +608,7 @@ mod tests {
             &mut db,
             &card,
             &breakdown,
-            &mora_eval.attempts,
+            &mora_attempts,
             &thresholds,
             None,
             Some(pitch.dtw_distance),

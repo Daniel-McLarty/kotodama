@@ -3,11 +3,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
 
 use super::kana::{is_ga_row, is_non_speech_symbol, phonemes_to_kana};
-use super::{MoraPlan, TargetPhonemeUnit, normalize_mora_attempt};
-use crate::models::{CtcLogitsMatrix, DecodedAudio, MoraAttempt, MoraEvaluation, MoraTimeSpan};
+use super::{MoraPlan, TargetPhonemeUnit, normalize_mora_judgement};
+use crate::models::{CtcLogitsMatrix, DecodedAudio, MoraEvaluation, MoraJudgement, MoraTimeSpan};
 
 const NEG_INF_LP: f32 = -60.0;
 const MIN_MORA_LLR: f32 = -0.5;
@@ -115,12 +114,10 @@ pub(super) fn validate_ctc_matrix(matrix: &CtcLogitsMatrix) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_ctc_logits_with_plan(
-    card_id: i64,
     matrix: &CtcLogitsMatrix,
     token_index: &HashMap<&str, usize>,
     units: &[TargetPhonemeUnit],
     mora_plans: &[MoraPlan],
-    recorded_at: DateTime<Utc>,
     scorer_name: &str,
     timing: Option<(f32, f32)>,
     raw_audio: Option<&DecodedAudio>,
@@ -135,14 +132,10 @@ pub(super) fn score_ctc_logits_with_plan(
         let attempts = mora_plans
             .iter()
             .map(|plan| {
-                normalize_mora_attempt(MoraAttempt {
-                    event_id: None,
-                    device_id: None,
-                    card_id,
+                normalize_mora_judgement(MoraJudgement {
                     expected_kana: plan.kana.clone(),
                     heard_kana: None,
                     confidence: 0.0,
-                    recorded_at,
                 })
             })
             .collect();
@@ -307,14 +300,10 @@ pub(super) fn score_ctc_logits_with_plan(
             (inferred, conf)
         };
 
-        let attempt = normalize_mora_attempt(MoraAttempt {
-            event_id: None,
-            device_id: None,
-            card_id,
+        let attempt = normalize_mora_judgement(MoraJudgement {
             expected_kana: plan.kana.clone(),
             heard_kana,
             confidence,
-            recorded_at,
         });
         if attempt.is_correct() {
             correct_count = correct_count.saturating_add(1);

@@ -14,15 +14,17 @@ use crate::audio::playback;
 use kotodama_core::audio::dsp;
 use kotodama_core::models::{
     AnkiCard, CombinedScoreBreakdown, DailyGoal, DecodedAudio, DeckAudioReport, DeckConfig,
-    FsrsCardState, FsrsRating, MicLevelSnapshot, MoraTargetResolution, PhonemeModelStatus,
-    PitchExtractionConfig, PracticeEvaluationResult, PracticeMode, PracticeShortcutAction,
-    PracticeTargetClip, ReferenceContourPreview, ReferenceMoraAlignment, ScoreThresholds,
-    VadConfig,
+    FsrsCardState, FsrsRating, MicLevelSnapshot, MoraAttempt, MoraTargetResolution,
+    PhonemeModelStatus, PitchExtractionConfig, PracticeEvaluationResult, PracticeMode,
+    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview, ReferenceMoraAlignment,
+    ScoreThresholds, VadConfig,
 };
+use kotodama_core::scoring::card_targets;
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
-use kotodama_core::scoring::mora::{self, MoraScorer, PhonemeCtcMoraScorer};
+use kotodama_core::scoring::mora::{MoraScorer, PhonemeCtcMoraScorer};
 use kotodama_core::scoring::pitch;
+use kotodama_core::scoring::practice as scoring_practice;
 use kotodama_core::storage::db::KotodamaDb;
 use crate::ui::handlers::resolve_media_dir_for_source;
 use crate::ui::messages::{Message, PreparedPracticeDeck};
@@ -870,7 +872,14 @@ impl KotodamaApp {
                     eval.breakdown.clone(),
                     eval.mora_evaluation
                         .as_ref()
-                        .map(|m| m.attempts.clone())
+                        .map(|m| {
+                            m.attempts
+                                .iter()
+                                .map(|j| {
+                                    MoraAttempt::from_judgement(j, card.card_id, eval.evaluated_at)
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default(),
                     eval.pitch_analysis.as_ref().map(|p| p.dtw_distance),
                     eval.duration_ms,
@@ -1051,7 +1060,7 @@ pub(crate) fn evaluate_practice_take(
         },
     };
 
-    let resolution = mora::resolve_card_mora_target(input.card, input.target_clip);
+    let resolution = card_targets::resolve_card_mora_target(input.card, input.target_clip);
     let mut ref_alignment = match (&resolution, input.mora_scorer, reference.as_ref()) {
         (MoraTargetResolution::Ready { kana, is_sentence, canonical }, Some(scorer), Some(ref_buf)) => {
             let spans = if let Some(c) = canonical.as_ref() {
@@ -1114,13 +1123,11 @@ pub(crate) fn evaluate_practice_take(
             match &resolution {
                 MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
                     Some(scorer.score_morae(&kotodama_core::models::MoraScoreRequest {
-                        card_id: input.card.card_id,
                         target_kana_sequence: kana.clone(),
                         is_sentence: *is_sentence,
                         target_mora_units: None,
                         canonical_utterance: canonical.clone(),
                         user_audio: input.scored_audio.clone(),
-                        recorded_at: now,
                     })?)
                 }
                 MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
@@ -1139,13 +1146,11 @@ pub(crate) fn evaluate_practice_take(
                     let target_kana_sequence: String =
                         derived_units.iter().map(|u| u.label.as_str()).collect();
                     Some(scorer.score_morae(&kotodama_core::models::MoraScoreRequest {
-                        card_id: input.card.card_id,
                         target_kana_sequence,
                         is_sentence: true,
                         target_mora_units: Some(derived_units.clone()),
                         canonical_utterance: None,
                         user_audio: input.scored_audio.clone(),
-                        recorded_at: now,
                     })?)
                 }
             }
@@ -1210,7 +1215,7 @@ pub(crate) fn evaluate_practice_take(
         PracticeMode::MoraPurity => None,
     };
 
-    let breakdown = pitch::combine_practice_score(
+    let breakdown = scoring_practice::combine_practice_score(
         input.mode,
         mora_evaluation
             .as_ref()

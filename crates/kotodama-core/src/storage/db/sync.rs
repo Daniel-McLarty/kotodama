@@ -1274,7 +1274,7 @@ mod tests {
         AnkiCard, CombinedScoreBreakdown, DailyGoal, FieldMapping, FsrsRating, PracticeMode,
         ScoreThresholds,
     };
-    use crate::scoring::pitch::combine_practice_score;
+    use crate::scoring::practice::combine_practice_score;
 
     fn build_lww_field_mapping_record(
         deck_name: &str,

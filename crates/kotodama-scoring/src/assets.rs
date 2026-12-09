@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::models::{
     CtcLogitsMatrix, PhonemeModelDownloadProgress, PhonemeModelSpec, PhonemeModelStatus,
 };
-use crate::scoring::mora::PhonemeCtcBackend;
+use crate::mora::PhonemeCtcBackend;
 
 const DEFAULT_PHONEME_MODEL_ID: &str = "air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX";
 const DEFAULT_PHONEME_MODEL_BASE_URL: &str =

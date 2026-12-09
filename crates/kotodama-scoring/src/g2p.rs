@@ -6,9 +6,9 @@ use anyhow::{Context, Result, bail};
 use jpreprocess::kind::JPreprocessDictionaryKind;
 use jpreprocess::{DefaultTokenizer, JPreprocess, SystemDictionaryConfig};
 
-use crate::anki::reader::{clean_anki_field_text, extract_kana_reading_from_anki_text};
-use crate::models::{AnkiCard, CanonicalMora, CanonicalUtterance, PitchLevel, PracticeTargetClip};
-use crate::scoring::mora::{normalize_to_hiragana, phonemes_to_kana, segment_kana_into_morae};
+use crate::models::{CanonicalMora, CanonicalUtterance, PitchLevel};
+use crate::mora::phonemes_to_kana;
+use crate::text::clean_anki_field_text;
 
 static JPREPROCESS_INSTANCE: OnceLock<std::result::Result<JPreprocess<DefaultTokenizer>, String>> =
     OnceLock::new();
@@ -167,57 +167,6 @@ pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
     })
 }
 
-/// Resolves the canonical `jpreprocess` G2P and pitch-accent target for `card` under `clip`.
-pub fn resolve_canonical_card_target(
-    card: &AnkiCard,
-    clip: PracticeTargetClip,
-) -> Result<Option<CanonicalUtterance>> {
-    let explicit_word_kana = extract_kana_reading_from_anki_text(&card.kana);
-
-    match clip {
-        PracticeTargetClip::Word => {
-            let clean_word = clean_anki_field_text(&card.word);
-            if !clean_word.trim().is_empty()
-                && let Ok(word_utterance) = analyze_japanese_text(&clean_word)
-                && (explicit_word_kana.trim().is_empty()
-                    || readings_compatible(&word_utterance.canonical_kana, &explicit_word_kana))
-            {
-                return Ok(Some(word_utterance));
-            }
-            if !explicit_word_kana.trim().is_empty()
-                && let Ok(kana_utterance) = analyze_japanese_text(&explicit_word_kana)
-            {
-                return Ok(Some(kana_utterance));
-            }
-            if !clean_word.trim().is_empty() {
-                return analyze_japanese_text(&clean_word).map(Some);
-            }
-            Ok(None)
-        }
-        PracticeTargetClip::Sentence => {
-            if let Some(sentence) = card
-                .sentence
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Ok(sentence_utterance) = analyze_japanese_text(sentence)
-            {
-                return Ok(Some(sentence_utterance));
-            }
-            if let Some(sentence_kana) = card
-                .sentence_kana
-                .as_deref()
-                .map(extract_kana_reading_from_anki_text)
-                .filter(|s| !s.trim().is_empty())
-                && let Ok(kana_utterance) = analyze_japanese_text(&sentence_kana)
-            {
-                return Ok(Some(kana_utterance));
-            }
-            Ok(None)
-        }
-    }
-}
-
 fn tokyo_pitch_level(accent_type: u8, mora_pos_in_phrase: u8) -> PitchLevel {
     match accent_type {
         0 => {
@@ -330,87 +279,9 @@ fn phonemes_group_to_kana(phonemes: &[String]) -> String {
     phonemes.concat()
 }
 
-fn readings_compatible(g2p_kana: &str, card_kana: &str) -> bool {
-    let left = expand_reading_for_comparison(g2p_kana);
-    let right = expand_reading_for_comparison(card_kana);
-    !left.is_empty() && left == right
-}
-
-fn expand_reading_for_comparison(raw: &str) -> String {
-    let morae = segment_kana_into_morae(&normalize_to_hiragana(raw));
-    let mut out = String::new();
-    let mut last_vowel: Option<&'static str> = None;
-    for mora in morae {
-        if mora == "ー" {
-            if let Some(v) = last_vowel {
-                out.push_str(v);
-            }
-            continue;
-        }
-        let normalized = match mora.as_str() {
-            "を" => "お",
-            "ぢ" => "じ",
-            "づ" => "ず",
-            "ぢゃ" => "じゃ",
-            "ぢゅ" => "じゅ",
-            "ぢょ" => "じょ",
-            other => other,
-        };
-        if out.ends_with('お') && normalized == "う" {
-            out.push('お');
-            last_vowel = Some("お");
-            continue;
-        }
-        if out.ends_with('え') && normalized == "い" {
-            out.push('え');
-            last_vowel = Some("え");
-            continue;
-        }
-        last_vowel = mora_trailing_vowel(normalized);
-        out.push_str(normalized);
-    }
-    out
-}
-
-fn mora_trailing_vowel(mora: &str) -> Option<&'static str> {
-    let last_char = mora.chars().last()?;
-    match last_char {
-        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま'
-        | 'や' | 'ゃ' | 'ら' | 'わ' | 'ぁ' => Some("あ"),
-        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み'
-        | 'り' | 'ぃ' => Some("い"),
-        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む'
-        | 'ゆ' | 'ゅ' | 'る' | 'ゔ' | 'ぅ' => Some("う"),
-        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め'
-        | 'れ' | 'ぇ' => Some("え"),
-        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も'
-        | 'よ' | 'ょ' | 'ろ' | 'を' | 'ぉ' => Some("お"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_card(word: &str, kana: &str, sentence: Option<&str>) -> AnkiCard {
-        AnkiCard {
-            card_id: 1,
-            note_id: 10,
-            deck_name: "Core 2k".to_string(),
-            word: word.to_string(),
-            kana: kana.to_string(),
-            sentence: sentence.map(str::to_string),
-            sentence_kana: None,
-            word_audio: "word.mp3".to_string(),
-            word_audio_sha256: None,
-            sentence_audio: sentence.map(|_| "sent.mp3".to_string()),
-            sentence_audio_sha256: None,
-            anki_queue: AnkiCard::LEARNED_QUEUE,
-            audio_issues: Vec::new(),
-            last_pitch_error_percent: None,
-        }
-    }
 
     #[test]
     fn g2p_analyzes_kanji_sentence_particles_and_phrases() -> Result<()> {
@@ -482,25 +353,6 @@ mod tests {
         let kitte = analyze_japanese_text("切手")?;
         assert_eq!(kitte.canonical_kana, "きって");
         assert!(kitte.morae.iter().any(|m| m.is_geminate && m.kana == "っ"));
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_canonical_card_target_handles_word_kana_fallback_and_kanji_sentence() -> Result<()> {
-        // Divergent reading on card: falls back to explicit card.kana rather than wrong kanji default.
-        let card_custom_reading = sample_card("明日", "みょうにち", None);
-        let resolved_word =
-            resolve_canonical_card_target(&card_custom_reading, PracticeTargetClip::Word)?
-                .expect("word canonical target should resolve");
-        assert_eq!(resolved_word.canonical_kana, "みょおにち");
-        assert!(resolved_word.morae[1].is_long_vowel_continuation);
-
-        // Unannotated kanji sentence resolves directly without requiring furigana.
-        let sentence_card = sample_card("靴", "くつ", Some("昨日新しい靴を買いました。"));
-        let resolved_sentence =
-            resolve_canonical_card_target(&sentence_card, PracticeTargetClip::Sentence)?
-                .expect("sentence canonical target should resolve");
-        assert!(resolved_sentence.canonical_kana.contains("あたらしいくつ"));
         Ok(())
     }
 }

@@ -17,15 +17,14 @@ use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer
 
 use kotodama_core::models::{
     AccentDropDiagnosis, AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
-    MoraAttempt, MoraChipTone, MoraPitchAnalysis, MoraTargetResolution, NavTab, PhonemeModelStatus,
-    PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
-    PracticeMicViewState, PracticeMode, PracticeSessionSummary, PracticeShortcutAction,
-    PracticeTargetClip, RecordedTake, ReferenceContourPreview, ResolvedTheme,
-    ShadowingCountdownState,
+    MoraChipTone, MoraJudgement, MoraPitchAnalysis, MoraTargetResolution, NavTab,
+    PhonemeModelStatus, PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus,
+    PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeSessionSummary,
+    PracticeShortcutAction, PracticeTargetClip, RecordedTake, ReferenceContourPreview,
+    ResolvedTheme, ShadowingCountdownState,
 };
-use kotodama_core::scoring::mora::{
-    mora_equivalence_rule, resolve_card_mora_target, segment_kana_into_morae,
-};
+use kotodama_core::scoring::card_targets::resolve_card_mora_target;
+use kotodama_core::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
 use crate::ui::theme::{self, ThemeTokens};
 use crate::ui::{Message, MicMeterProgram};
 
@@ -1449,7 +1448,7 @@ fn render_mora_panel<'a>(
 fn resolve_display_morae_and_note(
     card: &AnkiCard,
     clip: PracticeTargetClip,
-    attempts: Option<&[MoraAttempt]>,
+    attempts: Option<&[MoraJudgement]>,
 ) -> (Vec<String>, &'static str, Option<&'static str>, bool) {
     match resolve_card_mora_target(card, clip) {
         MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
@@ -1516,7 +1515,7 @@ fn maybe_push_heard_phonemes<'a>(
 
 fn render_mora_chips_row<'a>(
     morae: &[String],
-    attempts: Option<&[MoraAttempt]>,
+    attempts: Option<&[MoraJudgement]>,
     selected_idx: Option<usize>,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {

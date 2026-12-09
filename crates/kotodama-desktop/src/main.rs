@@ -69,14 +69,16 @@ mod integration_tests {
     use kotodama_core::audio::dsp;
     use kotodama_core::models::{
         AnkiCard, AudioQualityIssue, CtcLogitsMatrix, DailyGoal, DecodedAudio, DeckConfig,
-        DeckSource, FsrsRating, MoraScoreRequest, MoraTargetResolution, NavTab,
+        DeckSource, FsrsRating, MoraAttempt, MoraScoreRequest, MoraTargetResolution, NavTab,
         PhonemeModelStatus, PitchExtractionConfig, PracticeMode, PracticeTargetClip,
         ScoreThresholds, VadConfig,
     };
+    use kotodama_core::scoring::card_targets;
     use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
     use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle};
     use kotodama_core::scoring::mora::{self, MoraScorer, PhonemeCtcBackend, PhonemeCtcMoraScorer};
     use kotodama_core::scoring::pitch;
+    use kotodama_core::scoring::practice;
     use kotodama_core::storage::{db::KotodamaDb, export};
     use crate::ui::KotodamaApp;
 
@@ -361,11 +363,11 @@ mod integration_tests {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing card 5001"))?;
         assert!(matches!(
-            mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Word),
+            card_targets::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Word),
             MoraTargetResolution::Ready { kana, is_sentence: false, canonical: Some(_) } if kana == "みず"
         ));
         assert!(matches!(
-            mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence),
+            card_targets::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence),
             MoraTargetResolution::Ready { kana, is_sentence: true, canonical: Some(_) } if kana == "みずおのむ"
         ));
 
@@ -388,48 +390,55 @@ mod integration_tests {
             .ok_or_else(|| anyhow::anyhow!("ambiguous timestamp"))?;
 
         let word_mora = scorer.score_morae(&MoraScoreRequest {
-            card_id: mizu_card.card_id,
             target_kana_sequence: mizu_card.kana.clone(),
             is_sentence: false,
             target_mora_units: None,
             canonical_utterance: None,
             user_audio: user_word,
-            recorded_at: day1_ts,
         })?;
         assert_eq!(word_mora.attempts.len(), 2);
 
         let (sent_kana, sent_is_sentence, sent_canonical) =
-            match mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
+            match card_targets::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
                 MoraTargetResolution::Ready { kana, is_sentence, canonical } => (kana, is_sentence, canonical),
                 MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
                     anyhow::bail!("expected ready sentence kana")
                 }
             };
         let sent_mora = scorer.score_morae(&MoraScoreRequest {
-            card_id: mizu_card.card_id,
             target_kana_sequence: sent_kana,
             is_sentence: sent_is_sentence,
             target_mora_units: None,
             canonical_utterance: sent_canonical,
             user_audio: user_sentence,
-            recorded_at: day1_ts,
         })?;
         assert_eq!(sent_mora.attempts.len(), 5);
         assert!(sent_mora.mora_accuracy_percent > 90.0);
 
         let thresholds = ScoreThresholds::default();
-        let word_breakdown = pitch::combine_practice_score(
+        let word_breakdown = practice::combine_practice_score(
             PracticeMode::CombinedShadowing,
             Some(word_mora.mora_accuracy_percent),
             Some(word_pitch.pitch_error_percent),
             &thresholds,
         )?;
-        let sent_breakdown = pitch::combine_practice_score(
+        let sent_breakdown = practice::combine_practice_score(
             PracticeMode::CombinedShadowing,
             Some(sent_mora.mora_accuracy_percent),
             Some(sent_pitch.pitch_error_percent),
             &thresholds,
         )?;
+
+        let word_attempts: Vec<MoraAttempt> = word_mora
+            .attempts
+            .iter()
+            .map(|j| MoraAttempt::from_judgement(j, mizu_card.card_id, day1_ts))
+            .collect();
+        let sent_attempts: Vec<MoraAttempt> = sent_mora
+            .attempts
+            .iter()
+            .map(|j| MoraAttempt::from_judgement(j, mizu_card.card_id, day1_ts))
+            .collect();
 
         let scheduler = FsrsScheduler::default_scheduler()?;
         {
@@ -438,7 +447,7 @@ mod integration_tests {
                 &mut db,
                 &mizu_card,
                 &word_breakdown,
-                &word_mora.attempts,
+                &word_attempts,
                 &thresholds,
                 Some(word_breakdown.recommended_rating),
                 Some(word_pitch.dtw_distance),
@@ -454,7 +463,7 @@ mod integration_tests {
                 &mut db,
                 &mizu_card,
                 &sent_breakdown,
-                &sent_mora.attempts,
+                &sent_attempts,
                 &thresholds,
                 Some(FsrsRating::Good),
                 Some(sent_pitch.dtw_distance),
@@ -640,10 +649,8 @@ mod integration_tests {
             CtcLogitsMatrix::new(1, 2, vec![1.0, 2.0], vec!["PAD".to_string(), "a".to_string()], 0)?;
         assert!(
             mora::score_ctc_logits_for_morae(
-                99,
                 "あいう",
                 &tiny_matrix,
-                Utc::now(),
                 "stub",
             )
             .is_err()
@@ -782,7 +789,7 @@ mod integration_tests {
             workspace.exclude_card("Core 2k", 5002, Some("橋 (はし)".to_string()));
             db_a.save_deck_workspace_metadata(&workspace)?;
 
-            let b0: CombinedScoreBreakdown = pitch::combine_practice_score(
+            let b0: CombinedScoreBreakdown = practice::combine_practice_score(
                 PracticeMode::CombinedShadowing,
                 Some(88.0),
                 Some(10.0),
@@ -895,7 +902,7 @@ mod integration_tests {
         // Offline concurrent reviews on both Desktop (Device A) and Companion (Device B).
         {
             let mut db_a = KotodamaDb::open(&db_a_path)?;
-            let b1 = pitch::combine_practice_score(
+            let b1 = practice::combine_practice_score(
                 PracticeMode::MoraPurity,
                 Some(95.0),
                 None,
@@ -917,7 +924,7 @@ mod integration_tests {
             )?;
         }
         {
-            let b2 = pitch::combine_practice_score(
+            let b2 = practice::combine_practice_score(
                 PracticeMode::CombinedShadowing,
                 Some(50.0),
                 Some(22.0),

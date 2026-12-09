@@ -14,7 +14,7 @@ use crate::models::{
     MoraScoreRequest, PitchExtractionConfig, PitchLevel, PracticeTargetClip,
     ReferenceVerificationRecord,
 };
-use crate::scoring::g2p;
+use crate::scoring::card_targets;
 use crate::scoring::mora::MoraScorer;
 use crate::scoring::pitch;
 use crate::storage::db::KotodamaDb;
@@ -32,7 +32,6 @@ const MIN_VERIFIABLE_AUDIO_DURATION_MS: u64 = 200;
 /// Runs canonical G2P reading and Viterbi `H`/`L` pitch verification against a single reference audio clip.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_reference_audio_clip(
-    card_id: i64,
     clip: PracticeTargetClip,
     canonical: &CanonicalUtterance,
     decoded: &DecodedAudio,
@@ -42,13 +41,11 @@ pub fn verify_reference_audio_clip(
     recorded_at: DateTime<Utc>,
 ) -> Result<ReferenceVerificationRecord> {
     let mora_eval = scorer.score_morae(&MoraScoreRequest {
-        card_id,
         target_kana_sequence: canonical.canonical_kana.clone(),
         is_sentence: canonical.accent_phrase_count > 1,
         target_mora_units: None,
         canonical_utterance: Some(canonical.clone()),
         user_audio: decoded.clone(),
-        recorded_at,
     })?;
 
     let mut issues = Vec::new();
@@ -215,7 +212,7 @@ fn verify_card_clip(
         PracticeTargetClip::Sentence => (card.sentence_audio.as_deref()?, card.sentence_audio_sha256.clone()),
     };
     let path = resolve_media_path(media_dir, filename).filter(|p| p.is_file())?;
-    let canonical = g2p::resolve_canonical_card_target(card, clip).ok().flatten()?;
+    let canonical = card_targets::resolve_canonical_card_target(card, clip).ok().flatten()?;
     let sha256 = match stored_sha.filter(|s| !s.is_empty()) {
         Some(sha) => sha,
         None => {
@@ -240,7 +237,7 @@ fn verify_card_clip(
     }
     let decoded = decode_audio_file(&path).ok().filter(|d| d.duration_ms() >= MIN_VERIFIABLE_AUDIO_DURATION_MS)?;
     let verified = verify_reference_audio_clip(
-        card.card_id, clip, &canonical, &decoded, &sha256, scorer, pitch_config, now,
+        clip, &canonical, &decoded, &sha256, scorer, pitch_config, now,
     ).ok()?;
     if let Some(conn) = db {
         let _ = conn.upsert_reference_verification(&verified);
@@ -277,6 +274,7 @@ mod tests {
 
     use super::*;
     use crate::models::CtcLogitsMatrix;
+    use crate::scoring::g2p;
     use crate::scoring::mora::{PhonemeCtcBackend, PhonemeCtcMoraScorer};
 
     const VOCAB: [&str; 24] = [
@@ -392,7 +390,6 @@ mod tests {
                 calls: Arc::new(AtomicUsize::new(0)),
             });
             verify_reference_audio_clip(
-                1,
                 PracticeTargetClip::Word,
                 &canonical,
                 &synth_contour_audio(freqs, 250),
