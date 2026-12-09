@@ -576,6 +576,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         };
 
         let ref_audio = sine_audio(180.0, 500);
@@ -654,6 +655,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         };
         let breakdown = combine_practice_score(
             PracticeMode::MoraPurity,
@@ -704,6 +706,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         };
         let breakdown = combine_practice_score(
             PracticeMode::MoraPurity,

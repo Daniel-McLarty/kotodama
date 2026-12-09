@@ -497,6 +497,77 @@ impl CtcLogitsMatrix {
     }
 }
 
+/// Structural phonetic challenge present in a Japanese word or sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PronunciationHazard {
+    /// Geminate consonant (`っ` / *sokuon* stop closure).
+    Sokuon,
+    /// Long vowel continuation (`ー`, `おう`, `えい`, or doubled vowel).
+    LongVowel,
+    /// Multi-mora pitch contour with at least 3 voiced morae.
+    MultiMoraPitch,
+    /// Tricky mora (`ふ`, `つ`/`す`/`ず`, `ら`-row, devoiced `い`/`う`, or assimilated `ん`).
+    TrickyMora,
+    /// Deck-internal minimal pair (same reading with differing pitch accent, or length contrast).
+    MinimalPair,
+}
+
+impl PronunciationHazard {
+    /// Human-readable label for UI filters and summaries.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sokuon => "Doubled Consonant (っ)",
+            Self::LongVowel => "Long Vowel",
+            Self::MultiMoraPitch => "Multi-Mora Pitch",
+            Self::TrickyMora => "Tricky Mora",
+            Self::MinimalPair => "Minimal Pair",
+        }
+    }
+
+    /// Short badge label displayed on active practice cards.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Sokuon => "っ Sokuon",
+            Self::LongVowel => "ー Long Vowel",
+            Self::MultiMoraPitch => "Pitch 3+",
+            Self::TrickyMora => "Tricky Mora",
+            Self::MinimalPair => "Minimal Pair",
+        }
+    }
+}
+
+/// Deterministic phonetic hazard summary and curriculum difficulty score for an utterance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PhoneticProfile {
+    /// Distinct phonetic hazards detected in the utterance.
+    #[serde(default)]
+    pub hazards: Vec<PronunciationHazard>,
+    /// Total canonical mora count.
+    #[serde(default)]
+    pub base_mora_count: usize,
+    /// Number of voiced (non-devoiced, non-geminate) morae.
+    #[serde(default)]
+    pub voiced_mora_count: usize,
+    /// Deterministic curriculum difficulty score (lower = introduced earlier).
+    #[serde(default)]
+    pub difficulty_score: u16,
+    /// Whether this item participates in a deck-internal minimal pair contrast.
+    #[serde(default)]
+    pub is_minimal_pair: bool,
+}
+
+impl PhoneticProfile {
+    /// Returns `true` when `hazard` is present in this profile.
+    pub fn has_hazard(&self, hazard: PronunciationHazard) -> bool {
+        self.hazards.contains(&hazard)
+    }
+
+    /// Returns `true` when this is a short (`<= 2` mora) baseline word with no phoneme/pitch hazards.
+    pub fn is_basic_short_word(&self) -> bool {
+        self.base_mora_count <= 2 && self.hazards.is_empty() && !self.is_minimal_pair
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

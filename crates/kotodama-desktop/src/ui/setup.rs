@@ -1761,6 +1761,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: state.preview_audio_issues.clone(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         }];
 
         let _ = view(&state, &workspace, &cards, ResolvedTheme::Light);

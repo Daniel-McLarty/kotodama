@@ -818,6 +818,60 @@ impl KotodamaDb {
         Ok(ordered)
     }
 
+    /// Lists due and unseen card IDs ordered by due timestamp and progressive difficulty for unseen cards.
+    pub fn list_due_card_ids_curriculum(
+        &self,
+        cards: &[AnkiCard],
+        candidate_card_ids: &[i64],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<i64>> {
+        let states_by_id: HashMap<i64, FsrsCardState> = self
+            .list_fsrs_states()?
+            .into_iter()
+            .map(|state| (state.card_id, state))
+            .collect();
+        let difficulty_by_id: HashMap<i64, u16> = cards
+            .iter()
+            .map(|c| {
+                (
+                    c.card_id,
+                    c.phonetic_profile
+                        .as_ref()
+                        .map_or(u16::MAX, |p| p.difficulty_score),
+                )
+            })
+            .collect();
+
+        let mut seen = HashSet::with_capacity(candidate_card_ids.len());
+        let mut due_cards: Vec<(DateTime<Utc>, i64)> = Vec::new();
+        let mut unseen_cards: Vec<(u16, i64)> = Vec::new();
+
+        for &card_id in candidate_card_ids {
+            if !seen.insert(card_id) {
+                continue;
+            }
+            match states_by_id.get(&card_id) {
+                Some(state) => {
+                    if state.is_due(now) {
+                        due_cards.push((state.due_at, card_id));
+                    }
+                }
+                None => unseen_cards.push((
+                    difficulty_by_id.get(&card_id).copied().unwrap_or(u16::MAX),
+                    card_id,
+                )),
+            }
+        }
+
+        due_cards.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        unseen_cards.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        let mut ordered = Vec::with_capacity(due_cards.len() + unseen_cards.len());
+        ordered.extend(due_cards.into_iter().map(|(_, card_id)| card_id));
+        ordered.extend(unseen_cards.into_iter().map(|(_, card_id)| card_id));
+        Ok(ordered)
+    }
+
     /// Lists review logs ordered chronologically from newest to oldest, optionally capped by `limit`.
     pub fn list_review_logs(&self, limit: Option<usize>) -> Result<Vec<ReviewLogEntry>> {
         let sql = "SELECT id, event_id, device_id, card_id, deck_name, word, kana, practice_mode,
@@ -1898,6 +1952,7 @@ fn load_imported_cards_conn(
             anki_queue,
             audio_issues,
             last_pitch_error_percent: latest_pitch.get(&card_id).copied(),
+            phonetic_profile: None,
         });
     }
 
@@ -2414,6 +2469,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         }
     }
 

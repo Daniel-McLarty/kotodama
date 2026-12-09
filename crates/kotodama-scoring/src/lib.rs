@@ -56,6 +56,8 @@ pub mod assets;
 pub mod dsp;
 /// Pure-Rust canonical Japanese G2P and dictionary pitch extraction backed by `jpreprocess`.
 pub mod g2p;
+/// Deterministic phonetic hazard classification and curriculum difficulty scoring.
+pub mod hazards;
 /// Pure scoring, audio buffer, pitch-accent, and model-asset types.
 pub mod models;
 /// Mora clarity scoring, Japanese allophone/devoicing rules, and CTC-GOP evaluation.
@@ -169,6 +171,12 @@ impl<B: PhonemeCtcBackend> JapaneseScorer<B> {
         Self {
             mora_scorer: PhonemeCtcMoraScorer::new(backend),
         }
+    }
+
+    /// Classifies structural pronunciation hazards and difficulty for `text` without ONNX inference.
+    pub fn analyze_hazards(text: &str) -> Result<models::PhoneticProfile> {
+        let canonical = g2p::analyze_japanese_text(text)?;
+        Ok(hazards::analyze_utterance_hazards(&canonical))
     }
 
     /// Scores Japanese mora articulation clarity for mono `pcm` audio against `text`.

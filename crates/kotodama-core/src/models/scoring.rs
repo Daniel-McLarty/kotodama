@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use kotodama_scoring::models::{
-    CanonicalUtterance, MoraEvaluation, MoraJudgement, PitchAnalysis,
+pub use kotodama_scoring::models::{
+    CanonicalUtterance, MoraEvaluation, MoraJudgement, PhoneticProfile, PitchAnalysis,
+    PronunciationHazard,
 };
 use serde::{Deserialize, Serialize};
 

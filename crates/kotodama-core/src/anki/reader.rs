@@ -342,6 +342,7 @@ pub fn build_anki_card(note: &AnkiRawNote, mapping: &FieldMapping) -> AnkiCard {
         anki_queue: note.anki_queue,
         audio_issues: Vec::new(),
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     }
 }
 

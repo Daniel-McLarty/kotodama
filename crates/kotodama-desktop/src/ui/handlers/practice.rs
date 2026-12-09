@@ -485,6 +485,12 @@ impl KotodamaApp {
                     }
                 }
 
+                if cards.iter().any(|c| c.phonetic_profile.is_none()) {
+                    kotodama_core::scoring::card_targets::annotate_deck_phonetic_profiles(
+                        &mut cards,
+                    );
+                }
+
                 let active_ids: Vec<i64> = workspace
                     .filter_active_cards(&deck_name, &cards)
                     .into_iter()
@@ -504,7 +510,7 @@ impl KotodamaApp {
                     let ordered_ids = if extra_study {
                         active_ids
                     } else {
-                        db.list_due_card_ids(&active_ids, Utc::now())?
+                        db.list_due_card_ids_curriculum(&cards, &active_ids, Utc::now())?
                     };
                     let (first_fsrs, first_previews) = if let Some(&first_id) = ordered_ids.first() {
                         load_card_fsrs_context(&db_path, first_id)?

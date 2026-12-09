@@ -4,6 +4,9 @@
 
 use anyhow::Result;
 use kotodama_scoring::g2p::analyze_japanese_text;
+use kotodama_scoring::hazards::{
+    analyze_utterance_hazards, apply_minimal_pair_hazard, detect_minimal_pair_indices,
+};
 use kotodama_scoring::mora::{normalize_to_hiragana, segment_kana_into_morae};
 use kotodama_scoring::text::{
     clean_anki_field_text, extract_kana_reading_from_anki_text, split_dialogue_turns,
@@ -121,6 +124,27 @@ pub fn resolve_canonical_card_target_candidates(
     Ok(candidates)
 }
 
+/// Scans every card in `cards` with canonical G2P (< 10 ms per deck, zero ONNX inference)
+/// and populates `phonetic_profile` including deck-internal minimal pairs.
+pub fn annotate_deck_phonetic_profiles(cards: &mut [AnkiCard]) {
+    let utterances: Vec<Option<CanonicalUtterance>> = cards
+        .iter()
+        .map(|card| resolve_canonical_card_target(card, PracticeTargetClip::Word).ok().flatten())
+        .collect();
+    let utt_refs: Vec<Option<&CanonicalUtterance>> = utterances.iter().map(Option::as_ref).collect();
+    let minimal_flags = detect_minimal_pair_indices(&utt_refs);
+
+    for (idx, card) in cards.iter_mut().enumerate() {
+        if let Some(utt) = &utterances[idx] {
+            let mut profile = analyze_utterance_hazards(utt);
+            if minimal_flags[idx] {
+                apply_minimal_pair_hazard(&mut profile);
+            }
+            card.phonetic_profile = Some(profile);
+        }
+    }
+}
+
 /// Resolves the scorable Japanese kana sequence and canonical G2P target for `card` under `clip`.
 pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> MoraTargetResolution {
     let is_sentence = clip == PracticeTargetClip::Sentence;
@@ -232,6 +256,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         }
     }
 
@@ -306,5 +331,30 @@ mod tests {
             "speaker prefixes should not remain in candidates: {kanas:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn annotate_deck_phonetic_profiles_classifies_hazards_and_minimal_pairs() {
+        let mut cards = vec![
+            sample_card("バナナ", "ばなな", None),
+            sample_card("切手", "きって", None),
+            sample_card("橋", "はし", None),
+            sample_card("箸", "はし", None),
+        ];
+        cards[0].card_id = 1;
+        cards[1].card_id = 2;
+        cards[2].card_id = 3;
+        cards[3].card_id = 4;
+
+        annotate_deck_phonetic_profiles(&mut cards);
+        let banana = cards[0].phonetic_profile.as_ref().expect("banana profile");
+        let kitte = cards[1].phonetic_profile.as_ref().expect("kitte profile");
+        let bridge = cards[2].phonetic_profile.as_ref().expect("bridge profile");
+        let chopsticks = cards[3].phonetic_profile.as_ref().expect("chopsticks profile");
+
+        assert!(banana.difficulty_score < kitte.difficulty_score);
+        assert!(kitte.difficulty_score < bridge.difficulty_score);
+        assert!(bridge.is_minimal_pair);
+        assert!(chopsticks.is_minimal_pair);
     }
 }

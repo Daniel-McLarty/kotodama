@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use kotodama_scoring::models::ReferenceRealization;
+use kotodama_scoring::models::{PhoneticProfile, ReferenceRealization};
 use serde::{Deserialize, Serialize};
 
 /// Source location for reading graduated Anki cards and media files.
@@ -671,6 +671,9 @@ pub struct AnkiCard {
     pub audio_issues: Vec<AudioQualityIssue>,
     /// Most recent pitch accent error percentage recorded for this card.
     pub last_pitch_error_percent: Option<f32>,
+    /// Deterministic phonetic hazard profile and difficulty score.
+    #[serde(default)]
+    pub phonetic_profile: Option<PhoneticProfile>,
 }
 
 impl AnkiCard {
@@ -771,6 +774,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: vec![AudioQualityIssue::TooShort { duration_ms: 140 }],
             last_pitch_error_percent: Some(12.5),
+            phonetic_profile: None,
         };
         assert!(card.is_learned());
         assert!(card.has_audio_warnings());
@@ -963,6 +967,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         };
         let bad_card = AnkiCard {
             card_id: 2,
@@ -979,6 +984,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: vec![AudioQualityIssue::MissingFile],
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         };
         let cards = vec![clean_card.clone(), bad_card.clone()];
 

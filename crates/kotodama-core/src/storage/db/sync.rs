@@ -1312,6 +1312,7 @@ mod tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         }
     }
 

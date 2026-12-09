@@ -72,6 +72,7 @@ fn sample_practice_card(card_id: i64, word: &str, kana: &str) -> AnkiCard {
         anki_queue: AnkiCard::LEARNED_QUEUE,
         audio_issues: Vec::new(),
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     }
 }
 
@@ -300,6 +301,7 @@ fn deck_import_persists_workspace_and_surfaces_gigo_warning_toast() -> anyhow::R
         anki_queue: AnkiCard::LEARNED_QUEUE,
         audio_issues: vec![AudioQualityIssue::MissingFile],
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     };
     let report = DeckAudioReport {
         total_cards: 1,
@@ -382,6 +384,7 @@ fn card_exclusions_filter_practice_queue_and_persist_across_reloads() -> anyhow:
         anki_queue: AnkiCard::LEARNED_QUEUE,
         audio_issues: Vec::new(),
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     };
     let bad_card = AnkiCard {
         card_id: 11,
@@ -398,6 +401,7 @@ fn card_exclusions_filter_practice_queue_and_persist_across_reloads() -> anyhow:
         anki_queue: AnkiCard::LEARNED_QUEUE,
         audio_issues: vec![AudioQualityIssue::MissingFile],
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     };
     let report = DeckAudioReport {
         total_cards: 2,
@@ -1870,6 +1874,7 @@ fn canonical_auto_exclusion_survives_sync_outcome_and_restore_clears_reason() ->
             detail: "Dropped early".to_string(),
         }],
         last_pitch_error_percent: None,
+        phonetic_profile: None,
     };
 
     let audio_report = DeckAudioReport {

@@ -611,6 +611,7 @@ impl KotodamaApp {
                     total: 1,
                 });
                 let mut cards = reader::import_learned_cards(&source, &deck_name, &mapping)?;
+                kotodama_core::scoring::card_targets::annotate_deck_phonetic_profiles(&mut cards);
                 let mut config = DeckConfig {
                     deck_name,
                     source,
@@ -684,6 +685,7 @@ impl KotodamaApp {
                     &active.deck_name,
                     &active.field_mapping,
                 )?;
+                kotodama_core::scoring::card_targets::annotate_deck_phonetic_profiles(&mut cards);
                 let discovered_media = active
                     .resolved_media_dir()
                     .filter(|dir| dir.is_dir())

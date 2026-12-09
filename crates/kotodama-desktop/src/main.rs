@@ -679,6 +679,7 @@ mod integration_tests {
             anki_queue: AnkiCard::LEARNED_QUEUE,
             audio_issues: Vec::new(),
             last_pitch_error_percent: None,
+            phonetic_profile: None,
         }];
         let audio_report = validator::validate_deck_cards(&mut cards, &media_dir);
         assert_eq!(audio_report.flagged_cards, 1);
@@ -798,6 +799,7 @@ mod integration_tests {
                 anki_queue: AnkiCard::LEARNED_QUEUE,
                 audio_issues: Vec::new(),
                 last_pitch_error_percent: None,
+                phonetic_profile: None,
             },
             AnkiCard {
                 card_id: 5002,
@@ -814,6 +816,7 @@ mod integration_tests {
                 anki_queue: AnkiCard::LEARNED_QUEUE,
                 audio_issues: Vec::new(),
                 last_pitch_error_percent: None,
+                phonetic_profile: None,
             },
             AnkiCard {
                 card_id: 5003,
@@ -830,6 +833,7 @@ mod integration_tests {
                 anki_queue: AnkiCard::LEARNED_QUEUE,
                 audio_issues: Vec::new(),
                 last_pitch_error_percent: None,
+                phonetic_profile: None,
             },
         ];
         let audio_report: DeckAudioReport = validator::validate_deck_cards(&mut cards, &media_dir);
