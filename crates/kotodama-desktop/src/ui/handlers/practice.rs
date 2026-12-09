@@ -1080,17 +1080,19 @@ fn decode_reference_with_contour_and_verify(
             if let (Some(rec), Some(conn)) = (record.as_ref(), db.as_mut())
                 && !rec.passed
             {
-                let reason = rec
-                    .issues
-                    .iter()
-                    .map(|issue| issue.summary())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                let _ = conn.apply_canonical_auto_exclusions(
-                    &card.deck_name,
-                    &[(card.card_id, card.display_label(), reason)],
-                    &HashSet::new(),
-                );
+                let excludable = verifier::filter_auto_excludable_issues(&card, clip, &rec.issues);
+                if !excludable.is_empty() {
+                    let reason = excludable
+                        .iter()
+                        .map(|issue| issue.summary())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let _ = conn.apply_canonical_auto_exclusions(
+                        &card.deck_name,
+                        &[(card.card_id, card.display_label(), reason)],
+                        &HashSet::new(),
+                    );
+                }
             }
             record
         }

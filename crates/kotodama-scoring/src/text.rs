@@ -28,6 +28,110 @@ pub fn extract_kana_reading_from_anki_text(raw: &str) -> String {
     without_parens.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Strips balanced halfwidth `(...)` and fullwidth `（...）` parenthetical annotations from `input`.
+pub fn strip_parenthetical_annotations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let Some((rel_open, open_ch)) = rest
+            .char_indices()
+            .find(|&(_, ch)| ch == '(' || ch == '（')
+        else {
+            out.push_str(rest);
+            break;
+        };
+
+        let open_idx = cursor + rel_open;
+        out.push_str(&input[cursor..open_idx]);
+        let close_ch = if open_ch == '（' { '）' } else { ')' };
+
+        let mut depth = 0_usize;
+        let mut close_end = None;
+        for (rel_idx, ch) in input[open_idx..].char_indices() {
+            if ch == open_ch {
+                depth += 1;
+            } else if ch == close_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_end = Some(open_idx + rel_idx + ch.len_utf8());
+                    break;
+                }
+            }
+        }
+
+        if let Some(end_idx) = close_end {
+            cursor = end_idx;
+        } else {
+            out.push_str(&input[open_idx..]);
+            break;
+        }
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Splits multi-turn dialogue prompts (`A: ... B: ...`, `Ａ：... Ｂ：...`) into individual turns with speaker prefixes removed.
+pub fn split_dialogue_turns(input: &str) -> Vec<String> {
+    let mut turns = Vec::new();
+    let mut turn_start = 0_usize;
+    let mut prev_char: Option<char> = None;
+
+    for (idx, ch) in input.char_indices() {
+        let is_speaker_prefix = is_dialogue_speaker_letter(ch)
+            && is_speaker_boundary(prev_char)
+            && input[idx + ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next == ':' || next == '：');
+
+        if is_speaker_prefix {
+            let segment = input[turn_start..idx].trim();
+            if !segment.is_empty() {
+                turns.push(segment.to_string());
+            }
+            let colon_ch = input[idx + ch.len_utf8()..].chars().next().unwrap_or(':');
+            turn_start = idx + ch.len_utf8() + colon_ch.len_utf8();
+        }
+        prev_char = Some(ch);
+    }
+
+    let tail = input[turn_start..].trim();
+    if !tail.is_empty() {
+        turns.push(tail.to_string());
+    }
+
+    turns
+}
+
+/// Strips dialogue speaker prefixes (`A:`, `B:`, `Ａ：`, `Ｂ：`) while preserving all spoken turn text.
+pub fn strip_speaker_prefixes(input: &str) -> String {
+    let turns = split_dialogue_turns(input);
+    if turns.is_empty() {
+        String::new()
+    } else {
+        turns.join(" ")
+    }
+}
+
+fn is_dialogue_speaker_letter(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ('Ａ'..='Ｚ').contains(&ch)
+}
+
+fn is_speaker_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '。' | '！' | '？' | '!' | '?' | '」' | '』' | '.' | ',' | '、' | '；' | ';'
+                )
+        }
+    }
+}
+
 fn strip_sound_tags(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -288,6 +392,39 @@ mod tests {
         assert_eq!(
             extract_kana_reading_from_anki_text("これは(テスト)です"),
             "これは(テスト)です"
+        );
+    }
+
+    #[test]
+    fn strip_parenthetical_annotations_removes_halfwidth_and_fullwidth_notes() {
+        assert_eq!(strip_parenthetical_annotations("何(なに・なん)"), "何");
+        assert_eq!(
+            strip_parenthetical_annotations("私（わたし）です"),
+            "私です"
+        );
+        assert_eq!(
+            strip_parenthetical_annotations("これは (e.g. note) テスト"),
+            "これは テスト"
+        );
+    }
+
+    #[test]
+    fn split_dialogue_turns_and_strip_speaker_prefixes_handle_ascii_and_fullwidth() {
+        assert_eq!(
+            split_dialogue_turns("A: お元気ですか。 B: はい、元気です。"),
+            vec!["お元気ですか。", "はい、元気です。"]
+        );
+        assert_eq!(
+            split_dialogue_turns("Ａ：これは何ですか？Ｂ：本です。"),
+            vec!["これは何ですか？", "本です。"]
+        );
+        assert_eq!(
+            strip_speaker_prefixes("A: お元気ですか。 B: はい、元気です。"),
+            "お元気ですか。 はい、元気です。"
+        );
+        assert_eq!(
+            split_dialogue_turns("10:30 に会う"),
+            vec!["10:30 に会う"]
         );
     }
 }

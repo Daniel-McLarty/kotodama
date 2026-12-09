@@ -8,7 +8,9 @@ use jpreprocess::{DefaultTokenizer, JPreprocess, SystemDictionaryConfig};
 
 use crate::models::{CanonicalMora, CanonicalUtterance, PitchLevel};
 use crate::mora::phonemes_to_kana;
-use crate::text::clean_anki_field_text;
+use crate::text::{
+    clean_anki_field_text, strip_parenthetical_annotations, strip_speaker_prefixes,
+};
 
 static JPREPROCESS_INSTANCE: OnceLock<std::result::Result<JPreprocess<DefaultTokenizer>, String>> =
     OnceLock::new();
@@ -31,7 +33,9 @@ fn shared_jpreprocess() -> Result<&'static JPreprocess<DefaultTokenizer>> {
 pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
     let without_furigana = strip_ruby_annotations(text);
     let cleaned = clean_anki_field_text(&without_furigana);
-    let trimmed = cleaned.trim();
+    let without_parens = strip_parenthetical_annotations(&cleaned);
+    let without_speakers = strip_speaker_prefixes(&without_parens);
+    let trimmed = without_speakers.trim();
     if trimmed.is_empty() {
         bail!("Cannot run Japanese G2P on empty text");
     }
@@ -353,6 +357,23 @@ mod tests {
         let kitte = analyze_japanese_text("切手")?;
         assert_eq!(kitte.canonical_kana, "きって");
         assert!(kitte.morae.iter().any(|m| m.is_geminate && m.kana == "っ"));
+        Ok(())
+    }
+
+    #[test]
+    fn g2p_strips_speaker_prefixes_and_parenthetical_annotations() -> Result<()> {
+        let dialogue = analyze_japanese_text("A: お元気ですか。 B: はい、元気です。")?;
+        assert!(!dialogue.canonical_kana.contains("えい"));
+        assert!(!dialogue.canonical_kana.contains("びい"));
+        assert_eq!(
+            dialogue.canonical_kana,
+            "おげんきですかはいげんきです"
+        );
+
+        let fullwidth = analyze_japanese_text("Ａ：何(なに・なん)ですか？Ｂ：本（ほん）です。")?;
+        assert!(!fullwidth.canonical_kana.contains("えい"));
+        assert!(!fullwidth.canonical_kana.contains("びい"));
+        assert_eq!(fullwidth.canonical_kana, "なにですかほんです");
         Ok(())
     }
 }

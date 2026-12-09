@@ -5,7 +5,10 @@
 use anyhow::Result;
 use kotodama_scoring::g2p::analyze_japanese_text;
 use kotodama_scoring::mora::{normalize_to_hiragana, segment_kana_into_morae};
-use kotodama_scoring::text::{clean_anki_field_text, extract_kana_reading_from_anki_text};
+use kotodama_scoring::text::{
+    clean_anki_field_text, extract_kana_reading_from_anki_text, split_dialogue_turns,
+    strip_parenthetical_annotations,
+};
 
 use crate::models::{AnkiCard, CanonicalUtterance, MoraTargetResolution, PracticeTargetClip};
 
@@ -58,6 +61,56 @@ pub fn resolve_canonical_card_target(
             Ok(None)
         }
     }
+}
+
+/// Resolves the primary canonical target plus any individual dialogue-turn targets for `card` under `clip`.
+pub fn resolve_canonical_card_target_candidates(
+    card: &AnkiCard,
+    clip: PracticeTargetClip,
+) -> Result<Vec<CanonicalUtterance>> {
+    let mut candidates = Vec::new();
+    let mut seen_keys = Vec::new();
+
+    if let Some(primary) = resolve_canonical_card_target(card, clip)? {
+        seen_keys.push(primary.canonical_target_key());
+        candidates.push(primary);
+    }
+
+    if clip == PracticeTargetClip::Sentence {
+        let raw_sentence = card
+            .sentence
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(clean_anki_field_text)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                card.sentence_kana
+                    .as_deref()
+                    .map(extract_kana_reading_from_anki_text)
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+        if let Some(sentence_text) = raw_sentence {
+            let without_parens = strip_parenthetical_annotations(&sentence_text);
+            let turns = split_dialogue_turns(&without_parens);
+            if turns.len() > 1 {
+                for turn in turns {
+                    if let Ok(turn_utt) = analyze_japanese_text(&turn)
+                        && !turn_utt.morae.is_empty()
+                    {
+                        let key = turn_utt.canonical_target_key();
+                        if !seen_keys.contains(&key) {
+                            seen_keys.push(key);
+                            candidates.push(turn_utt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(candidates)
 }
 
 /// Resolves the scorable Japanese kana sequence and canonical G2P target for `card` under `clip`.

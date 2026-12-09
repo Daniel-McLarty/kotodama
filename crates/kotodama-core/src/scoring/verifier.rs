@@ -251,7 +251,7 @@ pub fn verify_deck_reference_audio_with_progress(
                 None,
             ) && !record.passed
             {
-                card_issues.extend(record.issues);
+                card_issues.extend(filter_auto_excludable_issues(card, clip, &record.issues));
             }
         }
         if !card_issues.is_empty() {
@@ -284,6 +284,41 @@ pub fn verify_deck_reference_audio_with_progress(
     failures
 }
 
+/// Filters `issues` to those eligible for automated card exclusion, skipping pitch-mismatch
+/// auto-exclusion when `card` under `clip` has fewer than 3 voiced morae.
+pub fn filter_auto_excludable_issues(
+    card: &AnkiCard,
+    clip: PracticeTargetClip,
+    issues: &[AudioQualityIssue],
+) -> Vec<AudioQualityIssue> {
+    let canonical_voiced_morae = card_targets::resolve_canonical_card_target(card, clip)
+        .ok()
+        .flatten()
+        .map_or(0, |c| {
+            c.morae.iter().filter(|m| !m.is_devoiced_canonical).count()
+        });
+
+    issues
+        .iter()
+        .filter(|issue| {
+            if let AudioQualityIssue::CanonicalPitchMismatch {
+                observed_pattern, ..
+            } = issue
+            {
+                let observed_voiced_morae =
+                    observed_pattern.chars().filter(|&c| c == 'H' || c == 'L').count();
+                if canonical_voiced_morae < 3
+                    || (observed_voiced_morae > 0 && observed_voiced_morae < 3)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_card_clip_inner(
     card: &mut AnkiCard,
@@ -305,9 +340,8 @@ fn verify_card_clip_inner(
         ),
     };
     let path = resolve_media_path(media_dir, filename).filter(|p| p.is_file())?;
-    let canonical = card_targets::resolve_canonical_card_target(card, clip)
-        .ok()
-        .flatten()?;
+    let candidates = card_targets::resolve_canonical_card_target_candidates(card, clip).ok()?;
+    let primary = candidates.first()?;
     let sha256 = match stored_sha.filter(|s| !s.is_empty()) {
         Some(sha) => sha,
         None => {
@@ -319,7 +353,7 @@ fn verify_card_clip_inner(
             computed
         }
     };
-    let target_key = canonical.canonical_target_key();
+    let target_key = primary.canonical_target_key();
     let cache_key = (sha256.clone(), target_key.clone());
     if let Some(cached) = mem_cache.get(&cache_key) {
         report.cached_verifications = report.cached_verifications.saturating_add(1);
@@ -343,15 +377,48 @@ fn verify_card_clip_inner(
             &owned_decoded
         }
     };
-    let verified =
-        verify_reference_audio_clip(clip, &canonical, decoded, &sha256, scorer, pitch_config, now)
-            .ok()?;
+    let mut best: Option<ReferenceVerificationRecord> = None;
+    for candidate in &candidates {
+        if let Ok(record) =
+            verify_reference_audio_clip(clip, candidate, decoded, &sha256, scorer, pitch_config, now)
+        {
+            best = Some(match best {
+                Some(current) => pick_better_verification_record(current, record),
+                None => record,
+            });
+        }
+    }
+    let mut verified = best?;
+    verified.canonical_target_key = target_key;
     if let Some(conn) = db {
         let _ = conn.upsert_reference_verification(&verified);
     }
     mem_cache.insert(cache_key, verified.clone());
     report.verified_clips = report.verified_clips.saturating_add(1);
     Some(verified)
+}
+
+fn pick_better_verification_record(
+    current: ReferenceVerificationRecord,
+    candidate: ReferenceVerificationRecord,
+) -> ReferenceVerificationRecord {
+    let candidate_better = match (current.passed, candidate.passed) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => {
+            let cur_acc = current.mora_accuracy_percent.unwrap_or(0.0);
+            let cand_acc = candidate.mora_accuracy_percent.unwrap_or(0.0);
+            match cand_acc.total_cmp(&cur_acc) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    (candidate.pitch_matched == Some(true) && current.pitch_matched != Some(true))
+                        || candidate.issues.len() < current.issues.len()
+                }
+            }
+        }
+    };
+    if candidate_better { candidate } else { current }
 }
 
 #[cfg(test)]
@@ -636,13 +703,13 @@ mod tests {
             Utc::now().timestamp_nanos_opt().unwrap_or(1)
         ));
         fs::create_dir_all(&dir)?;
-        let wav_path = dir.join("ame.wav");
-        write_wav(&wav_path, &synth_contour_audio(&[140.0, 220.0], 250));
+        let wav_path = dir.join("atama.wav");
+        write_wav(&wav_path, &synth_contour_audio(&[140.0, 220.0, 220.0], 200));
 
         let db = KotodamaDb::open_in_memory()?;
         let calls = Arc::new(AtomicUsize::new(0));
         let scorer = PhonemeCtcMoraScorer::new(CountingBackend {
-            matrix: make_logits(&[("a", 5), ("m", 3), ("e", 5)]),
+            matrix: make_logits(&[("a", 5), ("t", 3), ("a", 5), ("m", 3), ("a", 5)]),
             calls: calls.clone(),
         });
         let run_sync = |cards: &mut [AnkiCard]| {
@@ -655,18 +722,18 @@ mod tests {
             (r, failures)
         };
 
-        let mut cards = vec![test_card(42, "飴", "あめ", "ame.wav")];
+        let mut cards = vec![test_card(42, "頭", "あたま", "atama.wav")];
         let (r1, f1) = run_sync(&mut cards);
         assert!(f1.is_empty() && r1.verified_clips == 1 && r1.cached_verifications == 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let mut cards2 = vec![test_card(42, "飴", "あめ", "ame.wav")];
+        let mut cards2 = vec![test_card(42, "頭", "あたま", "atama.wav")];
         let (r2, f2) = run_sync(&mut cards2);
         assert!(f2.is_empty() && r2.verified_clips == 0 && r2.cached_verifications == 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        write_wav(&wav_path, &synth_contour_audio(&[220.0, 140.0], 250));
-        let mut cards3 = vec![test_card(42, "飴", "あめ", "ame.wav")];
+        write_wav(&wav_path, &synth_contour_audio(&[220.0, 140.0, 140.0], 200));
+        let mut cards3 = vec![test_card(42, "頭", "あたま", "atama.wav")];
         let (r3, f3) = run_sync(&mut cards3);
         assert_eq!(
             (
@@ -678,6 +745,101 @@ mod tests {
             (1, 1, 1, 1)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_deck_matches_multi_turn_dialogue_against_single_turn_b_audio() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "kotodama-verifier-dialogue-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        fs::create_dir_all(&dir)?;
+        let wav_path = dir.join("turn_b.wav");
+        write_wav(
+            &wav_path,
+            &synth_contour_audio(&[200.0, 160.0, 200.0, 150.0, 150.0], 200),
+        );
+
+        let mut card = test_card(77, "元気", "げんき", "word.wav");
+        card.sentence = Some("A: お元気ですか。 B: はい、元気。".to_string());
+        card.sentence_audio = Some("turn_b.wav".to_string());
+
+        let scorer = PhonemeCtcMoraScorer::new(CountingBackend {
+            matrix: make_logits(&[
+                ("h", 3),
+                ("a", 4),
+                ("i", 4),
+                ("g", 3),
+                ("e", 4),
+                ("N", 4),
+                ("k", 3),
+                ("i", 4),
+            ]),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let mut cards = vec![card];
+        let mut report = DeckAudioReport {
+            total_cards: 1,
+            total_clips_checked: 1,
+            ..DeckAudioReport::default()
+        };
+        let failures = verify_deck_reference_audio(&mut cards, &dir, &scorer, None, &mut report);
+        assert!(failures.is_empty(), "Unexpected failures: {failures:?}");
+        assert!(cards[0].audio_issues.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_deck_skips_pitch_mismatch_auto_exclusion_for_under_three_voiced_morae() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "kotodama-verifier-short-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(3)
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // 1. Devoiced 2-mora word ("好き": す is devoiced -> 1 voiced mora) with inverted/silent pitch.
+        let suki_wav = dir.join("suki.wav");
+        write_wav(&suki_wav, &synth_contour_audio(&[0.0, 0.0], 250));
+        let mut suki_card = test_card(81, "好き", "すき", "suki.wav");
+        let suki_scorer = PhonemeCtcMoraScorer::new(CountingBackend {
+            matrix: make_logits(&[("s", 3), ("u", 4), ("k", 3), ("i", 4)]),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let mut cards = vec![suki_card.clone()];
+        let mut report = DeckAudioReport::default();
+        let failures =
+            verify_deck_reference_audio(&mut cards, &dir, &suki_scorer, None, &mut report);
+        assert!(failures.is_empty(), "Short devoiced word should not auto-exclude: {failures:?}");
+        assert_eq!(report.canonical_pitch_mismatches, 0);
+
+        // 2. Isolated 2-mora word ("そこ": 2 voiced morae < 3) with inverted pitch.
+        let soko_wav = dir.join("soko.wav");
+        write_wav(&soko_wav, &synth_contour_audio(&[220.0, 140.0], 250));
+        suki_card.card_id = 82;
+        suki_card.word = "そこ".to_string();
+        suki_card.kana = "そこ".to_string();
+        suki_card.word_audio = "soko.wav".to_string();
+        let soko_scorer = PhonemeCtcMoraScorer::new(CountingBackend {
+            matrix: make_logits(&[("s", 3), ("o", 4), ("k", 3), ("o", 4)]),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut soko_cards = vec![suki_card];
+        let mut soko_report = DeckAudioReport::default();
+        let soko_failures =
+            verify_deck_reference_audio(&mut soko_cards, &dir, &soko_scorer, None, &mut soko_report);
+        assert!(
+            soko_failures.is_empty(),
+            "2-mora word should not auto-exclude for pitch mismatch: {soko_failures:?}"
+        );
+        assert_eq!(soko_report.canonical_pitch_mismatches, 0);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-09
+
+### Fixed
+- **Kaishi Dialogue Turn & Parenthetical Sanitization (`kotodama-scoring`, `kotodama-core`):** Stripped speaker prefixes (`A:`, `B:`, `Ａ：`, `Ｂ：`) and balanced parenthetical annotations (`(なに・なん)`, `（...）`) before `jpreprocess` G2P so speaker letters are not read as `えい`/`びい`, and evaluated multi-turn `A: ... B: ...` sentence reference audio against both the full text and each individual turn (taking the best match).
+- **Short-Utterance YIN & Pitch Auto-Exclusion Guard (`kotodama-scoring`, `kotodama-core`, `kotodama-desktop`):** Tuned short-utterance YIN voicing thresholds (`yin_threshold: 0.18`, `min_voiced_rms: 0.005`, full-frame RMS check) and skipped automated pitch-mismatch auto-exclusion for utterances with `< 3` voiced morae (1–2 mora isolated words or words with devoiced vowels such as `すき`, `そこ`, `いつ`).
+- **Wayland Titlebar Icon & Desktop Integration (`kotodama-desktop`):** Configured `PlatformSpecific { application_id: String::from("kotodama"), ..Default::default() }` in `iced::window::Settings` and auto-installed `kotodama.desktop` and `kotodama.png` into `$XDG_DATA_HOME/applications/` and `$XDG_DATA_HOME/icons/hicolor/128x128/apps/` when missing system-wide.
+
 ## [1.3.2] - 2026-12-09
 
 ### Added

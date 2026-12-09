@@ -5,11 +5,15 @@ mod audio;
 mod sync;
 mod ui;
 
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ui::KotodamaApp;
 
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/128x128.png");
+#[cfg(target_os = "linux")]
+const DESKTOP_ENTRY_BYTES: &[u8] = include_bytes!("../../../assets/kotodama.desktop");
 
 /// Loads Kotodama's embedded PNG icon for the desktop application window.
 fn load_window_icon() -> Option<iced::window::Icon> {
@@ -27,13 +31,88 @@ fn build_window_settings() -> iced::window::Settings {
 
     #[cfg(target_os = "linux")]
     {
-        settings.platform_specific.application_id = "kotodama".to_string();
+        settings.platform_specific = iced::window::settings::PlatformSpecific {
+            application_id: String::from("kotodama"),
+            ..Default::default()
+        };
     }
 
     settings
 }
 
+#[cfg(target_os = "linux")]
+fn resolve_xdg_data_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share"))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_system_data_dirs() -> Vec<PathBuf> {
+    match std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        Some(raw) => std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect(),
+        None => vec![
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ],
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_desktop_integration_if_missing(
+    data_home: &Path,
+    system_dirs: &[PathBuf],
+) -> std::io::Result<()> {
+    let has_system_desktop = system_dirs
+        .iter()
+        .any(|dir| dir.join("applications/kotodama.desktop").is_file());
+    let user_desktop = data_home.join("applications/kotodama.desktop");
+    if !has_system_desktop && !user_desktop.is_file() {
+        if let Some(parent) = user_desktop.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&user_desktop, DESKTOP_ENTRY_BYTES)?;
+    }
+
+    let system_icon_rel_paths = [
+        "icons/hicolor/128x128/apps/kotodama.png",
+        "icons/hicolor/256x256/apps/kotodama.png",
+        "icons/hicolor/512x512/apps/kotodama.png",
+        "icons/hicolor/scalable/apps/kotodama.svg",
+    ];
+    let has_system_icon = system_dirs.iter().any(|dir| {
+        system_icon_rel_paths
+            .iter()
+            .any(|rel| dir.join(rel).is_file())
+    });
+    let user_icon = data_home.join("icons/hicolor/128x128/apps/kotodama.png");
+    if !has_system_icon && !user_icon.is_file() {
+        if let Some(parent) = user_icon.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&user_icon, WINDOW_ICON_PNG)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_integration() {
+    if let Some(data_home) = resolve_xdg_data_home() {
+        let system_dirs = resolve_system_data_dirs();
+        let _ = install_desktop_integration_if_missing(&data_home, &system_dirs);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    ensure_linux_desktop_integration();
+
     let result = iced::application(KotodamaApp::boot, KotodamaApp::update, KotodamaApp::view)
         .title(KotodamaApp::title)
         .theme(KotodamaApp::theme)
@@ -1018,6 +1097,48 @@ mod integration_tests {
         assert!(client.fetch_manifest().is_err());
 
         server.stop();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_integration_installs_missing_files_and_respects_system_dirs() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let data_home = tmp.path().join("data_home");
+        let system_dir = tmp.path().join("system_share");
+        fs::create_dir_all(&system_dir)?;
+
+        super::install_desktop_integration_if_missing(
+            &data_home,
+            std::slice::from_ref(&system_dir),
+        )?;
+        assert!(data_home.join("applications/kotodama.desktop").is_file());
+        assert!(
+            data_home
+                .join("icons/hicolor/128x128/apps/kotodama.png")
+                .is_file()
+        );
+
+        let data_home_with_system = tmp.path().join("data_home_2");
+        fs::create_dir_all(system_dir.join("applications"))?;
+        fs::create_dir_all(system_dir.join("icons/hicolor/128x128/apps"))?;
+        fs::write(system_dir.join("applications/kotodama.desktop"), b"sys")?;
+        fs::write(
+            system_dir.join("icons/hicolor/128x128/apps/kotodama.png"),
+            b"sys",
+        )?;
+
+        super::install_desktop_integration_if_missing(
+            &data_home_with_system,
+            std::slice::from_ref(&system_dir),
+        )?;
+        assert!(!data_home_with_system.join("applications/kotodama.desktop").exists());
+        assert!(
+            !data_home_with_system
+                .join("icons/hicolor/128x128/apps/kotodama.png")
+                .exists()
+        );
+
         Ok(())
     }
 }

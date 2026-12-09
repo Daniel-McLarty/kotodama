@@ -222,7 +222,7 @@ pub fn extract_f0_contour(
     let mut start = 0_usize;
     while start + frame_len <= mono.len() {
         let frame = &mono[start..start + frame_len];
-        let (rms, _) = compute_rms_and_peak(&frame[..half_frame]);
+        let (rms, _) = compute_rms_and_peak(frame);
         if rms < config.min_voiced_rms {
             raw_f0.push(None);
             start += hop;
