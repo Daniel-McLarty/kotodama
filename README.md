@@ -133,7 +133,8 @@ Open **Settings → Microphone & VAD Calibration** before your first speaking se
 ## Building from Source
 
 Kotodama is structured as a Cargo workspace:
-- `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia/Opus audio decoding, DSP/WSOLA, phoneme/pitch scoring, FSRS scheduling, sync-safe SQLite storage, and pure-Rust LAN sync protocol/client.
+- `crates/kotodama-scoring`: Standalone pure-Rust Japanese pronunciation, G2P (`jpreprocess` + NAIST-JDIC), $F_0$ DTW/Viterbi pitch-accent, and HuBERT phoneme CTC (`ort`) scoring library (`crates.io` ready, zero SQLite/Anki/UI dependencies). See [crates/kotodama-scoring/README.md](crates/kotodama-scoring/README.md) for library usage.
+- `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia/Opus audio decoding, FSRS scheduling, sync-safe SQLite storage, and pure-Rust LAN sync protocol/client (re-exporting `kotodama-scoring`).
 - `crates/kotodama-desktop`: Native Iced desktop app, `cpal`/`rodio` audio capture and playback, and embedded `axum`/`mdns-sd` Local WiFi Sync host.
 
 ### Prerequisites
@@ -159,8 +160,15 @@ cargo build --release --locked -p kotodama-desktop
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo deny check licenses
 ```
 
-## License
+## Credits & Licensing
 
-Kotodama is licensed under the **Mozilla Public License 2.0 (MPL-2.0)**. See [LICENSE](LICENSE) for full details.
+Kotodama is licensed under the **Mozilla Public License 2.0 (MPL-2.0)**. See [LICENSE](LICENSE) for the full license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete generated SBOM and third-party license notices.
+
+Upstream projects and assets credited:
+- **Japanese HuBERT Phoneme CTC Model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`):** `Apache-2.0`, derived from `rinna/japanese-hubert-base` and the `prj-beatrice` ReazonSpeech fine-tune.
+- **Japanese G2P & Dictionary (`jpreprocess` / Open JTalk / NAIST-JDIC):** `BSD-3-Clause`.
+- **ONNX Runtime (`ort`):** `MIT` / `Apache-2.0`.
+- **GUI, Scheduling, Audio & Storage:** `iced`, `fsrs`, `cpal`, `rodio`, `symphonia`, `opus-decoder`, and bundled `SQLite` (`rusqlite`, Public Domain).

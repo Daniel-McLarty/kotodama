@@ -23,6 +23,13 @@ pub(super) fn render_modal_overlay<'a>(dialog: Element<'a, Message>) -> Element<
         .into()
 }
 
+pub(super) const ABOUT_ACKNOWLEDGEMENTS: [&str; 4] = [
+    "GUI & Scheduling: Iced, FSRS (fsrs-rs), and bundled SQLite (rusqlite, Public Domain).",
+    "Audio & Inference: CPAL, Rodio, Symphonia, Opus, and ONNX Runtime (ort, MIT).",
+    "Japanese G2P & Dictionary: jpreprocess, Open JTalk, and NAIST-JDIC (BSD-3-Clause).",
+    "Phoneme CTC Model: air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX (Apache-2.0; derived from rinna/japanese-hubert-base and prj-beatrice). See THIRD_PARTY_NOTICES.md for full transitive crate and asset notices.",
+];
+
 impl KotodamaApp {
     pub(super) fn render_setup_modal(
         &self,
@@ -216,23 +223,20 @@ impl KotodamaApp {
         .padding(16)
         .style(theme::card_style);
 
-        let credits_card = container(
-            column![
-                text("Open-Source Stack & Model Credits")
-                    .size(15)
-                    .color(colors.text_primary),
-                text("Built with Rust, Iced (GUI & Canvas), FSRS (spaced repetition), SQLite (rusqlite), CPAL + Rodio + Symphonia (audio), and ONNX Runtime (ort).")
-                    .size(13)
-                    .color(colors.text_muted),
-                text("Japanese phoneme CTC scoring uses air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX (Apache-2.0).")
-                    .size(12)
-                    .color(colors.text_muted),
-            ]
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(16)
-        .style(theme::card_style);
+        let mut credits_col = column![
+            text("Acknowledgements & Upstream Credits")
+                .size(15)
+                .color(colors.text_primary),
+        ]
+        .spacing(6);
+        for line in ABOUT_ACKNOWLEDGEMENTS {
+            credits_col = credits_col.push(text(line).size(12).color(colors.text_muted));
+        }
+
+        let credits_card = container(credits_col)
+            .width(Length::Fill)
+            .padding(16)
+            .style(theme::card_style);
 
         let body = scrollable(
             column![info_card, privacy_card, credits_card]

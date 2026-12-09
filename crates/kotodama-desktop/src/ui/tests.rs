@@ -1589,6 +1589,15 @@ fn about_modal_opens_copies_link_and_closes() {
         let _view_with_about = app.view();
     }
 
+    let joined_credits = crate::ui::modals::ABOUT_ACKNOWLEDGEMENTS.join("\n");
+    assert!(joined_credits.contains("Iced"));
+    assert!(joined_credits.contains("jpreprocess"));
+    assert!(joined_credits.contains("NAIST-JDIC"));
+    assert!(joined_credits.contains("ONNX Runtime"));
+    assert!(joined_credits.contains("rinna/japanese-hubert-base"));
+    assert!(joined_credits.contains("prj-beatrice"));
+    assert!(joined_credits.contains("THIRD_PARTY_NOTICES.md"));
+
     let _ = app.update(Message::CloseAboutModal);
     assert!(!app.show_about_modal);
     assert!(!app.about_link_copied);
