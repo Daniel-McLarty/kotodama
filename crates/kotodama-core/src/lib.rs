@@ -2,6 +2,8 @@
 
 //! UI-independent domain logic, Anki ingestion, audio DSP, scoring, and sync-safe storage for Kotodama.
 
+pub use kotodama_scoring;
+
 /// Safe Anki collection readers and audio quality pre-flight validators.
 pub mod anki;
 /// Pure-Rust audio decoding and digital signal processing (YIN, DTW, resampling, WSOLA).

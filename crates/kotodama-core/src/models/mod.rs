@@ -9,6 +9,7 @@ mod ui;
 
 pub use anki::*;
 pub use audio::*;
+pub use kotodama_scoring::models::*;
 pub use scoring::*;
 pub use storage::*;
 pub use sync::*;

@@ -2,5 +2,4 @@
 
 /// Audio file decoding powered by Symphonia.
 pub mod decode;
-/// Pure-Rust pitch extraction (`F0`), semitone normalization, DTW alignment, RMS, and WSOLA time-stretching.
-pub mod dsp;
+pub use kotodama_scoring::dsp;

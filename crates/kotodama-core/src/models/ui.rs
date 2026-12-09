@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use chrono::{DateTime, NaiveDate, Utc};
+use kotodama_scoring::models::PlaybackSpeed;
 use serde::{Deserialize, Serialize};
 
 use super::audio::{
-    DEFAULT_MIC_INPUT_GAIN, MicLevelSnapshot, PlaybackSpeed, default_mic_input_gain,
+    DEFAULT_MIC_INPUT_GAIN, MicLevelSnapshot, default_mic_input_gain,
     default_vad_rms_threshold,
 };
 use super::scoring::{FsrsRating, KanaStats, ScoreThresholds};

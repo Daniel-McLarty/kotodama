@@ -8,6 +8,7 @@ repository.workspace = true
 description = "UI-independent domain logic, Anki ingestion, audio DSP, Japanese phoneme/pitch scoring, and sync-safe SQLite storage for Kotodama."
 
 [dependencies]
+kotodama-scoring = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 csv = { workspace = true }

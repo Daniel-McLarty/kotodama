@@ -2833,6 +2833,7 @@ dependencies = [
  "dirs",
  "fsrs",
  "jpreprocess",
+ "kotodama-scoring",
  "opus-decoder",
  "ort",
  "rusqlite",
@@ -2864,6 +2865,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "winresource",
+]
+
+[[package]]
+name = "kotodama-scoring"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "jpreprocess",
+ "ort",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
