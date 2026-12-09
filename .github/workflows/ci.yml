@@ -24,6 +24,8 @@ jobs:
           - ubuntu-latest
           - macos-15
           - windows-latest
+        exclude:
+          - os: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

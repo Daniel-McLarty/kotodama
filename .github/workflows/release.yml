@@ -52,9 +52,6 @@ jobs:
       - name: Install cargo-packager and cargo-generate-rpm
         run: cargo binstall --no-confirm cargo-packager cargo-generate-rpm
 
-      - name: Build optimized release binary
-        run: cargo build --release --locked -p kotodama-desktop
-
       - name: Package .deb
         run: (cd crates/kotodama-desktop && cargo packager --release --formats deb)
 
@@ -103,6 +100,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Cache Arch Cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            .arch-cache/cargo/bin
+            .arch-cache/cargo/registry/index
+            .arch-cache/cargo/registry/cache
+            .arch-cache/cargo/git/db
+            .arch-cache/target
+          key: arch-pkg-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            arch-pkg-
+
       - name: Install Arch Linux build dependencies
         run: |
           pacman -Syu --noconfirm rust pkgconf alsa-lib libxkbcommon hicolor-icon-theme
@@ -112,14 +122,14 @@ jobs:
           VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
           id -u builder >/dev/null 2>&1 || useradd -m builder
           rm -rf /tmp/arch-build
-          mkdir -p /tmp/arch-build dist
-          tar --exclude=".git" --exclude="target" --exclude="dist" \
+          mkdir -p /tmp/arch-build dist .arch-cache/cargo .arch-cache/target
+          tar --exclude=".git" --exclude="target" --exclude="dist" --exclude=".arch-cache" \
             --transform="s,^\.,kotodama-${VERSION}," \
             -czf "/tmp/arch-build/kotodama-${VERSION}.tar.gz" .
           cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/" /tmp/arch-build/PKGBUILD
-          chown -R builder:builder /tmp/arch-build
-          su - builder -c "cd /tmp/arch-build && makepkg --noconfirm"
+          chown -R builder:builder /tmp/arch-build "${PWD}/.arch-cache"
+          su - builder -c "cd /tmp/arch-build && CARGO_HOME='${PWD}/.arch-cache/cargo' CARGO_TARGET_DIR='${PWD}/.arch-cache/target' makepkg --noconfirm"
           PKG_FILE="$(find /tmp/arch-build -maxdepth 1 -name '*.pkg.tar.zst' ! -name '*-debug-*' | head -n1)"
           test -n "${PKG_FILE}"
           tar -tf "${PKG_FILE}" | grep -E "^usr/bin/kotodama$"
@@ -144,6 +154,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Exclude Cargo and workspace from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
+          if ($env:CARGO_HOME) { Add-MpPreference -ExclusionPath "$env:CARGO_HOME" }
+          if ($env:RUNNER_TEMP) { Add-MpPreference -ExclusionPath "$env:RUNNER_TEMP" }
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -159,9 +176,6 @@ jobs:
 
       - name: Install cargo-packager
         run: cargo binstall --no-confirm cargo-packager
-
-      - name: Build optimized release binary
-        run: cargo build --release --locked -p kotodama-desktop --target x86_64-pc-windows-msvc
 
       - name: Package NSIS (.exe) and WiX (.msi) installers
         shell: pwsh
@@ -230,9 +244,6 @@ jobs:
 
       - name: Install cargo-packager
         run: cargo binstall --no-confirm cargo-packager
-
-      - name: Build optimized release binary
-        run: cargo build --release --locked -p kotodama-desktop --target ${{ matrix.target }}
 
       - name: Package macOS .dmg bundle
         run: (cd crates/kotodama-desktop && cargo packager --release --target ${{ matrix.target }} --formats dmg)
