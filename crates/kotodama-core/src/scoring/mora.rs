@@ -413,6 +413,7 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
         return MoraTargetResolution::Ready {
             kana: word_kana,
             is_sentence: false,
+            canonical: None,
         };
     }
 
@@ -422,6 +423,7 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
             return MoraTargetResolution::Ready {
                 kana: normalize_wo_to_o(&extracted),
                 is_sentence: true,
+                canonical: None,
             };
         }
     }
@@ -440,6 +442,7 @@ pub fn resolve_card_mora_target(card: &AnkiCard, clip: PracticeTargetClip) -> Mo
             return MoraTargetResolution::Ready {
                 kana: normalize_wo_to_o(&candidate),
                 is_sentence: true,
+                canonical: None,
             };
         }
         return MoraTargetResolution::DeriveFromReferenceAudio {
@@ -1281,7 +1284,7 @@ fn kana_to_openjtalk_phonemes(kana: &str) -> Option<&'static [&'static str]> {
     Some(slice)
 }
 
-fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
+pub(crate) fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
     match phonemes {
         ["a"] => Some("あ"),
         ["i"] | ["I"] => Some("い"),
@@ -2772,6 +2775,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: DecodedAudio {
                 samples: vec![0.1; 1600],
                 sample_rate: 16_000,
@@ -2818,6 +2822,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: DecodedAudio {
                 samples: samples_48k,
                 sample_rate: 48_000,
@@ -3022,6 +3027,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: DecodedAudio {
                 samples: tone_samples,
                 sample_rate,
@@ -3060,6 +3066,7 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "くつ".to_string(),
                 is_sentence: false,
+                canonical: None,
             }
         );
         assert_eq!(
@@ -3067,6 +3074,7 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "あたらしいくつおかった。".to_string(),
                 is_sentence: true,
+                canonical: None,
             }
         );
 
@@ -3080,6 +3088,7 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "あたらしいくつ".to_string(),
                 is_sentence: true,
+                canonical: None,
             }
         );
 
@@ -3093,6 +3102,7 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "これはくつです。".to_string(),
                 is_sentence: true,
+                canonical: None,
             }
         );
 
@@ -3198,6 +3208,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: audio,
             recorded_at: now_ts(),
         })?;
@@ -3229,6 +3240,7 @@ mod tests {
             MoraTargetResolution::Ready {
                 kana: "わたしはにほんへほんおかいにいく。".to_string(),
                 is_sentence: true,
+                canonical: None,
             }
         );
 
@@ -3299,6 +3311,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: Some(ref_align.observed_mora_phonemes),
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: ref_audio,
             recorded_at: now_ts(),
         })?;
@@ -3426,6 +3439,7 @@ mod tests {
             is_sentence: true,
             reference_mora_phonemes: Some(derived.observed_mora_phonemes),
             target_mora_units: Some(units.clone()),
+            canonical_utterance: None,
             user_audio: audio.clone(),
             recorded_at: now_ts(),
         })?;
@@ -3460,6 +3474,7 @@ mod tests {
             is_sentence: true,
             reference_mora_phonemes: Some(unmapped_derived.observed_mora_phonemes),
             target_mora_units: Some(unmapped_units.clone()),
+            canonical_utterance: None,
             user_audio: audio,
             recorded_at: now_ts(),
         })?;

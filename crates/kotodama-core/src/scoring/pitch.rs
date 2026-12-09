@@ -176,6 +176,9 @@ pub fn evaluate_mora_aligned_pitch(
             user_median_semitones: user_med_st,
             reference_transition: ref_transition,
             user_transition,
+            canonical_pitch: None,
+            reference_pitch: None,
+            user_pitch: None,
             transition_matched,
             note: None,
         });

@@ -20,6 +20,7 @@ csv = "1.4.0"
 dirs = "7.0.0"
 fsrs = "7.0.0"
 iced = { version = "0.14.0", features = ["canvas", "tokio", "image", "qr_code"] }
+jpreprocess = { version = "0.15", features = ["naist-jdic"] }
 ort = "=2.0.0-rc.15"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rodio = "0.23.0"

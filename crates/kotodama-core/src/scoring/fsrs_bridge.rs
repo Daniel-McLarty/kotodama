@@ -587,6 +587,7 @@ mod tests {
             is_sentence: false,
             reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: user_audio.clone(),
             recorded_at: now,
         })?;

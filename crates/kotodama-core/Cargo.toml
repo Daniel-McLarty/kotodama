@@ -13,6 +13,7 @@ chrono = { workspace = true }
 csv = { workspace = true }
 dirs = { workspace = true }
 fsrs = { workspace = true }
+jpreprocess = { workspace = true }
 ort = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

@@ -2,6 +2,8 @@
 
 /// Independent FSRS scheduling bridge mapping scores and overrides to local card intervals.
 pub mod fsrs_bridge;
+/// Pure-Rust canonical Japanese G2P and dictionary pitch extraction backed by `jpreprocess`.
+pub mod g2p;
 /// Local ONNX Japanese phoneme CTC model downloader, cache manager, and `ort` backend.
 pub mod model_manager;
 /// Mora clarity scoring, Japanese allophone/devoicing rules, and top-5 mistake aggregation.
