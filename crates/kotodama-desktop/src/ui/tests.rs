@@ -2133,3 +2133,27 @@ fn practice_evaluation_dual_target_accepts_reference_alternative_reading() -> an
     assert!(dual_target.breakdown.combined_score_percent >= 85.0);
     Ok(())
 }
+
+#[test]
+fn fsrs_optimizer_persists_and_resets_custom_weights() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let settings_path = dir.path().join("settings.json");
+    let deck_path = dir.path().join("deck_workspace.json");
+    let db_path = dir.path().join("kotodama.db");
+
+    let mut app = KotodamaApp::with_storage_paths(
+        settings_path.clone(),
+        deck_path.clone(),
+        db_path.clone(),
+    );
+    let sample_weights = vec![0.4; 21];
+    let _ = app.update(Message::FsrsParametersOptimized(Ok(sample_weights.clone())));
+    assert_eq!(app.settings.fsrs_custom_weights, Some(sample_weights.clone()));
+
+    let reloaded = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
+    assert_eq!(reloaded.settings.fsrs_custom_weights, Some(sample_weights));
+
+    let _ = app.update(Message::ResetFsrsParameters);
+    assert!(app.settings.fsrs_custom_weights.is_none());
+    Ok(())
+}

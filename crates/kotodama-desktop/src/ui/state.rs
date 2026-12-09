@@ -77,6 +77,9 @@ pub struct KotodamaApp {
     pub(super) phoneme_scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
     pub(super) is_loading_phoneme_session: bool,
     pub(super) last_export_status: Option<String>,
+    pub(super) total_review_count: usize,
+    pub(super) is_optimizing_fsrs: bool,
+    pub(super) last_fsrs_optimize_status: Option<String>,
     pub(super) lan_sync_handle: Option<Arc<LanSyncServerHandle>>,
     pub(super) lan_sync_status: LanSyncServerStatus,
     pub(super) is_starting_lan_sync: bool,
@@ -144,6 +147,9 @@ impl Default for KotodamaApp {
             phoneme_scorer: None,
             is_loading_phoneme_session: false,
             last_export_status: None,
+            total_review_count: 0,
+            is_optimizing_fsrs: false,
+            last_fsrs_optimize_status: None,
             lan_sync_handle: None,
             lan_sync_status: LanSyncServerStatus::Stopped,
             is_starting_lan_sync: false,
@@ -286,6 +292,7 @@ impl KotodamaApp {
                         }
                     }
 
+                    app.total_review_count = db.count_review_logs().unwrap_or(0);
                     match db.load_deck_workspace_metadata() {
                         Ok(mut workspace) => {
                             let has_sqlite_state = workspace.active_deck.is_some()

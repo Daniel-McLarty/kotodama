@@ -255,6 +255,7 @@ impl KotodamaApp {
                 match result {
                     Ok((outcome, streak, latest_pitch)) => {
                         self.sync_streak_state(streak);
+                        self.total_review_count = self.total_review_count.saturating_add(1);
                         if let Some(pitch_err) = latest_pitch
                             && let Some(card) = self.practice_state.current_card()
                         {
@@ -447,6 +448,7 @@ impl KotodamaApp {
         let db_path = self.resolve_db_path_opt();
         let include_basic_short = self.settings.include_basic_short_words;
         let focus = self.active_practice_focus;
+        let custom_weights = self.settings.fsrs_custom_weights.clone();
 
         self.practice_state.extra_study_mode = extra_study;
         self.practice_state.phase = PracticePhase::Loading {
@@ -548,7 +550,7 @@ impl KotodamaApp {
                         db.list_due_card_ids_curriculum(&cards, &active_ids, Utc::now())?
                     };
                     let (first_fsrs, first_previews) = if let Some(&first_id) = ordered_ids.first() {
-                        load_card_fsrs_context(&db_path, first_id)?
+                        load_card_fsrs_context(&db_path, first_id, custom_weights.as_deref())?
                     } else {
                         (None, [1, 1, 2, 4])
                     };
@@ -679,8 +681,9 @@ impl KotodamaApp {
             return decode_task;
         };
 
+        let custom_weights = self.settings.fsrs_custom_weights.clone();
         let fsrs_task = Task::perform(
-            run_blocking(move || load_card_fsrs_context(&db_path, card_id)),
+            run_blocking(move || load_card_fsrs_context(&db_path, card_id, custom_weights.as_deref())),
             move |result| Message::PracticeCardContextLoaded {
                 card_generation,
                 result,
@@ -987,11 +990,12 @@ impl KotodamaApp {
         };
 
         let local_streak_date = Local::now().date_naive();
+        let custom_weights = self.settings.fsrs_custom_weights.clone();
         self.practice_state.is_committing = true;
         Task::perform(
             run_blocking(move || {
                 let mut db = KotodamaDb::open(&db_path)?;
-                let scheduler = FsrsScheduler::default_scheduler()?;
+                let scheduler = FsrsScheduler::with_weights(0.90, custom_weights.as_deref())?;
                 let (_review_id, outcome, streak) = scheduler
                     .record_review_with_streak_minutes_on_date(
                         &mut db,
@@ -1151,10 +1155,11 @@ fn decode_reference_with_contour_and_verify(
 fn load_card_fsrs_context(
     db_path: &Path,
     card_id: i64,
+    custom_weights: Option<&[f32]>,
 ) -> anyhow::Result<(Option<FsrsCardState>, [u32; 4])> {
     let db = KotodamaDb::open(db_path)?;
     let existing = db.get_fsrs_state(card_id)?;
-    let scheduler = FsrsScheduler::default_scheduler()?;
+    let scheduler = FsrsScheduler::with_weights(0.90, custom_weights)?;
     let previews = scheduler.preview_next_intervals(existing.as_ref(), Utc::now())?;
     Ok((existing, previews))
 }

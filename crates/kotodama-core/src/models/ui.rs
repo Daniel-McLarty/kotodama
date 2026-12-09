@@ -162,6 +162,9 @@ pub struct AppSettings {
     /// Include basic 1-2 mora words (with no sentence audio or phonetic hazards) in the default queue.
     #[serde(default)]
     pub include_basic_short_words: bool,
+    /// Optional personalized FSRS weights computed from the user's local review history.
+    #[serde(default)]
+    pub fsrs_custom_weights: Option<Vec<f32>>,
 }
 
 impl Default for AppSettings {
@@ -182,6 +185,7 @@ impl Default for AppSettings {
             lan_sync_port: DEFAULT_LAN_SYNC_PORT,
             lan_sync_host_name: None,
             include_basic_short_words: false,
+            fsrs_custom_weights: None,
         }
     }
 }
@@ -560,6 +564,7 @@ mod tests {
             lan_sync_port: 49123,
             lan_sync_host_name: Some("Studio Desktop".to_string()),
             include_basic_short_words: true,
+            fsrs_custom_weights: None,
         };
         let encoded = serde_json::to_string(&settings)?;
         let decoded: AppSettings = serde_json::from_str(&encoded)?;

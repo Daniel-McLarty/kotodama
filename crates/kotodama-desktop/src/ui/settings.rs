@@ -225,6 +225,70 @@ impl KotodamaApp {
         .padding(20)
         .style(theme::card_style);
 
+        let min_reviews = kotodama_core::scoring::fsrs_bridge::MIN_REVIEWS_FOR_FSRS_OPTIMIZATION;
+        let review_count = self.total_review_count;
+        let can_optimize = review_count >= min_reviews && !self.is_optimizing_fsrs;
+        let has_custom_weights = self.settings.fsrs_custom_weights.is_some();
+        let weights_badge_label = if let Some(weights) = &self.settings.fsrs_custom_weights {
+            format!("Personalized ({} params)", weights.len())
+        } else {
+            "Default Weights".to_string()
+        };
+        let optimize_btn_label = if self.is_optimizing_fsrs {
+            "Optimizing...".to_string()
+        } else if review_count < min_reviews {
+            format!("Optimize FSRS Parameters ({review_count} / {min_reviews})")
+        } else {
+            "Optimize FSRS Parameters".to_string()
+        };
+        let mut optimize_btn = button(text(optimize_btn_label).size(13))
+            .padding([8, 14])
+            .style(theme::primary_button_style);
+        if can_optimize {
+            optimize_btn = optimize_btn.on_press(Message::OptimizeFsrsParameters);
+        }
+        let mut reset_weights_btn = button(text("Reset to Default Weights").size(13))
+            .padding([8, 14])
+            .style(theme::secondary_button_style);
+        if has_custom_weights && !self.is_optimizing_fsrs {
+            reset_weights_btn = reset_weights_btn.on_press(Message::ResetFsrsParameters);
+        }
+        let mut fsrs_optimizer_body = column![
+            row![
+                text("Optimize FSRS Parameters").size(18).color(colors.text_primary),
+                space().width(Length::Fill),
+                container(text(weights_badge_label).size(12).color(if has_custom_weights {
+                    colors.sage
+                } else {
+                    colors.text_muted
+                }))
+                .padding([4, 10])
+                .style(theme::badge_style(
+                    if has_custom_weights { colors.sage_soft } else { colors.card_muted },
+                    if has_custom_weights { colors.sage } else { colors.border },
+                )),
+            ]
+            .align_y(Alignment::Center),
+            text(format!(
+                "Train personalized FSRS memory parameters from your local review history ({review_count} / {min_reviews} reviews)."
+            ))
+            .size(14)
+            .color(colors.text_muted),
+            row![optimize_btn, reset_weights_btn]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+        if let Some(status) = &self.last_fsrs_optimize_status {
+            fsrs_optimizer_body = fsrs_optimizer_body.push(
+                text(status).size(13).color(colors.sage),
+            );
+        }
+        let fsrs_optimizer_card = container(fsrs_optimizer_body)
+            .width(Length::Fill)
+            .padding(20)
+            .style(theme::card_style);
+
         let exclusions_card = if let Some(deck_name) = self.active_or_selected_deck_name() {
             let entries = self
                 .deck_workspace
@@ -294,6 +358,7 @@ impl KotodamaApp {
             appearance_card,
             mic_calibration_card,
             ergonomics_card,
+            fsrs_optimizer_card,
             exclusions_card,
             fsrs_card,
             reset_progress_card,

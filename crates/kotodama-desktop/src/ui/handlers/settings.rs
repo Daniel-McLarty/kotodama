@@ -109,6 +109,55 @@ impl KotodamaApp {
                     );
                 }
             },
+            Message::OptimizeFsrsParameters => {
+                if self.is_optimizing_fsrs {
+                    return ControlFlow::Break(Task::none());
+                }
+                let db_path = match self.resolve_db_path() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.report_error("Database Unavailable", &err, None);
+                        return ControlFlow::Break(Task::none());
+                    }
+                };
+                self.is_optimizing_fsrs = true;
+                self.last_fsrs_optimize_status = Some("Optimizing FSRS parameters...".to_string());
+                return ControlFlow::Break(Task::perform(
+                    run_blocking(move || {
+                        let db = KotodamaDb::open(&db_path)?;
+                        let reviews = db.list_review_logs(None)?;
+                        kotodama_core::scoring::fsrs_bridge::optimize_fsrs_parameters(&reviews)
+                    }),
+                    Message::FsrsParametersOptimized,
+                ));
+            }
+            Message::FsrsParametersOptimized(result) => {
+                self.is_optimizing_fsrs = false;
+                match result {
+                    Ok(weights) => {
+                        let count = weights.len();
+                        self.settings.fsrs_custom_weights = Some(weights);
+                        self.persist_settings();
+                        self.last_fsrs_optimize_status = Some(format!(
+                            "Personalized FSRS weights updated ({count} parameters)."
+                        ));
+                    }
+                    Err(err_msg) => {
+                        self.last_fsrs_optimize_status = None;
+                        self.report_error_message(
+                            "FSRS Optimization Failed",
+                            err_msg,
+                            Some("Continue practicing until you have at least 400 logged reviews.".to_string()),
+                        );
+                    }
+                }
+            }
+            Message::ResetFsrsParameters => {
+                self.settings.fsrs_custom_weights = None;
+                self.persist_settings();
+                self.last_fsrs_optimize_status =
+                    Some("Reset to default FSRS weights.".to_string());
+            }
             Message::CalendarDateCheckTick => {
                 self.reconcile_local_date_rollover(Local::now().date_naive());
             }
@@ -280,6 +329,7 @@ impl KotodamaApp {
                 match result {
                     Ok(fresh_streak) => {
                         self.streak = fresh_streak.clone();
+                        self.total_review_count = 0;
                         self.dashboard_state.snapshot = DashboardSnapshot {
                             streak: fresh_streak,
                             ..DashboardSnapshot::default()

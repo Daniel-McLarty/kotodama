@@ -872,6 +872,14 @@ impl KotodamaDb {
         Ok(ordered)
     }
 
+    /// Counts total persisted review log entries in SQLite.
+    pub fn count_review_logs(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM review_logs", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Lists review logs ordered chronologically from newest to oldest, optionally capped by `limit`.
     pub fn list_review_logs(&self, limit: Option<usize>) -> Result<Vec<ReviewLogEntry>> {
         let sql = "SELECT id, event_id, device_id, card_id, deck_name, word, kana, practice_mode,

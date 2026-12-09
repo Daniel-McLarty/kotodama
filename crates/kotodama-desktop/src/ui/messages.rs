@@ -86,6 +86,9 @@ pub enum Message {
     SetDailyGoalMinutes(u32),
     /// Updates the score-to-FSRS rating thresholds.
     SetScoreThresholds(ScoreThresholds),
+    OptimizeFsrsParameters,
+    FsrsParametersOptimized(Result<Vec<f32>, String>),
+    ResetFsrsParameters,
     /// Prompts for a folder and exports review history, kana stats, and pitch logs to CSV.
     ExportCsvRequested,
     /// Receives the outcome of exporting database records to CSV files.

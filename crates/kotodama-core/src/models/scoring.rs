@@ -302,6 +302,16 @@ impl FsrsRating {
         }
     }
 
+    /// Numeric FSRS rating (`1` = Again, `2` = Hard, `3` = Good, `4` = Easy).
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Again => 1,
+            Self::Hard => 2,
+            Self::Good => 3,
+            Self::Easy => 4,
+        }
+    }
+
     /// Returns the canonical database string representation for this FSRS rating.
     pub const fn as_db_str(self) -> &'static str {
         match self {

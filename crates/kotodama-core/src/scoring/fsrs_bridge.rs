@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use fsrs::{FSRS, MemoryState};
+use fsrs::{ComputeParametersInput, ComputeParametersVersion, FSRS, FSRSItem, FSRSReview, MemoryState};
 
 use crate::models::{
     AnkiCard, CombinedScoreBreakdown, DailyGoal, DailyStreak, FsrsCardState, FsrsRating,
@@ -13,6 +13,8 @@ use crate::models::{
 use crate::storage::db::KotodamaDb;
 
 const DEFAULT_DESIRED_RETENTION: f32 = 0.90;
+/// Minimum local review count required before unlocking personalized FSRS parameter optimization.
+pub const MIN_REVIEWS_FOR_FSRS_OPTIMIZATION: usize = 400;
 
 /// Independent FSRS scheduler translating pronunciation scores into local spaced-repetition intervals.
 #[derive(Debug, Clone)]
@@ -24,11 +26,21 @@ pub struct FsrsScheduler {
 impl FsrsScheduler {
     /// Creates an [`FsrsScheduler`] configured with `desired_retention` in `0.70..=0.99`.
     pub fn new(desired_retention: f32) -> Result<Self> {
+        Self::with_weights(desired_retention, None)
+    }
+
+    /// Creates an [`FsrsScheduler`] with optional personalized FSRS weights.
+    pub fn with_weights(desired_retention: f32, custom_weights: Option<&[f32]>) -> Result<Self> {
         if !desired_retention.is_finite() || !(0.70..=0.99).contains(&desired_retention) {
             bail!("Desired FSRS retention must be finite and within 0.70..=0.99");
         }
+        let engine = match custom_weights {
+            Some(weights) if !weights.is_empty() => FSRS::new(weights)
+                .map_err(|err| anyhow::anyhow!("Invalid custom FSRS weights: {err}"))?,
+            _ => FSRS::default(),
+        };
         Ok(Self {
-            engine: FSRS::default(),
+            engine,
             desired_retention,
         })
     }
@@ -426,6 +438,79 @@ fn scheduled_days_for_item(rating: FsrsRating, interval: f32) -> u32 {
     } else {
         interval.round().max(1.0) as u32
     }
+}
+
+/// Optimizes personalized FSRS parameters from local `reviews` once at least
+/// [`MIN_REVIEWS_FOR_FSRS_OPTIMIZATION`] reviews have been logged.
+pub fn optimize_fsrs_parameters(reviews: &[ReviewLogEntry]) -> Result<Vec<f32>> {
+    if reviews.len() < MIN_REVIEWS_FOR_FSRS_OPTIMIZATION {
+        bail!(
+            "At least {MIN_REVIEWS_FOR_FSRS_OPTIMIZATION} reviews are required for FSRS optimization (currently {}).",
+            reviews.len()
+        );
+    }
+
+    let mut by_card: BTreeMap<i64, Vec<&ReviewLogEntry>> = BTreeMap::new();
+    for review in reviews {
+        by_card.entry(review.card_id).or_default().push(review);
+    }
+
+    let mut train_set = Vec::new();
+    let mut card_ids = Vec::new();
+
+    for (card_id, mut card_reviews) in by_card {
+        card_reviews.sort_by(|left, right| {
+            left.reviewed_at
+                .cmp(&right.reviewed_at)
+                .then_with(|| {
+                    left.event_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(right.event_id.as_deref().unwrap_or(""))
+                })
+                .then_with(|| left.id.unwrap_or(0).cmp(&right.id.unwrap_or(0)))
+        });
+
+        let mut fsrs_reviews = Vec::with_capacity(card_reviews.len());
+        let mut prev_ts: Option<DateTime<Utc>> = None;
+        for review in card_reviews {
+            let delta_t = match prev_ts {
+                None => 0.0,
+                Some(prev) => {
+                    let secs = (review.reviewed_at - prev).num_seconds().max(0) as f32;
+                    (secs / 86_400.0).max(0.0)
+                }
+            };
+            prev_ts = Some(review.reviewed_at);
+            fsrs_reviews.push(FSRSReview {
+                rating: review.applied_rating.as_u32(),
+                delta_t,
+            });
+        }
+
+        if fsrs_reviews.len() >= 2 {
+            train_set.push(FSRSItem {
+                reviews: fsrs_reviews,
+            });
+            card_ids.push(card_id);
+        }
+    }
+
+    if train_set.is_empty() {
+        bail!("No multi-review card histories found in review log for FSRS optimization.");
+    }
+
+    fsrs::compute_parameters(ComputeParametersInput {
+        train_set,
+        card_ids: Some(card_ids),
+        progress: None,
+        enable_short_term: true,
+        enable_sched_penalties: false,
+        model_version: ComputeParametersVersion::Fsrs7,
+        num_relearning_steps: None,
+        training_config: None,
+    })
+    .map_err(|err| anyhow::anyhow!("FSRS parameter optimization failed: {err}"))
 }
 
 #[cfg(test)]
@@ -844,6 +929,41 @@ mod tests {
         let reversed = scheduler.replay_all_cards(&[tie_b, tie_a])?;
         assert_eq!(forward, reversed);
         assert_eq!(forward[&77].last_rating, Some(FsrsRating::Again));
+        Ok(())
+    }
+
+    #[test]
+    fn optimize_fsrs_parameters_requires_threshold_and_produces_valid_weights() -> Result<()> {
+        let base_ts = ts(2026, 1, 1, 10);
+        let few = vec![make_review(1, "e0", FsrsRating::Good, base_ts)];
+        assert!(optimize_fsrs_parameters(&few).is_err());
+
+        let mut reviews = Vec::with_capacity(420);
+        for card_idx in 0..70_i64 {
+            let mut t = base_ts;
+            for step in 0..6_i64 {
+                t += Duration::days(1 + step * 2);
+                let rating = if step == 2 && card_idx % 5 == 0 {
+                    FsrsRating::Again
+                } else if step % 3 == 0 {
+                    FsrsRating::Easy
+                } else {
+                    FsrsRating::Good
+                };
+                reviews.push(make_review(
+                    card_idx + 1,
+                    &format!("ev-{card_idx}-{step}"),
+                    rating,
+                    t,
+                ));
+            }
+        }
+
+        let weights = optimize_fsrs_parameters(&reviews)?;
+        assert!(!weights.is_empty());
+        let custom_scheduler = FsrsScheduler::with_weights(0.90, Some(&weights))?;
+        let preview = custom_scheduler.preview_next_intervals(None, base_ts)?;
+        assert!(preview[2] >= 1);
         Ok(())
     }
 }
