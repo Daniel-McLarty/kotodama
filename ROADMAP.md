@@ -111,7 +111,7 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
     - [x] Delete superseded text/particle/threshold heuristic code in `scoring/` so the module shrinks in net line count while passing all existing and new minimal-pair, timing, and bad-reference-rejection tests.
     - [x] Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps`, update `CHANGELOG.md` and `README.md`, bump version to `1.3.0`, tag `v1.3.0`, and push with `--follow-tags`.
 
-- [ ] **Phase 15.5: Extract `kotodama-scoring` (`crates.io`), SBOM & License Compliance (`v1.3.1`)**
+- [x] **Phase 15.5: Extract `kotodama-scoring` (`crates.io`), SBOM & License Compliance (`v1.3.1`)**
   - **Extract Standalone `crates/kotodama-scoring` Library Crate:**
     - Split pure Japanese pronunciation, DSP, G2P, and ML scoring (`jpreprocess`, YIN $F_0$, z-score DTW, 2-state `H`/`L` Viterbi pitch scoring, `ort` HuBERT phoneme CTC, CTC-GOP minimal-pair scoring, and `っ`/long-vowel duration ratios) out of `kotodama-core` into `crates/kotodama-scoring` with zero SQLite, Anki, FSRS, or UI dependencies.
     - Design a clean, ergonomic public API for external `crates.io` consumers:

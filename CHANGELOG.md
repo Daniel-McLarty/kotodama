@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-08
+
+### Added
+- **Standalone `kotodama-scoring` Library Crate (`crates/kotodama-scoring/`)**:
+  - Extracted pure-Rust Japanese G2P (`jpreprocess` + bundled NAIST-JDIC), DSP (YIN `F0`, semitone/z-score normalization, Sakoe-Chiba DTW, WSOLA, resampling), HuBERT phoneme CTC LLR-GOP scoring (`ort`), and 2-state `H`/`L` Viterbi pitch-accent decoding into a `crates.io`-ready library crate with zero SQLite, Anki, FSRS, UI, or `dirs` dependencies.
+  - Added ergonomic `ScorerAssets` (`status`, `from_local_dir`, `download_default` with progress callbacks) and `JapaneseScorer` (`new`, `with_backend`, `score_mora`, `score_pitch`, `score_combined`) entrypoints, crate-level `README.md`, runnable offline `rustdoc` examples, and `MoraJudgement` separation from sync/storage `MoraAttempt`.
+- **SBOM, License Compliance & Third-Party Notices (`deny.toml`, `packaging/about/`, `THIRD_PARTY_NOTICES.md`)**:
+  - Audited all direct and transitive crates plus ML weights (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0), dictionary assets (`jpreprocess` / Open JTalk / NAIST-JDIC, BSD-3-Clause), ONNX Runtime (MIT), and bundled SQLite (Public Domain) for `MPL-2.0` compatibility.
+  - Added `deny.toml`, `cargo deny check licenses` CI job, `kotodama-scoring` dependency purity check, `cargo publish --dry-run -p kotodama-scoring` CI verification, and generated `THIRD_PARTY_NOTICES.md` via `cargo-about`.
+- **In-App & Package Attribution (`crates/kotodama-desktop/src/ui/modals.rs`, `Cargo.toml`, `packaging/arch/PKGBUILD`, `.github/workflows/release.yml`)**:
+  - Updated the Desktop **About** modal and root `README.md` with upstream library, dictionary, and model credits.
+  - Bundled `LICENSE` and `THIRD_PARTY_NOTICES.md` into Windows (`.msi`, `.exe`, `.zip`), macOS (`.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`, Arch `.pkg.tar.zst`) release packages.
+
+### Changed
+- **Core Re-Exports & App-Coupled Split (`crates/kotodama-core/src/scoring/{mod.rs, card_targets.rs, practice.rs}`)**:
+  - Re-exported `kotodama-scoring` modules and models from `kotodama-core` and moved Anki-card target resolution (`card_targets.rs`) and FSRS score combination (`practice.rs`) out of the pure scoring crate.
+
 ## [1.3.0] - 2026-12-08
 
 ### Added

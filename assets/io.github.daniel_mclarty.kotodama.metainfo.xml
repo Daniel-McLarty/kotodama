@@ -28,6 +28,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.3.1" date="2026-12-08">
+      <description>
+        <p>Extracts the standalone pure-Rust kotodama-scoring library crate (crates.io ready with ScorerAssets and JapaneseScorer), adds cargo-deny license compliance and generated THIRD_PARTY_NOTICES.md SBOM documentation, bundles notices in all release packages, and adds upstream attributions to the About modal and README.</p>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-08">
       <description>
         <p>Integrates pure-Rust jpreprocess + NAIST-JDIC canonical Japanese G2P and H/L pitch-accent patterns, CTC forward-algorithm LLR-GOP and duration ratios for long vowels/geminates, 2-state Viterbi H/L pitch decoding, and automatic canonical reference audio verification with SHA-256 SQLite caching and non-destructive auto-exclusion.</p>
