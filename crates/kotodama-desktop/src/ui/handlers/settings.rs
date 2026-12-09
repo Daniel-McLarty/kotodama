@@ -74,6 +74,10 @@ impl KotodamaApp {
                 }
                 self.persist_settings();
             }
+            Message::ToggleIncludeBasicShortWords(enabled) => {
+                self.settings.include_basic_short_words = enabled;
+                self.persist_settings();
+            }
             Message::SelectPlaybackSpeed(speed) => {
                 self.settings.playback_speed = speed;
                 self.persist_settings();

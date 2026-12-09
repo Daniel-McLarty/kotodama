@@ -368,12 +368,14 @@ impl PracticeState {
 }
 
 fn preferred_clip_for_card(card: Option<&AnkiCard>, mode: PracticeMode) -> PracticeTargetClip {
-    if mode == PracticeMode::CombinedShadowing
-        && card.is_some_and(|c| {
-            c.sentence_audio
-                .as_deref()
-                .is_some_and(|name| !name.trim().is_empty())
-        })
+    let has_sentence_audio = card.is_some_and(|c| {
+        c.sentence_audio
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+    });
+    if has_sentence_audio
+        && (mode == PracticeMode::CombinedShadowing
+            || card.is_some_and(kotodama_core::scoring::practice::should_auto_promote_to_sentence))
     {
         PracticeTargetClip::Sentence
     } else {
@@ -2463,7 +2465,9 @@ mod tests {
     fn switching_target_clip_updates_sentence_mora_target_and_clears_stale_take() {
         let mut state = PracticeState::default();
         let mut card = sample_card(10, Some("sent.mp3"));
-        card.sentence_kana = Some("はしをわたる。".to_string());
+        card.word = "車".to_string();
+        card.kana = "くるま".to_string();
+        card.sentence_kana = Some("くるまにのる。".to_string());
 
         state.begin_session(
             vec![card],
@@ -2496,6 +2500,14 @@ mod tests {
         assert!(state.last_take.is_none());
         assert!(state.last_evaluation.is_none());
         assert_eq!(state.selected_mora_index, Some(0));
+    }
+
+    #[test]
+    fn short_word_auto_promotes_to_sentence_shadowing_when_sentence_audio_present() {
+        let mut state = PracticeState::default();
+        let card = sample_card(11, Some("sent.mp3"));
+        state.begin_session(vec![card], PracticeMode::MoraPurity, false, false, Some(1));
+        assert_eq!(state.target_clip, PracticeTargetClip::Sentence);
     }
 
     #[test]

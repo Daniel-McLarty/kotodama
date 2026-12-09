@@ -438,6 +438,7 @@ impl KotodamaApp {
         let workspace = self.deck_workspace.clone();
         let fallback_media_dir = self.setup_state.effective_media_dir();
         let db_path = self.resolve_db_path_opt();
+        let include_basic_short = self.settings.include_basic_short_words;
 
         self.practice_state.extra_study_mode = extra_study;
         self.practice_state.phase = PracticePhase::Loading {
@@ -494,6 +495,10 @@ impl KotodamaApp {
                 let active_ids: Vec<i64> = workspace
                     .filter_active_cards(&deck_name, &cards)
                     .into_iter()
+                    .filter(|card| {
+                        include_basic_short
+                            || !kotodama_core::scoring::practice::is_basic_short_word_card(card)
+                    })
                     .map(|card| card.card_id)
                     .collect();
 

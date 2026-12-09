@@ -75,6 +75,7 @@ pub enum Message {
     ToggleAutoStopVad(bool),
     /// Enables or disables Blind / Audio-Only card display.
     ToggleBlindMode(bool),
+    ToggleIncludeBasicShortWords(bool),
     /// Switches reference playback speed (`0.75x` or `1.0x`).
     SelectPlaybackSpeed(PlaybackSpeed),
     /// Updates the daily card goal preset.

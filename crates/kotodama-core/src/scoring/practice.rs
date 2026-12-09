@@ -4,7 +4,9 @@
 
 use anyhow::{Result, bail};
 
-use crate::models::{CombinedScoreBreakdown, PracticeMode, ScoreThresholds};
+use crate::models::{
+    AnkiCard, CombinedScoreBreakdown, PhoneticProfile, PracticeMode, ScoreThresholds,
+};
 
 /// Combines mora clarity and pitch contour metrics into a weighted score and FSRS rating.
 pub fn combine_practice_score(
@@ -53,6 +55,39 @@ pub fn combine_practice_score(
         combined_score_percent,
         recommended_rating,
     })
+}
+
+/// Returns `true` when `card` has a `<= 2`-mora base word and available `sentence_audio`,
+/// so it should default to Sentence Shadowing instead of an isolated 1-2 mora clip.
+pub fn should_auto_promote_to_sentence(card: &AnkiCard) -> bool {
+    let has_sentence_audio = card
+        .sentence_audio
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty());
+    if !has_sentence_audio {
+        return false;
+    }
+    let mora_count = card
+        .phonetic_profile
+        .as_ref()
+        .map(|p| p.base_mora_count)
+        .unwrap_or_else(|| kotodama_scoring::mora::segment_kana_into_morae(&card.kana).len());
+    (1..=2).contains(&mora_count)
+}
+
+/// Returns `true` when `card` is a `<= 2`-mora baseline word with no sentence audio and no
+/// phonetic hazards, making it low-priority for the default practice queue.
+pub fn is_basic_short_word_card(card: &AnkiCard) -> bool {
+    let has_sentence_audio = card
+        .sentence_audio
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty());
+    if has_sentence_audio {
+        return false;
+    }
+    card.phonetic_profile
+        .as_ref()
+        .is_some_and(PhoneticProfile::is_basic_short_word)
 }
 
 /// Computes the mean pitch accent error percentage across `logs`, or `None` when empty.
@@ -153,5 +188,54 @@ mod tests {
         }
         assert_eq!(map["つ"].format_breakdown(), "つ: 0% correct — 100% す");
         assert_eq!(map["つ"].top_mistakes(5).len(), 1);
+    }
+
+    #[test]
+    fn short_word_auto_promotion_and_basic_filtering_work() {
+        let mut short_with_sentence = AnkiCard {
+            card_id: 1,
+            note_id: 10,
+            deck_name: "Core 2k".to_string(),
+            word: "はい".to_string(),
+            kana: "はい".to_string(),
+            sentence: Some("はい、そうです。".to_string()),
+            sentence_kana: None,
+            word_audio: "hai.mp3".to_string(),
+            word_audio_sha256: None,
+            sentence_audio: Some("hai_sent.mp3".to_string()),
+            sentence_audio_sha256: None,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+            phonetic_profile: None,
+        };
+        crate::scoring::card_targets::annotate_deck_phonetic_profiles(std::slice::from_mut(
+            &mut short_with_sentence,
+        ));
+        assert!(should_auto_promote_to_sentence(&short_with_sentence));
+        assert!(!is_basic_short_word_card(&short_with_sentence));
+
+        let mut basic_short_no_sentence = AnkiCard {
+            sentence: None,
+            sentence_audio: None,
+            ..short_with_sentence.clone()
+        };
+        crate::scoring::card_targets::annotate_deck_phonetic_profiles(std::slice::from_mut(
+            &mut basic_short_no_sentence,
+        ));
+        assert!(!should_auto_promote_to_sentence(&basic_short_no_sentence));
+        assert!(is_basic_short_word_card(&basic_short_no_sentence));
+
+        let mut short_with_hazard = AnkiCard {
+            word: "好き".to_string(),
+            kana: "すき".to_string(),
+            sentence: None,
+            sentence_audio: None,
+            ..short_with_sentence
+        };
+        crate::scoring::card_targets::annotate_deck_phonetic_profiles(std::slice::from_mut(
+            &mut short_with_hazard,
+        ));
+        assert!(!is_basic_short_word_card(&short_with_hazard));
     }
 }

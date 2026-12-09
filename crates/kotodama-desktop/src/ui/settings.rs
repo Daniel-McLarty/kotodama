@@ -165,6 +165,9 @@ impl KotodamaApp {
                 toggler(self.settings.blind_mode)
                     .label("Blind / Audio-Only Mode (hide text until after speaking)")
                     .on_toggle(Message::ToggleBlindMode),
+                toggler(self.settings.include_basic_short_words)
+                    .label("Include basic 1-2 mora words (no sentence audio or hazards)")
+                    .on_toggle(Message::ToggleIncludeBasicShortWords),
                 column![
                     text("Reference Playback Speed")
                         .size(14)

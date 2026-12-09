@@ -159,6 +159,9 @@ pub struct AppSettings {
     /// Optional custom host display name advertised during LAN sync pairing.
     #[serde(default)]
     pub lan_sync_host_name: Option<String>,
+    /// Include basic 1-2 mora words (with no sentence audio or phonetic hazards) in the default queue.
+    #[serde(default)]
+    pub include_basic_short_words: bool,
 }
 
 impl Default for AppSettings {
@@ -178,6 +181,7 @@ impl Default for AppSettings {
             lan_sync_enabled: false,
             lan_sync_port: DEFAULT_LAN_SYNC_PORT,
             lan_sync_host_name: None,
+            include_basic_short_words: false,
         }
     }
 }
@@ -555,6 +559,7 @@ mod tests {
             lan_sync_enabled: true,
             lan_sync_port: 49123,
             lan_sync_host_name: Some("Studio Desktop".to_string()),
+            include_basic_short_words: true,
         };
         let encoded = serde_json::to_string(&settings)?;
         let decoded: AppSettings = serde_json::from_str(&encoded)?;
