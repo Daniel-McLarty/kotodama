@@ -44,6 +44,10 @@ license-file = "../../LICENSE"
 copyright = "Copyright (c) 2026 Daniel McLarty"
 category = "Education"
 out-dir = "../../target/packager"
+resources = [
+    "../../LICENSE",
+    "../../THIRD_PARTY_NOTICES.md",
+]
 icons = [
     "../../assets/icons/32x32.png",
     "../../assets/icons/128x128.png",
@@ -66,6 +70,8 @@ desktop-template = "../../assets/kotodama.desktop"
 [package.metadata.packager.deb.files]
 "../../assets/io.github.daniel_mclarty.kotodama.metainfo.xml" = "/usr/share/metainfo/io.github.daniel_mclarty.kotodama.metainfo.xml"
 "../../assets/icon.svg" = "/usr/share/icons/hicolor/scalable/apps/kotodama.svg"
+"../../LICENSE" = "/usr/share/doc/kotodama/LICENSE"
+"../../THIRD_PARTY_NOTICES.md" = "/usr/share/doc/kotodama/THIRD_PARTY_NOTICES.md"
 
 [package.metadata.packager.nsis]
 installer-icon = "../../assets/icon.ico"
@@ -94,6 +100,7 @@ assets = [
     { source = "assets/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/kotodama.png", mode = "0644" },
     { source = "assets/icons/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/kotodama.png", mode = "0644" },
     { source = "LICENSE", dest = "/usr/share/licenses/kotodama/LICENSE", mode = "0644" },
+    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/licenses/kotodama/THIRD_PARTY_NOTICES.md", mode = "0644" },
 ]
 
 [package.metadata.generate-rpm.requires]
