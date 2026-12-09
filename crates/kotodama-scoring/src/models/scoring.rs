@@ -374,6 +374,17 @@ pub struct ReferenceMoraAlignment {
     pub derived_mora_units: Option<Vec<DerivedMoraUnit>>,
 }
 
+/// Acoustic reading and Viterbi `H`/`L` pitch realization observed on a verified native reference clip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceRealization {
+    /// Concatenated kana or phoneme reading decoded from the reference audio clip.
+    pub reference_kana: String,
+    /// Ordered mora/phoneme units produced by the native speaker on the reference clip.
+    pub mora_units: Vec<DerivedMoraUnit>,
+    /// Per-mora Viterbi `H`/`L` pitch states observed on the reference clip (`None` when unvoiced).
+    pub pitch_levels: Vec<Option<PitchLevel>>,
+}
+
 /// Single mora pronunciation judgement evaluated against a target kana without storage or sync metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoraJudgement {

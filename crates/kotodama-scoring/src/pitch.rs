@@ -94,9 +94,39 @@ pub fn score_pitch_with_canonical_mora_alignment(
     }
 
     let transition_error = (100.0 - mora_pitch.transition_accuracy_percent).clamp(0.0, 100.0);
-    let blended_error = ((1.0 - MORA_TRANSITION_BLEND_WEIGHT) * base.pitch_error_percent
+    let mut blended_error = ((1.0 - MORA_TRANSITION_BLEND_WEIGHT) * base.pitch_error_percent
         + MORA_TRANSITION_BLEND_WEIGHT * transition_error)
         .clamp(0.0, 100.0);
+
+    if let Some(c) = canonical.filter(|c| c.morae.len() == ref_spans.len()) {
+        let mut canon_total = 0_usize;
+        let mut canon_match = 0_usize;
+        let mut ref_match = 0_usize;
+        let mut targets_differ = false;
+        for (i, m) in mora_pitch.morae.iter().enumerate() {
+            let Some(user_p) = m.user_pitch else {
+                continue;
+            };
+            let canon_p = c.morae[i].pitch_level;
+            let ref_p = m.reference_pitch;
+            if let Some(rp) = ref_p
+                && rp != canon_p
+            {
+                targets_differ = true;
+            }
+            canon_total += 1;
+            if user_p == canon_p {
+                canon_match += 1;
+            }
+            if ref_p == Some(user_p) {
+                ref_match += 1;
+            }
+        }
+        if targets_differ && canon_total > 0 && canon_match > ref_match {
+            let canon_err = (100.0 - (canon_match as f32 / canon_total as f32) * 100.0).clamp(0.0, 100.0);
+            blended_error = blended_error.min(canon_err);
+        }
+    }
 
     base.with_mora_pitch(mora_pitch, blended_error)
 }
@@ -247,6 +277,7 @@ pub fn evaluate_canonical_pitch_alignment(
         &med_st,
         &med_z,
         &user_hl,
+        false,
     )
 }
 
@@ -364,6 +395,7 @@ fn evaluate_mora_aligned_pitch_with_canonical(
         &user_med_st,
         &user_med_z,
         &user_hl,
+        true,
     )
 }
 
@@ -377,21 +409,55 @@ fn build_mora_pitch_analysis(
     user_med_st: &[Option<f32>],
     user_med_z: &[Option<f32>],
     user_hl: &[Option<PitchLevel>],
+    allow_reference_union: bool,
 ) -> Result<MoraPitchAnalysis> {
     let len = kana_seq.len();
     let target_hl: Vec<Option<PitchLevel>> = match canonical_morae {
-        Some(c_morae) => c_morae
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let ref_unvoiced = ref_hl[i].is_none();
-                if ref_unvoiced && mora::is_acceptable_pitch_devoicing(kana_seq, i) {
-                    None
-                } else {
-                    Some(m.pitch_level)
+        Some(c_morae) => {
+            let canonical_target: Vec<Option<PitchLevel>> = c_morae
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let ref_unvoiced = ref_hl[i].is_none();
+                    if ref_unvoiced && mora::is_acceptable_pitch_devoicing(kana_seq, i) {
+                        None
+                    } else {
+                        Some(m.pitch_level)
+                    }
+                })
+                .collect();
+
+            if !allow_reference_union {
+                canonical_target
+            } else {
+                let mut union_target = canonical_target.clone();
+                let mut start = 0_usize;
+                while start < c_morae.len() {
+                    let phrase_idx = c_morae[start].accent_phrase_index;
+                    let mut end = start + 1;
+                    while end < c_morae.len() && c_morae[end].accent_phrase_index == phrase_idx {
+                        end += 1;
+                    }
+                    let mut canon_matches = 0_usize;
+                    let mut ref_matches = 0_usize;
+                    for i in start..end {
+                        if let Some(u) = user_hl[i] {
+                            if canonical_target[i] == Some(u) {
+                                canon_matches += 1;
+                            }
+                            if ref_hl[i] == Some(u) {
+                                ref_matches += 1;
+                            }
+                        }
+                    }
+                    if ref_matches > canon_matches {
+                        union_target[start..end].copy_from_slice(&ref_hl[start..end]);
+                    }
+                    start = end;
                 }
-            })
-            .collect(),
+                union_target
+            }
+        }
         None => ref_hl.to_vec(),
     };
 
@@ -925,6 +991,91 @@ mod tests {
         assert_eq!(
             sent_eval.drop_diagnosis,
             AccentDropDiagnosis::MatchedDrop { mora_index: 3, kana: "で".to_string() }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dual_target_union_accepts_either_canonical_or_divergent_reference_pitch() -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+        // Canonical 橋 is LH, while a divergent reference clip uses HL.
+        let hashi_canonical = g2p::analyze_japanese_text("橋")?;
+        let (ref_hl_audio, ref_spans) =
+            mora_audio_fixture(16_000, &[("は", 220, 230.0), ("し", 220, 150.0)], 0.5);
+
+        // User matches canonical LH -> union accepts canonical pitch despite divergent reference.
+        let (user_lh_audio, user_spans) =
+            mora_audio_fixture(16_000, &[("は", 220, 150.0), ("し", 220, 230.0)], 0.5);
+        let match_canon = score_pitch_with_canonical_mora_alignment(
+            &ref_hl_audio,
+            &user_lh_audio,
+            &cfg,
+            Some(&ref_spans),
+            Some(&user_spans),
+            Some(&hashi_canonical),
+        )?;
+        assert!(
+            (match_canon
+                .mora_pitch
+                .as_ref()
+                .expect("mora_pitch")
+                .transition_accuracy_percent
+                - 100.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(match_canon.pitch_error_percent < 5.0);
+
+        // User matches reference HL -> union accepts reference realization.
+        let (user_hl_audio, _) =
+            mora_audio_fixture(16_000, &[("は", 220, 230.0), ("し", 220, 150.0)], 0.5);
+        let match_ref = score_pitch_with_canonical_mora_alignment(
+            &ref_hl_audio,
+            &user_hl_audio,
+            &cfg,
+            Some(&ref_spans),
+            Some(&user_spans),
+            Some(&hashi_canonical),
+        )?;
+        assert!(
+            (match_ref
+                .mora_pitch
+                .as_ref()
+                .expect("mora_pitch")
+                .transition_accuracy_percent
+                - 100.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(match_ref.pitch_error_percent < 15.0);
+
+        // User matches neither (e.g., flat monotone on a 3-mora word with HL vs LH ref) -> fails.
+        let ame_canonical = g2p::analyze_japanese_text("あたま")?; // LHH
+        let (ref_hll_audio, ref_3_spans) = mora_audio_fixture(
+            16_000,
+            &[("あ", 200, 230.0), ("た", 200, 150.0), ("ま", 200, 150.0)],
+            0.5,
+        );
+        let (user_flat_audio, user_3_spans) = mora_audio_fixture(
+            16_000,
+            &[("あ", 200, 165.0), ("た", 200, 165.0), ("ま", 200, 165.0)],
+            0.5,
+        );
+        let match_neither = score_pitch_with_canonical_mora_alignment(
+            &ref_hll_audio,
+            &user_flat_audio,
+            &cfg,
+            Some(&ref_3_spans),
+            Some(&user_3_spans),
+            Some(&ame_canonical),
+        )?;
+        assert!(
+            match_neither
+                .mora_pitch
+                .as_ref()
+                .expect("mora_pitch")
+                .transition_accuracy_percent
+                < 70.0
         );
         Ok(())
     }

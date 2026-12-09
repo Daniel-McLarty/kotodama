@@ -71,6 +71,16 @@ pub trait MoraScorer: Send + Sync {
     ) -> Result<Option<Vec<MoraTimeSpan>>> {
         Ok(None)
     }
+
+    /// Evaluates user audio against the union of canonical G2P and reference-audio realizations,
+    /// accepting a take that matches either target.
+    fn score_morae_dual_target(
+        &self,
+        canonical_request: &MoraScoreRequest,
+        _reference_units: Option<&[DerivedMoraUnit]>,
+    ) -> Result<MoraEvaluation> {
+        self.score_morae(canonical_request)
+    }
 }
 
 /// Acoustic phoneme recognition backend producing frame-level CTC logits for Japanese speech.
@@ -161,26 +171,7 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&request.user_audio)?;
         validate_ctc_matrix(&logits)?;
         let token_index = build_token_index(&logits.vocab);
-
-        let (units, mora_plans) = if let Some(derived_units) = request
-            .target_mora_units
-            .as_deref()
-            .filter(|units| !units.is_empty())
-        {
-            build_derived_phoneme_plan(derived_units, &token_index)?
-        } else if let Some(canonical) = request
-            .canonical_utterance
-            .as_ref()
-            .filter(|c| !c.morae.is_empty())
-        {
-            build_canonical_phoneme_plan(canonical, &token_index)?
-        } else {
-            let morae = segment_kana_into_morae(&request.target_kana_sequence);
-            if morae.is_empty() {
-                bail!("Target kana sequence contains no scorable morae");
-            }
-            build_target_phoneme_plan(&morae, &token_index, request.is_sentence)?
-        };
+        let (units, mora_plans) = build_request_phoneme_plan(request, &token_index)?;
 
         score_ctc_logits_with_plan(
             &logits,
@@ -276,6 +267,112 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
             build_derived_phoneme_plan(target_mora_units, token_index)
         })
     }
+
+    fn score_morae_dual_target(
+        &self,
+        canonical_request: &MoraScoreRequest,
+        reference_units: Option<&[DerivedMoraUnit]>,
+    ) -> Result<MoraEvaluation> {
+        let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&canonical_request.user_audio)?;
+        validate_ctc_matrix(&logits)?;
+        let token_index = build_token_index(&logits.vocab);
+        let (units, mora_plans) = build_request_phoneme_plan(canonical_request, &token_index)?;
+
+        let eval_canon = score_ctc_logits_with_plan(
+            &logits,
+            &token_index,
+            &units,
+            &mora_plans,
+            self.name(),
+            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
+            Some(&canonical_request.user_audio),
+        )?;
+
+        let Some(ref_units) = reference_units.filter(|u| !u.is_empty()) else {
+            return Ok(eval_canon);
+        };
+        let Ok((ref_target_units, ref_plans)) = build_derived_phoneme_plan(ref_units, &token_index)
+        else {
+            return Ok(eval_canon);
+        };
+        let Ok(eval_ref) = score_ctc_logits_with_plan(
+            &logits,
+            &token_index,
+            &ref_target_units,
+            &ref_plans,
+            self.name(),
+            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
+            Some(&canonical_request.user_audio),
+        ) else {
+            return Ok(eval_canon);
+        };
+
+        Ok(merge_dual_target_mora_evaluations(eval_canon, eval_ref))
+    }
+}
+
+fn build_request_phoneme_plan(
+    request: &MoraScoreRequest,
+    token_index: &HashMap<&str, usize>,
+) -> Result<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
+    if let Some(derived_units) = request
+        .target_mora_units
+        .as_deref()
+        .filter(|units| !units.is_empty())
+    {
+        build_derived_phoneme_plan(derived_units, token_index)
+    } else if let Some(canonical) = request
+        .canonical_utterance
+        .as_ref()
+        .filter(|c| !c.morae.is_empty())
+    {
+        build_canonical_phoneme_plan(canonical, token_index)
+    } else {
+        let morae = segment_kana_into_morae(&request.target_kana_sequence);
+        if morae.is_empty() {
+            bail!("Target kana sequence contains no scorable morae");
+        }
+        build_target_phoneme_plan(&morae, token_index, request.is_sentence)
+    }
+}
+
+fn merge_dual_target_mora_evaluations(
+    eval_canon: MoraEvaluation,
+    mut eval_ref: MoraEvaluation,
+) -> MoraEvaluation {
+    if eval_canon.attempts.len() != eval_ref.attempts.len() {
+        if eval_ref.mora_accuracy_percent > eval_canon.mora_accuracy_percent {
+            eval_ref
+                .accepted_allophone_notes
+                .push("Matched native reference audio realization".to_string());
+            return eval_ref;
+        }
+        return eval_canon;
+    }
+
+    let prefer_ref_base = eval_ref.mora_accuracy_percent > eval_canon.mora_accuracy_percent;
+    let (mut base, other) = if prefer_ref_base {
+        (eval_ref, eval_canon)
+    } else {
+        (eval_canon, eval_ref)
+    };
+
+    let mut rescued_from_other = false;
+    for (base_attempt, other_attempt) in base.attempts.iter_mut().zip(other.attempts.iter()) {
+        if !base_attempt.is_correct() && other_attempt.is_correct() {
+            *base_attempt = other_attempt.clone();
+            rescued_from_other = true;
+        }
+    }
+
+    let total = base.attempts.len().max(1);
+    let correct = base.attempts.iter().filter(|a| a.is_correct()).count();
+    base.mora_accuracy_percent = (correct as f32 / total as f32) * 100.0;
+    if prefer_ref_base || rescued_from_other {
+        base.accepted_allophone_notes
+            .push("Matched native reference audio realization".to_string());
+    }
+    base
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +393,63 @@ pub(super) struct MoraPlan {
     is_long_vowel_continuation: bool,
     is_geminate: bool,
     next_onset_is_stop_or_affricate: bool,
+}
+
+/// Flattens canonical `jpreprocess` morae into an ordered OpenJTalk phoneme sequence.
+pub fn canonical_phoneme_sequence(canonical: &CanonicalUtterance) -> Vec<String> {
+    canonical
+        .morae
+        .iter()
+        .flat_map(|m| m.phonemes.iter().cloned())
+        .collect()
+}
+
+/// Computes normalized LCS phoneme overlap percentage (`0.0..=100.0`) between expected and recognized phoneme streams.
+pub fn phoneme_overlap_percent(expected: &[String], recognized: &[String]) -> f32 {
+    let normalize = |seq: &[String]| -> Vec<String> {
+        seq.iter()
+            .filter_map(|sym| {
+                let trimmed = sym.trim();
+                if trimmed.is_empty() || kana::is_non_speech_symbol(trimmed) {
+                    return None;
+                }
+                Some(match trimmed {
+                    "I" => "i".to_string(),
+                    "U" => "u".to_string(),
+                    "v" => "b".to_string(),
+                    other => other.to_string(),
+                })
+            })
+            .collect()
+    };
+
+    let exp = normalize(expected);
+    let rec = normalize(recognized);
+    if exp.is_empty() || rec.is_empty() {
+        return 0.0;
+    }
+
+    let mut prev = vec![0_usize; rec.len() + 1];
+    let mut curr = vec![0_usize; rec.len() + 1];
+    for e_tok in &exp {
+        curr[0] = 0;
+        for (j, r_tok) in rec.iter().enumerate() {
+            curr[j + 1] = if e_tok == r_tok {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    let lcs = prev[rec.len()];
+    ((2.0 * lcs as f32) / (exp.len() + rec.len()) as f32 * 100.0).clamp(0.0, 100.0)
+}
+
+/// Groups a decoded OpenJTalk CTC phoneme stream into ordered [`DerivedMoraUnit`] entries.
+pub fn derive_mora_units_from_phonemes(phonemes: &[String]) -> Vec<DerivedMoraUnit> {
+    group_ctc_phonemes_into_mora_units(phonemes)
 }
 
 /// Scores precomputed CTC phoneme logits against `target_kana_sequence`.
@@ -918,6 +1072,44 @@ mod tests {
             user_audio: DecodedAudio { samples: tone_samples, sample_rate, channels: 1 },
         })?;
         assert!(tone_eval.mora_accuracy_percent <= 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn phoneme_overlap_and_dual_target_mora_scoring_accept_alternative_readings() -> Result<()> {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let nani = to_vec(&["n", "a", "n", "i"]);
+        let nan = to_vec(&["n", "a", "N"]);
+        assert!(phoneme_overlap_percent(&nani, &nan) > 50.0);
+        assert!(phoneme_overlap_percent(&to_vec(&["a", "m", "e"]), &to_vec(&["k", "u", "ts", "u"])) < 1.0);
+        assert!(phoneme_overlap_percent(&to_vec(&["a", "m", "e"]), &to_vec(&["a", "k", "a"])) < 50.0);
+
+        let canonical_nani = g2p::analyze_japanese_text("何")?;
+        assert_eq!(canonical_nani.canonical_kana, "なに");
+        let ref_units_nan = derive_mora_units_from_phonemes(&nan);
+        assert_eq!(ref_units_nan.iter().map(|u| u.label.as_str()).collect::<String>(), "なん");
+
+        let audio = DecodedAudio { samples: vec![0.1; 8_000], sample_rate: 16_000, channels: 1 };
+        let req = MoraScoreRequest {
+            target_kana_sequence: canonical_nani.canonical_kana.clone(),
+            is_sentence: false,
+            target_mora_units: None,
+            canonical_utterance: Some(canonical_nani),
+            user_audio: audio,
+        };
+
+        let nan_scorer = mock_scorer(synthesize_ctc_logits(&[("n", 2), ("a", 3), ("N", 3)]));
+        let nan_eval = nan_scorer.score_morae_dual_target(&req, Some(&ref_units_nan))?;
+        assert!((nan_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+        assert!(nan_eval.accepted_allophone_notes.iter().any(|n| n.contains("reference audio")));
+
+        let nani_scorer = mock_scorer(synthesize_ctc_logits(&[("n", 2), ("a", 3), ("n", 2), ("i", 3)]));
+        let nani_eval = nani_scorer.score_morae_dual_target(&req, Some(&ref_units_nan))?;
+        assert!((nani_eval.mora_accuracy_percent - 100.0).abs() < 1e-4);
+
+        let kutsu_scorer = mock_scorer(synthesize_ctc_logits(&[("k", 2), ("u", 3), ("ts", 2), ("u", 3)]));
+        let kutsu_eval = kutsu_scorer.score_morae_dual_target(&req, Some(&ref_units_nan))?;
+        assert!(kutsu_eval.mora_accuracy_percent <= 1.0);
         Ok(())
     }
 }
