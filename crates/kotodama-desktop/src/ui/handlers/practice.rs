@@ -1373,6 +1373,39 @@ pub(crate) fn evaluate_practice_take(
         input.thresholds,
     )?;
 
+    let canonical_for_cues = match &resolution {
+        MoraTargetResolution::Ready { canonical, .. } => canonical.as_ref(),
+        MoraTargetResolution::DeriveFromReferenceAudio { .. } => None,
+    };
+    let coaching_cues = if let Some(canon) = canonical_for_cues {
+        let spans = mora_evaluation
+            .as_ref()
+            .map(|m| m.mora_spans.as_slice())
+            .unwrap_or(&[]);
+        let rhythm = (!spans.is_empty()).then(|| {
+            kotodama_core::kotodama_scoring::coaching::evaluate_mora_rhythm(spans, Some(canon))
+        });
+        let loudness = pitch_analysis
+            .as_ref()
+            .and_then(|p| p.mora_pitch.as_ref())
+            .filter(|_| spans.len() == canon.morae.len())
+            .map(|mp| {
+                kotodama_core::kotodama_scoring::coaching::detect_rms_loudness_spikes(
+                    &input.scored_audio,
+                    spans,
+                    &mp.morae,
+                )
+            });
+        kotodama_core::kotodama_scoring::coaching::generate_pattern_coaching_cues(
+            canon,
+            pitch_analysis.as_ref().and_then(|p| p.mora_pitch.as_ref()),
+            rhythm.as_ref(),
+            loudness.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+
     Ok(PracticeEvaluationResult {
         card_id: input.card.card_id,
         mode: input.mode,
@@ -1381,6 +1414,7 @@ pub(crate) fn evaluate_practice_take(
         breakdown,
         duration_ms: input.duration_ms,
         evaluated_at: now,
+        coaching_cues,
     })
 }
 

@@ -460,6 +460,9 @@ pub struct PracticeEvaluationResult {
     pub duration_ms: u64,
     /// UTC timestamp when evaluation finished.
     pub evaluated_at: DateTime<Utc>,
+    /// Concise pattern, rhythm, and loudness coaching cues for this take.
+    #[serde(default)]
+    pub coaching_cues: Vec<String>,
 }
 
 #[cfg(test)]

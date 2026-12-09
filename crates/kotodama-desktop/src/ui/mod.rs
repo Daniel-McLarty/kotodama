@@ -4,6 +4,8 @@
 pub mod dashboard;
 mod handlers;
 mod lan_sync;
+/// Built-in phonetics micro-lessons and interactive mora pronunciation chart view.
+pub mod learn;
 mod messages;
 mod modals;
 /// Pronunciation practice views for mora, pitch accent, and shadowing.
@@ -14,6 +16,8 @@ pub mod setup;
 mod state;
 /// Warm, playful Light and Dark palettes and Iced widget style helpers.
 pub mod theme;
+/// Reusable UI widgets shared across views.
+pub mod widgets;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +37,7 @@ use kotodama_core::models::{
     NavTab, PracticeDeckStatus, PracticeMicViewState, ResolvedTheme, ThemePreference,
 };
 use crate::ui::handlers::practice::practice_keyboard_event;
+use crate::ui::learn::LearnViewContext;
 use crate::ui::practice::{PracticePhase, PracticeViewContext};
 use crate::ui::theme::ThemeTokens;
 
@@ -107,6 +112,10 @@ impl KotodamaApp {
             ControlFlow::Break(task) => return task,
             ControlFlow::Continue(msg) => msg,
         };
+        let message = match self.handle_learn_message(message) {
+            ControlFlow::Break(task) => return task,
+            ControlFlow::Continue(msg) => msg,
+        };
         let message = match self.handle_dashboard_message(message) {
             ControlFlow::Break(task) => return task,
             ControlFlow::Continue(msg) => msg,
@@ -159,6 +168,21 @@ impl KotodamaApp {
                 },
                 phoneme_model_status: &self.phoneme_model_status,
                 resolved_theme,
+            }),
+            NavTab::Learn => learn::view(LearnViewContext {
+                resolved_theme,
+                sub_tab: self.learn_sub_tab,
+                selected_lesson_id: self.selected_lesson_id,
+                selected_mora_category: self.selected_mora_category,
+                selected_mora_kana: self.selected_mora_kana,
+                cards: &self.loaded_cards,
+                has_media_dir: self
+                    .deck_workspace
+                    .active_deck
+                    .as_ref()
+                    .and_then(|d| d.source.resolved_media_dir())
+                    .is_some(),
+                is_playing_audio: self.is_playing_learn_audio,
             }),
             NavTab::Dashboard => dashboard::view(
                 &self.dashboard_state,

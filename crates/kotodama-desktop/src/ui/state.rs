@@ -12,13 +12,15 @@ use crate::audio::capture::{self, MicMonitorHandle, RecordingSession};
 use crate::sync::LanSyncServerHandle;
 use kotodama_core::models::{
     AnkiCard, AppErrorToast, AppSettings, DailyStreak, DeckConfig, DeckWorkspaceConfig,
-    ImportProgress, InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, NavTab, PairedDevice,
-    PairingQrPayload, PhonemeModelStatus, PracticeFocus, PracticeMode, RecordedTake,
+    ImportProgress, InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, MoraChartCategory,
+    NavTab, PairedDevice, PairingQrPayload, PhonemeModelStatus, PracticeFocus, PracticeMode,
+    RecordedTake,
 };
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
 use kotodama_core::storage::{self, db::KotodamaDb};
 use crate::ui::dashboard::DashboardState;
+use crate::ui::learn::LearnSubTab;
 use crate::ui::messages::Message;
 use crate::ui::practice::PracticeState;
 use crate::ui::setup::SetupState;
@@ -33,6 +35,11 @@ pub(super) const RESET_CONFIRMATION_PHRASE: &str = "RESET";
 /// Root Iced application state for Kotodama.
 pub struct KotodamaApp {
     pub(super) active_tab: NavTab,
+    pub(super) learn_sub_tab: LearnSubTab,
+    pub(super) selected_lesson_id: &'static str,
+    pub(super) selected_mora_category: MoraChartCategory,
+    pub(super) selected_mora_kana: &'static str,
+    pub(super) is_playing_learn_audio: bool,
     pub(super) active_mode: PracticeMode,
     pub(super) active_practice_focus: PracticeFocus,
     pub(super) show_setup_modal: bool,
@@ -103,6 +110,11 @@ impl Default for KotodamaApp {
         };
         Self {
             active_tab: NavTab::Dashboard,
+            learn_sub_tab: LearnSubTab::MicroLessons,
+            selected_lesson_id: "mora-timing-vs-stress",
+            selected_mora_category: MoraChartCategory::Gojuon,
+            selected_mora_kana: "あ",
+            is_playing_learn_audio: false,
             active_mode: PracticeMode::CombinedShadowing,
             active_practice_focus: PracticeFocus::AllDue,
             show_setup_modal: true,

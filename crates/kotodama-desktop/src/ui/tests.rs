@@ -2157,3 +2157,45 @@ fn fsrs_optimizer_persists_and_resets_custom_weights() -> anyhow::Result<()> {
     assert!(app.settings.fsrs_custom_weights.is_none());
     Ok(())
 }
+
+#[test]
+fn learn_view_switches_subtabs_selects_mora_and_renders_pitch_widget() {
+    use crate::ui::learn::LearnSubTab;
+    use crate::ui::widgets::pitch_shape::PitchShapeData;
+    use kotodama_core::kotodama_scoring::g2p::analyze_japanese_text;
+    use kotodama_core::models::MoraChartCategory;
+
+    let mut app = KotodamaApp::default();
+    let _ = app.update(Message::SelectTab(NavTab::Learn));
+    assert_eq!(app.active_tab, NavTab::Learn);
+    assert_eq!(app.learn_sub_tab, LearnSubTab::MicroLessons);
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+
+    let _ = app.update(Message::SelectLearnSubTab(LearnSubTab::MoraChart));
+    assert_eq!(app.learn_sub_tab, LearnSubTab::MoraChart);
+
+    let _ = app.update(Message::SelectLearnMoraCategory(
+        MoraChartCategory::SpecialMorae,
+    ));
+    assert_eq!(app.selected_mora_category, MoraChartCategory::SpecialMorae);
+    assert_eq!(app.selected_mora_kana, "っ");
+
+    let _ = app.update(Message::SelectLearnMora("ん"));
+    assert_eq!(app.selected_mora_kana, "ん");
+
+    {
+        let _rendered_chart = app.view();
+    }
+
+    let _ = app.update(Message::SelectLearnLesson("vowel-devoicing"));
+    assert_eq!(app.learn_sub_tab, LearnSubTab::MicroLessons);
+    assert_eq!(app.selected_lesson_id, "vowel-devoicing");
+
+    let utt = analyze_japanese_text("橋が").expect("g2p succeeds");
+    let shape = PitchShapeData::from_canonical(&utt);
+    assert_eq!(shape.morae.len(), 3);
+}

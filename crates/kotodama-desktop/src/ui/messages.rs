@@ -63,6 +63,18 @@ pub(crate) struct BackgroundVerificationOutcome {
 pub enum Message {
     /// Switches the active sidebar navigation tab.
     SelectTab(NavTab),
+    /// Switches between Micro-Lessons and the Mora Pronunciation Chart in Learn.
+    SelectLearnSubTab(crate::ui::learn::LearnSubTab),
+    /// Selects a built-in phonetics micro-lesson by slug ID.
+    SelectLearnLesson(&'static str),
+    /// Filters the interactive mora pronunciation chart by category.
+    SelectLearnMoraCategory(kotodama_core::models::MoraChartCategory),
+    /// Selects a mora in the pronunciation chart to inspect its IPA and deck examples.
+    SelectLearnMora(&'static str),
+    /// Plays a matching Anki deck audio example from the Learn view.
+    PlayLearnExampleAudio(String),
+    /// Receives completion status for Learn deck example audio playback.
+    LearnExamplePlaybackFinished(Result<(), String>),
     /// Changes the selected pronunciation practice mode.
     SelectPracticeMode(PracticeMode),
     SelectPracticeFocus(PracticeFocus),

@@ -1698,6 +1698,21 @@ fn render_pitch_panel<'a>(
         if let Some(mora_pitch) = &analysis.mora_pitch {
             content = content.push(render_mora_pitch_feedback(mora_pitch, colors));
         }
+
+        if let Some(eval) = state.last_evaluation.as_ref()
+            && !eval.coaching_cues.is_empty()
+        {
+            let cues_col = eval.coaching_cues.iter().fold(
+                column![text("Coaching Cues").size(12).color(colors.text_muted)].spacing(4),
+                |col, cue| col.push(text(format!("• {cue}")).size(12).color(colors.text_primary)),
+            );
+            content = content.push(
+                container(cues_col)
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .style(theme::muted_card_style),
+            );
+        }
     }
 
     container(content)
@@ -2501,6 +2516,7 @@ mod tests {
             },
             duration_ms: 4000,
             evaluated_at: Utc::now(),
+            coaching_cues: Vec::new(),
         };
 
         state.session_elapsed_ms = 125_000;
@@ -2678,6 +2694,7 @@ mod tests {
                 },
                 duration_ms: 600,
                 evaluated_at: Utc::now(),
+                coaching_cues: Vec::new(),
             });
 
             for resolved in [ResolvedTheme::Light, ResolvedTheme::Dark] {

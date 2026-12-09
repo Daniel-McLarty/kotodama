@@ -19,6 +19,8 @@ use super::sync::{DEFAULT_LAN_SYNC_PORT, default_lan_sync_port};
 pub enum NavTab {
     /// Active pronunciation practice modes (Mora, Pitch, and Shadowing).
     Practice,
+    /// Built-in phonetics micro-lessons and interactive kana/mora pronunciation chart.
+    Learn,
     /// Daily streaks, accuracy trends, per-kana mistakes, and data exports.
     Dashboard,
     /// Deck sync, audio calibration, VAD, playback speed, daily goal, and FSRS settings.
@@ -27,12 +29,13 @@ pub enum NavTab {
 
 impl NavTab {
     /// Ordered list of all primary navigation tabs.
-    pub const ALL: [Self; 3] = [Self::Dashboard, Self::Practice, Self::Settings];
+    pub const ALL: [Self; 4] = [Self::Dashboard, Self::Practice, Self::Learn, Self::Settings];
 
     /// Short display label for navigation buttons.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Practice => "Practice",
+            Self::Learn => "Learn",
             Self::Dashboard => "Dashboard",
             Self::Settings => "Settings",
         }
@@ -42,6 +45,7 @@ impl NavTab {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Practice => "Drill mora clarity, pitch contours, and sentence shadowing.",
+            Self::Learn => "Master pitch patterns, mora timing, and kana articulation with deck examples.",
             Self::Dashboard => "Track streaks, accuracy trends, and per-kana confusion pairs.",
             Self::Settings => "Manage Anki sync, mic gain, VAD timing, playback speed, and FSRS.",
         }
@@ -526,7 +530,12 @@ mod tests {
     fn nav_tab_has_three_tabs_without_setup() {
         assert_eq!(
             NavTab::ALL,
-            [NavTab::Dashboard, NavTab::Practice, NavTab::Settings]
+            [
+                NavTab::Dashboard,
+                NavTab::Practice,
+                NavTab::Learn,
+                NavTab::Settings
+            ]
         );
     }
 

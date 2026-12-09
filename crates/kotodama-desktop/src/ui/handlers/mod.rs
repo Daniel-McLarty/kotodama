@@ -2,6 +2,7 @@
 
 pub(super) mod audio;
 pub(super) mod dashboard;
+pub(super) mod learn;
 pub(super) mod practice;
 pub(super) mod settings;
 pub(super) mod setup;
