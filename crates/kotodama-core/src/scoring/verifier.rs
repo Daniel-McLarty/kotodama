@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -10,26 +11,23 @@ use crate::anki::validator::{compute_file_sha256, resolve_media_path};
 use crate::audio::decode::decode_audio_file;
 use crate::audio::dsp;
 use crate::models::{
-    AnkiCard, AudioQualityIssue, CanonicalUtterance, DecodedAudio, DeckAudioReport,
-    MoraScoreRequest, PitchExtractionConfig, PitchLevel, PracticeTargetClip,
-    ReferenceVerificationRecord,
+    AccentDropDiagnosis, AnkiCard, AudioQualityIssue, CanonicalUtterance, DecodedAudio,
+    DeckAudioReport, MoraScoreRequest, PitchExtractionConfig, PitchLevel, PracticeTargetClip,
+    ReferenceRealization, ReferenceVerificationRecord,
 };
 use crate::scoring::card_targets;
-use crate::scoring::mora::MoraScorer;
+use crate::scoring::mora::{self, MoraScorer};
 use crate::scoring::pitch;
 use crate::storage::db::KotodamaDb;
 
-/// Minimum canonical mora clarity percentage (`0.0..=100.0`) required for reference audio to pass.
-pub const MIN_REFERENCE_MORA_ACCURACY_PERCENT: f32 = 75.0;
-/// Minimum canonical Viterbi `H`/`L` pitch-state agreement (`0.0..=100.0`) required for reference audio.
-pub const MIN_SENTENCE_PITCH_HL_ACCURACY_PERCENT: f32 = 60.0;
-/// Minimum voiced semitone span across an isolated word clip with `H`/`L` contrast.
-pub const MIN_WORD_PITCH_SPAN_SEMITONES: f32 = 1.5;
-/// Minimum normalized z-score span across an isolated word clip with `H`/`L` contrast.
-pub const MIN_WORD_PITCH_SPAN_Z: f32 = 0.85;
+/// Minimum normalized LCS phoneme overlap percentage (`0.0..=100.0`) required against canonical G2P.
+pub const MIN_REFERENCE_PHONEME_OVERLAP_PERCENT: f32 = 50.0;
+/// Maximum allowed canonical Viterbi `H`/`L` pitch error percentage (`0.0..=100.0`) on isolated word clips.
+pub const MAX_WORD_REFERENCE_PITCH_ERROR_PERCENT: f32 = 60.0;
 const MIN_VERIFIABLE_AUDIO_DURATION_MS: u64 = 200;
 
-/// Runs canonical G2P reading and Viterbi `H`/`L` pitch verification against a single reference audio clip.
+/// Runs dual-target GIGO verification against a single reference clip, returning both pass/fail status
+/// and the native speaker's acoustic [`ReferenceRealization`] when accepted.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_reference_audio_clip(
     clip: PracticeTargetClip,
@@ -48,10 +46,14 @@ pub fn verify_reference_audio_clip(
         user_audio: decoded.clone(),
     })?;
 
+    let expected_phonemes = mora::canonical_phoneme_sequence(canonical);
+    let overlap_percent =
+        mora::phoneme_overlap_percent(&expected_phonemes, &mora_eval.recognized_phonemes);
+
     let mut issues = Vec::new();
-    if mora_eval.mora_accuracy_percent < MIN_REFERENCE_MORA_ACCURACY_PERCENT {
+    if overlap_percent < MIN_REFERENCE_PHONEME_OVERLAP_PERCENT {
         issues.push(AudioQualityIssue::CanonicalMoraMismatch {
-            mora_accuracy_percent: mora_eval.mora_accuracy_percent,
+            mora_accuracy_percent: overlap_percent,
             expected_kana: canonical.canonical_kana.clone(),
             recognized_summary: mora_eval.recognized_phonemes.join(" "),
         });
@@ -59,14 +61,16 @@ pub fn verify_reference_audio_clip(
             audio_sha256: audio_sha256.to_string(),
             canonical_target_key: canonical.canonical_target_key(),
             passed: false,
-            mora_accuracy_percent: Some(mora_eval.mora_accuracy_percent),
+            mora_accuracy_percent: Some(overlap_percent),
             pitch_matched: None,
             issues,
+            reference_realization: None,
             verified_at: recorded_at,
         });
     }
 
     let mut pitch_matched = None;
+    let mut observed_pitch_levels: Vec<Option<PitchLevel>> = Vec::new();
     if !canonical.morae.is_empty() && mora_eval.mora_spans.len() == canonical.morae.len() {
         let f0 = dsp::extract_f0_contour(decoded, pitch_config)?;
         let expected_pattern = canonical.pitch_pattern_string();
@@ -93,30 +97,39 @@ pub fn verify_reference_audio_clip(
                     pitch_config,
                 )?;
 
-                let observed_pattern: String = pitch_analysis
+                observed_pitch_levels = pitch_analysis.morae.iter().map(|m| m.user_pitch).collect();
+                let observed_pattern: String = observed_pitch_levels
+                    .iter()
+                    .map(|lvl| lvl.map_or('·', PitchLevel::as_char))
+                    .collect();
+                let has_voiced_span = pitch_analysis
                     .morae
                     .iter()
-                    .map(|m| m.user_pitch.map_or('·', PitchLevel::as_char))
-                    .collect();
-                let (st_span, z_span) = voiced_pitch_spans(&pitch_analysis.morae);
-                let has_hl_contrast =
-                    canonical.morae.iter().any(|m| m.pitch_level == PitchLevel::High)
-                        && canonical.morae.iter().any(|m| m.pitch_level == PitchLevel::Low);
+                    .any(|m| m.user_median_semitones.is_some());
 
-                let failure_detail = if st_span.is_none() {
+                let failure_detail = if !has_voiced_span {
                     Some("No voiced pitch contour detected".to_string())
-                } else if clip == PracticeTargetClip::Word
-                    && has_hl_contrast
-                    && (st_span.unwrap_or(0.0) < MIN_WORD_PITCH_SPAN_SEMITONES
-                        || z_span.unwrap_or(0.0) < MIN_WORD_PITCH_SPAN_Z)
-                {
-                    Some("Flat or low-contrast pitch contour".to_string())
-                } else if pitch_analysis.transition_accuracy_percent
-                    < MIN_SENTENCE_PITCH_HL_ACCURACY_PERCENT
-                {
-                    Some(pitch_analysis.feedback_summary)
-                } else {
+                } else if clip == PracticeTargetClip::Sentence {
+                    // Sentence intonation varies naturally across speakers; never reject lexical H/L downsteps.
                     None
+                } else {
+                    let is_canonical_heiban = canonical.downstep_mora_indices.is_empty();
+                    let has_observed_downstep = matches!(
+                        pitch_analysis.drop_diagnosis,
+                        AccentDropDiagnosis::UnexpectedDrop { .. }
+                            | AccentDropDiagnosis::MatchedDrop { .. }
+                            | AccentDropDiagnosis::DroppedEarly { .. }
+                            | AccentDropDiagnosis::DroppedLate { .. }
+                    );
+                    let pitch_error =
+                        (100.0 - pitch_analysis.transition_accuracy_percent).clamp(0.0, 100.0);
+                    if is_canonical_heiban && !has_observed_downstep {
+                        None
+                    } else if pitch_error > MAX_WORD_REFERENCE_PITCH_ERROR_PERCENT {
+                        Some(pitch_analysis.feedback_summary)
+                    } else {
+                        None
+                    }
                 };
 
                 if let Some(detail) = failure_detail {
@@ -133,15 +146,55 @@ pub fn verify_reference_audio_clip(
         }
     }
 
+    let passed = issues.is_empty();
+    let reference_realization = if passed {
+        let mora_units = mora::derive_mora_units_from_phonemes(&mora_eval.recognized_phonemes);
+        let reference_kana: String = mora_units.iter().map(|u| u.label.as_str()).collect();
+        Some(ReferenceRealization {
+            reference_kana,
+            mora_units,
+            pitch_levels: observed_pitch_levels,
+        })
+    } else {
+        None
+    };
+
     Ok(ReferenceVerificationRecord {
         audio_sha256: audio_sha256.to_string(),
         canonical_target_key: canonical.canonical_target_key(),
-        passed: issues.is_empty(),
-        mora_accuracy_percent: Some(mora_eval.mora_accuracy_percent),
+        passed,
+        mora_accuracy_percent: Some(overlap_percent),
         pitch_matched,
         issues,
+        reference_realization,
         verified_at: recorded_at,
     })
+}
+
+/// Lazily verifies a single card's reference clip using SQLite `(audio_sha256, canonical_target_key)`
+/// caching, returning the verified record when available.
+pub fn verify_card_clip_cached(
+    card: &mut AnkiCard,
+    clip: PracticeTargetClip,
+    media_dir: &Path,
+    scorer: &dyn MoraScorer,
+    db: Option<&KotodamaDb>,
+    decoded_audio: Option<&DecodedAudio>,
+) -> Option<ReferenceVerificationRecord> {
+    let mut mem_cache = HashMap::new();
+    let mut report = DeckAudioReport::default();
+    verify_card_clip_inner(
+        card,
+        clip,
+        media_dir,
+        scorer,
+        db,
+        &PitchExtractionConfig::default(),
+        Utc::now(),
+        &mut mem_cache,
+        &mut report,
+        decoded_audio,
+    )
 }
 
 /// Verifies word and optional sentence reference clips across `cards`, caching results in SQLite
@@ -153,17 +206,50 @@ pub fn verify_deck_reference_audio(
     db: Option<&KotodamaDb>,
     report: &mut DeckAudioReport,
 ) -> Vec<(i64, String, String)> {
+    verify_deck_reference_audio_with_progress(cards, media_dir, scorer, db, report, None, |_, _| {
+    })
+}
+
+/// Verifies word and optional sentence reference clips across `cards` with cancellation and progress
+/// callbacks, caching each result in SQLite and returning failed entries for auto-exclusion.
+pub fn verify_deck_reference_audio_with_progress(
+    cards: &mut [AnkiCard],
+    media_dir: &Path,
+    scorer: &dyn MoraScorer,
+    db: Option<&KotodamaDb>,
+    report: &mut DeckAudioReport,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<(i64, String, String)> {
     let mut mem_cache: HashMap<(String, String), ReferenceVerificationRecord> = HashMap::new();
     let pitch_config = PitchExtractionConfig::default();
     let now = Utc::now();
+    let total_cards = cards.len();
     let mut failures = Vec::new();
+    on_progress(0, total_cards);
 
-    for card in cards {
+    for (idx, card) in cards.iter_mut().enumerate() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
         let was_flagged = card.has_audio_warnings();
         let mut card_issues = Vec::new();
         for clip in [PracticeTargetClip::Word, PracticeTargetClip::Sentence] {
-            if let Some(record) = verify_card_clip(card, clip, media_dir, scorer, db, &pitch_config, now, &mut mem_cache, report)
-                && !record.passed
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
+            if let Some(record) = verify_card_clip_inner(
+                card,
+                clip,
+                media_dir,
+                scorer,
+                db,
+                &pitch_config,
+                now,
+                &mut mem_cache,
+                report,
+                None,
+            ) && !record.passed
             {
                 card_issues.extend(record.issues);
             }
@@ -173,10 +259,12 @@ pub fn verify_deck_reference_audio(
             for issue in card_issues {
                 match &issue {
                     AudioQualityIssue::CanonicalMoraMismatch { .. } => {
-                        report.canonical_mora_mismatches = report.canonical_mora_mismatches.saturating_add(1);
+                        report.canonical_mora_mismatches =
+                            report.canonical_mora_mismatches.saturating_add(1);
                     }
                     AudioQualityIssue::CanonicalPitchMismatch { .. } => {
-                        report.canonical_pitch_mismatches = report.canonical_pitch_mismatches.saturating_add(1);
+                        report.canonical_pitch_mismatches =
+                            report.canonical_pitch_mismatches.saturating_add(1);
                     }
                     _ => {}
                 }
@@ -190,13 +278,14 @@ pub fn verify_deck_reference_audio(
             }
             failures.push((card.card_id, card.display_label(), reasons.join("; ")));
         }
+        on_progress(idx + 1, total_cards);
     }
 
     failures
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_card_clip(
+fn verify_card_clip_inner(
     card: &mut AnkiCard,
     clip: PracticeTargetClip,
     media_dir: &Path,
@@ -206,13 +295,19 @@ fn verify_card_clip(
     now: DateTime<Utc>,
     mem_cache: &mut HashMap<(String, String), ReferenceVerificationRecord>,
     report: &mut DeckAudioReport,
+    predecoded_audio: Option<&DecodedAudio>,
 ) -> Option<ReferenceVerificationRecord> {
     let (filename, stored_sha) = match clip {
         PracticeTargetClip::Word => (card.word_audio.as_str(), card.word_audio_sha256.clone()),
-        PracticeTargetClip::Sentence => (card.sentence_audio.as_deref()?, card.sentence_audio_sha256.clone()),
+        PracticeTargetClip::Sentence => (
+            card.sentence_audio.as_deref()?,
+            card.sentence_audio_sha256.clone(),
+        ),
     };
     let path = resolve_media_path(media_dir, filename).filter(|p| p.is_file())?;
-    let canonical = card_targets::resolve_canonical_card_target(card, clip).ok().flatten()?;
+    let canonical = card_targets::resolve_canonical_card_target(card, clip)
+        .ok()
+        .flatten()?;
     let sha256 = match stored_sha.filter(|s| !s.is_empty()) {
         Some(sha) => sha,
         None => {
@@ -230,35 +325,33 @@ fn verify_card_clip(
         report.cached_verifications = report.cached_verifications.saturating_add(1);
         return Some(cached.clone());
     }
-    if let Some(db_hit) = db.and_then(|c| c.get_reference_verification(&sha256, &target_key).ok().flatten()) {
+    if let Some(db_hit) =
+        db.and_then(|c| c.get_reference_verification(&sha256, &target_key).ok().flatten())
+    {
         report.cached_verifications = report.cached_verifications.saturating_add(1);
         mem_cache.insert(cache_key, db_hit.clone());
         return Some(db_hit);
     }
-    let decoded = decode_audio_file(&path).ok().filter(|d| d.duration_ms() >= MIN_VERIFIABLE_AUDIO_DURATION_MS)?;
-    let verified = verify_reference_audio_clip(
-        clip, &canonical, &decoded, &sha256, scorer, pitch_config, now,
-    ).ok()?;
+    let owned_decoded;
+    let decoded = match predecoded_audio {
+        Some(audio) if audio.duration_ms() >= MIN_VERIFIABLE_AUDIO_DURATION_MS => audio,
+        Some(_) => return None,
+        None => {
+            owned_decoded = decode_audio_file(&path)
+                .ok()
+                .filter(|d| d.duration_ms() >= MIN_VERIFIABLE_AUDIO_DURATION_MS)?;
+            &owned_decoded
+        }
+    };
+    let verified =
+        verify_reference_audio_clip(clip, &canonical, decoded, &sha256, scorer, pitch_config, now)
+            .ok()?;
     if let Some(conn) = db {
         let _ = conn.upsert_reference_verification(&verified);
     }
     mem_cache.insert(cache_key, verified.clone());
     report.verified_clips = report.verified_clips.saturating_add(1);
     Some(verified)
-}
-
-fn voiced_pitch_spans(morae: &[crate::models::MoraPitchComparison]) -> (Option<f32>, Option<f32>) {
-    let st_vals: Vec<f32> = morae.iter().filter_map(|m| m.user_median_semitones).collect();
-    let z_vals: Vec<f32> = morae.iter().filter_map(|m| m.user_median_z).collect();
-    let span = |vals: &[f32]| -> Option<f32> {
-        if vals.is_empty() {
-            return None;
-        }
-        let min_v = vals.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_v = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        Some(max_v - min_v)
-    };
-    (span(&st_vals), span(&z_vals))
 }
 
 #[cfg(test)]
@@ -345,7 +438,13 @@ mod tests {
         f.write_all(b"RIFF").expect("riff");
         f.write_all(&(36 + data_bytes).to_le_bytes()).expect("size");
         f.write_all(b"WAVEfmt ").expect("fmt");
-        for v in [16_u32, 0x0001_0001, audio.sample_rate, audio.sample_rate * 2, 0x0010_0002] {
+        for v in [
+            16_u32,
+            0x0001_0001,
+            audio.sample_rate,
+            audio.sample_rate * 2,
+            0x0010_0002,
+        ] {
             f.write_all(&v.to_le_bytes()).expect("hdr");
         }
         f.write_all(b"data").expect("data");
@@ -380,18 +479,23 @@ mod tests {
     }
 
     #[test]
-    fn verify_clip_accepts_good_audio_and_flags_mora_pitch_and_flat_mismatches() -> Result<()> {
+    fn verify_clip_accepts_heiban_alternative_readings_and_sentence_intonation_while_catching_gigo()
+    -> Result<()> {
         let canonical = g2p::analyze_japanese_text("飴")?;
         let good_logits = make_logits(&[("a", 5), ("m", 3), ("e", 5)]);
         let cfg = PitchExtractionConfig::default();
-        let verify = |matrix: CtcLogitsMatrix, freqs: &[f32], sha: &str| {
+        let verify = |clip: PracticeTargetClip,
+                      target: &CanonicalUtterance,
+                      matrix: CtcLogitsMatrix,
+                      freqs: &[f32],
+                      sha: &str| {
             let scorer = PhonemeCtcMoraScorer::new(CountingBackend {
                 matrix,
                 calls: Arc::new(AtomicUsize::new(0)),
             });
             verify_reference_audio_clip(
-                PracticeTargetClip::Word,
-                &canonical,
+                clip,
+                target,
                 &synth_contour_audio(freqs, 250),
                 sha,
                 &scorer,
@@ -400,21 +504,128 @@ mod tests {
             )
         };
 
-        let good = verify(good_logits.clone(), &[140.0, 220.0], "sha-good")?;
+        // 1. Standard Heiban rising contour passes and stores reference realization.
+        let good = verify(
+            PracticeTargetClip::Word,
+            &canonical,
+            good_logits.clone(),
+            &[140.0, 220.0],
+            "sha-good",
+        )?;
         assert!(good.passed, "{:?}", good.issues);
         assert_eq!(good.pitch_matched, Some(true));
+        assert_eq!(
+            good.reference_realization
+                .as_ref()
+                .map(|r| r.reference_kana.as_str()),
+            Some("あめ")
+        );
 
-        let inverted = verify(good_logits.clone(), &[220.0, 140.0], "sha-inv")?;
+        // 2. Calm/flat Heiban word recording passes without auto-exclusion.
+        let flat_heiban = verify(
+            PracticeTargetClip::Word,
+            &canonical,
+            good_logits.clone(),
+            &[170.0, 170.0],
+            "sha-flat-heiban",
+        )?;
+        assert!(flat_heiban.passed, "{:?}", flat_heiban.issues);
+
+        // 3. Opposite word accent (H-L instead of canonical L-H, 100% pitch error > 60%) fails.
+        let inverted = verify(
+            PracticeTargetClip::Word,
+            &canonical,
+            good_logits.clone(),
+            &[220.0, 140.0],
+            "sha-inv",
+        )?;
         assert!(!inverted.passed && inverted.pitch_matched == Some(false));
-        assert!(matches!(inverted.issues.first(), Some(AudioQualityIssue::CanonicalPitchMismatch { .. })));
+        assert!(matches!(
+            inverted.issues.first(),
+            Some(AudioQualityIssue::CanonicalPitchMismatch { .. })
+        ));
 
-        let flat = verify(good_logits, &[170.0, 170.0], "sha-flat")?;
-        assert!(!flat.passed);
-        assert!(matches!(flat.issues.first(), Some(AudioQualityIssue::CanonicalPitchMismatch { .. })));
+        // 4. Unvoiced/silent audio fails pitch check.
+        let silent_pitch = verify(
+            PracticeTargetClip::Word,
+            &canonical,
+            good_logits,
+            &[0.0, 0.0],
+            "sha-silent",
+        )?;
+        assert!(!silent_pitch.passed);
+        assert!(matches!(
+            silent_pitch.issues.first(),
+            Some(AudioQualityIssue::CanonicalPitchMismatch { .. })
+        ));
 
-        let wrong = verify(make_logits(&[("k", 3), ("u", 4), ("ts", 3), ("u", 4)]), &[0.0, 0.0], "sha-wrong")?;
+        // 5. Completely wrong clip (< 50% phoneme overlap) fails reading check.
+        let wrong = verify(
+            PracticeTargetClip::Word,
+            &canonical,
+            make_logits(&[("k", 3), ("u", 4), ("ts", 3), ("u", 4)]),
+            &[0.0, 0.0],
+            "sha-wrong",
+        )?;
         assert!(!wrong.passed && wrong.pitch_matched.is_none());
-        assert!(matches!(wrong.issues.first(), Some(AudioQualityIssue::CanonicalMoraMismatch { .. })));
+        assert!(matches!(
+            wrong.issues.first(),
+            Some(AudioQualityIssue::CanonicalMoraMismatch { .. })
+        ));
+
+        // 6. Valid alternative kanji reading (何: なに canonical vs なん spoken) passes >= 50% overlap.
+        let nani_canonical = g2p::analyze_japanese_text("何")?;
+        assert_eq!(nani_canonical.canonical_kana, "なに");
+        let nan_record = verify(
+            PracticeTargetClip::Word,
+            &nani_canonical,
+            make_logits(&[("n", 3), ("a", 4), ("N", 4)]),
+            &[200.0, 150.0],
+            "sha-nan",
+        )?;
+        assert!(nan_record.passed, "{:?}", nan_record.issues);
+        assert_eq!(
+            nan_record
+                .reference_realization
+                .as_ref()
+                .map(|r| r.reference_kana.as_str()),
+            Some("なん")
+        );
+
+        // 7. Sentence Audio never fails lexical H/L downsteps, only unvoiced/degenerate contours.
+        let sent_canonical = g2p::analyze_japanese_text("水を飲む。")?;
+        let sent_logits = make_logits(&[
+            ("m", 2),
+            ("i", 3),
+            ("z", 2),
+            ("u", 3),
+            ("o", 3),
+            ("n", 2),
+            ("o", 3),
+            ("m", 2),
+            ("u", 3),
+        ]);
+        let expressive_sent = verify(
+            PracticeTargetClip::Sentence,
+            &sent_canonical,
+            sent_logits.clone(),
+            &[230.0, 210.0, 190.0, 170.0, 150.0],
+            "sha-sent-ok",
+        )?;
+        assert!(expressive_sent.passed, "{:?}", expressive_sent.issues);
+
+        let unvoiced_sent = verify(
+            PracticeTargetClip::Sentence,
+            &sent_canonical,
+            sent_logits,
+            &[0.0, 0.0, 0.0, 0.0, 0.0],
+            "sha-sent-unvoiced",
+        )?;
+        assert!(!unvoiced_sent.passed);
+        assert!(matches!(
+            unvoiced_sent.issues.first(),
+            Some(AudioQualityIssue::CanonicalPitchMismatch { .. })
+        ));
         Ok(())
     }
 
@@ -458,7 +669,12 @@ mod tests {
         let mut cards3 = vec![test_card(42, "飴", "あめ", "ame.wav")];
         let (r3, f3) = run_sync(&mut cards3);
         assert_eq!(
-            (f3.len(), r3.verified_clips, r3.canonical_pitch_mismatches, r3.flagged_cards),
+            (
+                f3.len(),
+                r3.verified_clips,
+                r3.canonical_pitch_mismatches,
+                r3.flagged_cards
+            ),
             (1, 1, 1, 1)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);

@@ -2834,6 +2834,7 @@ dependencies = [
  "fsrs",
  "kotodama-scoring",
  "opus-decoder",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

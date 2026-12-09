@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
+use kotodama_scoring::models::ReferenceRealization;
 use serde::{Deserialize, Serialize};
 
 /// Source location for reading graduated Anki cards and media files.
@@ -590,8 +591,50 @@ pub struct ReferenceVerificationRecord {
     pub pitch_matched: Option<bool>,
     /// Any canonical verification issues recorded for this clip.
     pub issues: Vec<AudioQualityIssue>,
+    /// Acoustic kana and Viterbi `H`/`L` pitch realization observed on the verified native reference clip.
+    #[serde(default)]
+    pub reference_realization: Option<ReferenceRealization>,
     /// UTC timestamp when this verification ran.
     pub verified_at: DateTime<Utc>,
+}
+
+/// Staged progress snapshot streamed from Anki import, deck sync, or background verification workers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    /// Human-readable label describing the active processing stage.
+    pub stage_label: String,
+    /// Number of items completed in the current stage.
+    pub completed: usize,
+    /// Total number of items in the current stage (`0` when indeterminate).
+    pub total: usize,
+}
+
+impl ImportProgress {
+    /// Returns normalized stage progress ratio clamped to `0.0..=1.0`.
+    pub fn ratio(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.completed as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Cached file-level audio validation metadata keyed by resolved file path to skip re-hashing unchanged files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedAudioFileValidation {
+    /// Normalized path string for the audio file on disk.
+    pub file_path: String,
+    /// File size in bytes at validation time.
+    pub file_size: u64,
+    /// Whole seconds since Unix epoch for the file modification timestamp.
+    pub modified_secs: i64,
+    /// Sub-second nanoseconds for the file modification timestamp.
+    pub modified_nanos: u32,
+    /// Lowercase hex SHA-256 digest computed from raw file bytes.
+    pub audio_sha256: String,
+    /// File-level pre-flight audio quality issues (`TooShort`, `ClippedAudio`, `DecodeFailed`).
+    pub issues: Vec<AudioQualityIssue>,
 }
 
 /// Graduated Anki card imported into Kotodama for pronunciation practice.

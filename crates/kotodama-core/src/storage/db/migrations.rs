@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: &str = "4";
+const CURRENT_SCHEMA_VERSION: &str = "5";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -164,8 +164,18 @@ CREATE TABLE IF NOT EXISTS reference_audio_verifications (
     mora_accuracy_percent REAL,
     pitch_matched INTEGER,
     issues_json TEXT NOT NULL DEFAULT '[]',
+    reference_realization_json TEXT,
     verified_at TEXT NOT NULL,
     PRIMARY KEY (audio_sha256, canonical_target_key)
+);
+
+CREATE TABLE IF NOT EXISTS audio_file_cache (
+    file_path TEXT PRIMARY KEY,
+    file_size INTEGER NOT NULL,
+    modified_secs INTEGER NOT NULL,
+    modified_nanos INTEGER NOT NULL,
+    audio_sha256 TEXT NOT NULL,
+    issues_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -312,6 +322,13 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         "ALTER TABLE daily_streak ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
     )?;
 
+    ensure_column_exists(
+        conn,
+        "reference_audio_verifications",
+        "reference_realization_json",
+        "ALTER TABLE reference_audio_verifications ADD COLUMN reference_realization_json TEXT",
+    )?;
+
     let local_device_id = ensure_device_id(conn)?;
     backfill_sync_identifiers(conn, &local_device_id)?;
 
@@ -328,7 +345,7 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         params![CURRENT_SCHEMA_VERSION],
     )
     .context("Failed to record schema_version in sync_meta")?;
-    conn.execute_batch("PRAGMA user_version = 4;")
+    conn.execute_batch("PRAGMA user_version = 5;")
         .context("Failed to update SQLite user_version")?;
 
     Ok(())
@@ -636,6 +653,8 @@ mod tests {
             assert!(table_columns(&conn, "excluded_cards")?.contains("updated_at_ms"));
             assert!(table_columns(&conn, "excluded_cards")?.contains("exclusion_reason"));
             assert!(table_columns(&conn, "reference_audio_verifications")?.contains("issues_json"));
+            assert!(table_columns(&conn, "reference_audio_verifications")?.contains("reference_realization_json"));
+            assert!(table_columns(&conn, "audio_file_cache")?.contains("audio_sha256"));
             assert!(table_columns(&conn, "app_settings")?.contains("value_json"));
             assert!(table_columns(&conn, "paired_devices")?.contains("token_hash"));
             assert!(table_columns(&conn, "paired_devices")?.contains("revoked_at"));
@@ -644,7 +663,7 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(schema_version, "4");
+            assert_eq!(schema_version, "5");
 
             let linked_count: i64 = conn.query_row(
                 "SELECT COUNT(*)

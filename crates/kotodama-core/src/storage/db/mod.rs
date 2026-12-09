@@ -12,10 +12,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use crate::models::{
-    AnkiCard, AudioQualityIssue, CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak,
-    DashboardSnapshot, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport,
-    DeckWorkspaceConfig, ExportBundle, FieldMapping, FsrsCardState, FsrsRating, KanaStats,
-    MoraAttempt, PitchErrorLogEntry, PracticeMode, ReferenceVerificationRecord, ReviewLogEntry,
+    AnkiCard, AudioQualityIssue, CachedAudioFileValidation, CardPitchSummary, DailyAccuracyPoint,
+    DailyGoal, DailyStreak, DashboardSnapshot, DeckAudioReport, DeckConfig, DeckSource,
+    DeckSyncReport, DeckWorkspaceConfig, ExportBundle, FieldMapping, FsrsCardState, FsrsRating,
+    KanaStats, MoraAttempt, PitchErrorLogEntry, PracticeMode, ReferenceRealization,
+    ReferenceVerificationRecord, ReviewLogEntry,
 };
 
 /// Local SQLite store managing independent FSRS scheduling, streaks, review history, and kana stats.
@@ -273,7 +274,7 @@ impl KotodamaDb {
             .conn
             .query_row(
                 "SELECT audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
-                        pitch_matched, issues_json, verified_at
+                        pitch_matched, issues_json, reference_realization_json, verified_at
                  FROM reference_audio_verifications
                  WHERE audio_sha256 = ?1 AND canonical_target_key = ?2",
                 params![audio_sha256, canonical_target_key],
@@ -284,17 +285,40 @@ impl KotodamaDb {
                     let mora_acc = r.get::<_, Option<f64>>(3)?.map(|v| v as f32);
                     let pitch_matched = r.get::<_, Option<i64>>(4)?.map(|v| v != 0);
                     let issues_json: String = r.get(5)?;
-                    let verified_raw: String = r.get(6)?;
-                    Ok((sha, key, passed, mora_acc, pitch_matched, issues_json, verified_raw))
+                    let realization_json: Option<String> = r.get(6)?;
+                    let verified_raw: String = r.get(7)?;
+                    Ok((
+                        sha,
+                        key,
+                        passed,
+                        mora_acc,
+                        pitch_matched,
+                        issues_json,
+                        realization_json,
+                        verified_raw,
+                    ))
                 },
             )
             .optional()
             .context("Failed to query reference_audio_verifications")?;
 
         row.map(
-            |(sha, key, passed, mora_accuracy_percent, pitch_matched, issues_json, verified_raw)| {
+            |(
+                sha,
+                key,
+                passed,
+                mora_accuracy_percent,
+                pitch_matched,
+                issues_json,
+                realization_json,
+                verified_raw,
+            )| {
                 let issues: Vec<AudioQualityIssue> =
                     serde_json::from_str(&issues_json).unwrap_or_default();
+                let reference_realization: Option<ReferenceRealization> = realization_json
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| serde_json::from_str(s).ok());
                 let verified_at = parse_utc(&verified_raw)?;
                 Ok(ReferenceVerificationRecord {
                     audio_sha256: sha,
@@ -303,6 +327,7 @@ impl KotodamaDb {
                     mora_accuracy_percent,
                     pitch_matched,
                     issues,
+                    reference_realization,
                     verified_at,
                 })
             },
@@ -317,19 +342,26 @@ impl KotodamaDb {
     ) -> Result<()> {
         let issues_json = serde_json::to_string(&record.issues)
             .context("Failed to serialize ReferenceVerificationRecord issues")?;
+        let realization_json = record
+            .reference_realization
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("Failed to serialize ReferenceRealization")?;
         let pitch_int: Option<i64> = record.pitch_matched.map(i64::from);
         let mora_f64: Option<f64> = record.mora_accuracy_percent.map(f64::from);
         self.conn
             .execute(
                 "INSERT INTO reference_audio_verifications (
                      audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
-                     pitch_matched, issues_json, verified_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     pitch_matched, issues_json, reference_realization_json, verified_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(audio_sha256, canonical_target_key) DO UPDATE SET
                      passed = excluded.passed,
                      mora_accuracy_percent = excluded.mora_accuracy_percent,
                      pitch_matched = excluded.pitch_matched,
                      issues_json = excluded.issues_json,
+                     reference_realization_json = excluded.reference_realization_json,
                      verified_at = excluded.verified_at",
                 params![
                     record.audio_sha256,
@@ -338,11 +370,55 @@ impl KotodamaDb {
                     mora_f64,
                     pitch_int,
                     issues_json,
+                    realization_json,
                     format_utc(record.verified_at),
                 ],
             )
             .context("Failed to upsert reference_audio_verifications row")?;
         Ok(())
+    }
+
+    /// Loads cached file-level audio validation metadata keyed by `file_path`.
+    pub fn load_audio_file_cache(&self) -> Result<HashMap<String, CachedAudioFileValidation>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT file_path, file_size, modified_secs, modified_nanos, audio_sha256, issues_json
+                 FROM audio_file_cache",
+            )
+            .context("Failed to prepare audio_file_cache query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    row.get::<_, i64>(2)?,
+                    u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .context("Failed to query audio_file_cache")?;
+
+        let mut map = HashMap::new();
+        for row in rows {
+            let (file_path, file_size, modified_secs, modified_nanos, audio_sha256, issues_json) =
+                row.context("Failed to read audio_file_cache row")?;
+            let issues: Vec<AudioQualityIssue> =
+                serde_json::from_str(&issues_json).unwrap_or_default();
+            map.insert(
+                file_path.clone(),
+                CachedAudioFileValidation {
+                    file_path,
+                    file_size,
+                    modified_secs,
+                    modified_nanos,
+                    audio_sha256,
+                    issues,
+                },
+            );
+        }
+        Ok(map)
     }
 
     /// Non-destructively auto-excludes failed reference cards while respecting manual restores (`deleted = 1`)
@@ -438,6 +514,18 @@ impl KotodamaDb {
         config: &DeckConfig,
         incoming_cards: &[AnkiCard],
         audio_report: &DeckAudioReport,
+    ) -> Result<DeckSyncReport> {
+        self.sync_imported_deck_with_audio_cache(config, incoming_cards, audio_report, &[])
+    }
+
+    /// Incrementally syncs `incoming_cards`, `config`, and `new_audio_cache` inside a single SQLite
+    /// transaction while preserving FSRS states, review history, kana stats, and per-deck exclusions.
+    pub fn sync_imported_deck_with_audio_cache(
+        &mut self,
+        config: &DeckConfig,
+        incoming_cards: &[AnkiCard],
+        audio_report: &DeckAudioReport,
+        new_audio_cache: &[CachedAudioFileValidation],
     ) -> Result<DeckSyncReport> {
         config.validate()?;
         let now_ms = now_millis();
@@ -578,6 +666,38 @@ impl KotodamaDb {
         .context("Failed to clear active deck flag during sync")?;
         upsert_deck_config_tx(&tx, config, Some(audio_report), true, now_ms)?;
         upsert_field_mapping_tx(&tx, &config.deck_name, &config.field_mapping, now_ms)?;
+
+        if !new_audio_cache.is_empty() {
+            let mut upsert_cache = tx
+                .prepare(
+                    "INSERT INTO audio_file_cache (
+                         file_path, file_size, modified_secs, modified_nanos, audio_sha256, issues_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(file_path) DO UPDATE SET
+                         file_size = excluded.file_size,
+                         modified_secs = excluded.modified_secs,
+                         modified_nanos = excluded.modified_nanos,
+                         audio_sha256 = excluded.audio_sha256,
+                         issues_json = excluded.issues_json",
+                )
+                .context("Failed to prepare audio_file_cache upsert statement")?;
+            for entry in new_audio_cache {
+                let issues_json = serde_json::to_string(&entry.issues)
+                    .context("Failed to serialize audio_file_cache issues JSON")?;
+                upsert_cache
+                    .execute(params![
+                        entry.file_path,
+                        i64::try_from(entry.file_size).unwrap_or(i64::MAX),
+                        entry.modified_secs,
+                        i64::from(entry.modified_nanos),
+                        entry.audio_sha256,
+                        issues_json,
+                    ])
+                    .with_context(|| {
+                        format!("Failed to upsert audio_file_cache entry '{}'", entry.file_path)
+                    })?;
+            }
+        }
 
         tx.commit()
             .context("Failed to commit incremental deck sync transaction")?;
@@ -2713,6 +2833,11 @@ mod tests {
                 expected_kana: "くつ".to_string(),
                 recognized_summary: "a r i".to_string(),
             }],
+            reference_realization: Some(ReferenceRealization {
+                reference_kana: "あり".to_string(),
+                mora_units: Vec::new(),
+                pitch_levels: Vec::new(),
+            }),
             verified_at: now,
         };
         assert!(db.get_reference_verification("deadbeef", "くつ:LH")?.is_none());
@@ -2760,6 +2885,60 @@ mod tests {
             1
         );
         assert!(db.load_deck_workspace_metadata()?.is_card_excluded("Core 2k", 42));
+        Ok(())
+    }
+
+    #[test]
+    fn batched_sync_and_audio_file_cache_persist_atomically_in_single_transaction() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let config = sample_deck_config("Core 2k");
+        let cards: Vec<AnkiCard> = (1..=50_i64)
+            .map(|id| {
+                let mut c = sample_card("Core 2k", id, "水", "みず");
+                c.word_audio_sha256 = Some(format!("sha_{id}"));
+                c
+            })
+            .collect();
+        let cache_entries: Vec<CachedAudioFileValidation> = (1..=50_i64)
+            .map(|id| CachedAudioFileValidation {
+                file_path: format!("/media/clip_{id}.wav"),
+                file_size: 4096 + id as u64,
+                modified_secs: 1_700_000_000 + id,
+                modified_nanos: 123,
+                audio_sha256: format!("sha_{id}"),
+                issues: Vec::new(),
+            })
+            .collect();
+        let report = DeckAudioReport {
+            total_cards: cards.len(),
+            total_clips_checked: cards.len(),
+            ..DeckAudioReport::default()
+        };
+
+        let sync_report = db.sync_imported_deck_with_audio_cache(
+            &config,
+            &cards,
+            &report,
+            &cache_entries,
+        )?;
+        assert_eq!(sync_report.added_cards, 50);
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 50);
+        let loaded_cache = db.load_audio_file_cache()?;
+        assert_eq!(loaded_cache.len(), 50);
+        assert_eq!(
+            loaded_cache["/media/clip_10.wav"].audio_sha256,
+            "sha_10"
+        );
+
+        let bad_config = DeckConfig {
+            deck_name: String::new(),
+            ..config
+        };
+        assert!(
+            db.sync_imported_deck_with_audio_cache(&bad_config, &[], &report, &[])
+                .is_err()
+        );
+        assert_eq!(db.load_imported_cards("Core 2k")?.len(), 50);
         Ok(())
     }
 }
