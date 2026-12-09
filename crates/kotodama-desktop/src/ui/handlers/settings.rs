@@ -38,6 +38,9 @@ impl KotodamaApp {
                 if tab == NavTab::Dashboard {
                     return ControlFlow::Break(self.launch_dashboard_refresh());
                 }
+                if tab == NavTab::Practice && self.daily_lesson.is_none() {
+                    return ControlFlow::Break(self.launch_daily_lesson_refresh());
+                }
             }
             Message::SelectPracticeMode(mode) => {
                 self.active_mode = mode;
@@ -82,6 +85,13 @@ impl KotodamaApp {
                 self.settings.playback_speed = speed;
                 self.persist_settings();
             }
+            Message::SetDailyGoalLessons(lessons) => {
+                let goal = DailyGoal::Lessons(lessons);
+                self.settings.daily_goal = goal;
+                self.streak.daily_goal = goal;
+                self.dashboard_state.snapshot.streak.daily_goal = goal;
+                self.persist_settings();
+            }
             Message::SetDailyGoalCards(cards) => {
                 let goal = DailyGoal::Cards(cards);
                 self.settings.daily_goal = goal;
@@ -109,10 +119,7 @@ impl KotodamaApp {
                     );
                 }
             },
-            Message::OptimizeFsrsParameters => {
-                if self.is_optimizing_fsrs {
-                    return ControlFlow::Break(Task::none());
-                }
+            Message::ResetPlacementTestOut => {
                 let db_path = match self.resolve_db_path() {
                     Ok(path) => path,
                     Err(err) => {
@@ -120,44 +127,23 @@ impl KotodamaApp {
                         return ControlFlow::Break(Task::none());
                     }
                 };
-                self.is_optimizing_fsrs = true;
-                self.last_fsrs_optimize_status = Some("Optimizing FSRS parameters...".to_string());
                 return ControlFlow::Break(Task::perform(
                     run_blocking(move || {
-                        let db = KotodamaDb::open(&db_path)?;
-                        let reviews = db.list_review_logs(None)?;
-                        kotodama_core::scoring::fsrs_bridge::optimize_fsrs_parameters(&reviews)
+                        let mut db = KotodamaDb::open(&db_path)?;
+                        db.set_placement_tested_out(false)
                     }),
-                    Message::FsrsParametersOptimized,
+                    Message::SkillProfileUpdated,
                 ));
             }
-            Message::FsrsParametersOptimized(result) => {
-                self.is_optimizing_fsrs = false;
-                match result {
-                    Ok(weights) => {
-                        let count = weights.len();
-                        self.settings.fsrs_custom_weights = Some(weights);
-                        self.persist_settings();
-                        self.last_fsrs_optimize_status = Some(format!(
-                            "Personalized FSRS weights updated ({count} parameters)."
-                        ));
-                    }
-                    Err(err_msg) => {
-                        self.last_fsrs_optimize_status = None;
-                        self.report_error_message(
-                            "FSRS Optimization Failed",
-                            err_msg,
-                            Some("Continue practicing until you have at least 400 logged reviews.".to_string()),
-                        );
-                    }
+            Message::SkillProfileUpdated(result) => match result {
+                Ok(profile) => {
+                    self.skill_profile = profile.clone();
+                    self.dashboard_state.snapshot.skill_profile = profile;
                 }
-            }
-            Message::ResetFsrsParameters => {
-                self.settings.fsrs_custom_weights = None;
-                self.persist_settings();
-                self.last_fsrs_optimize_status =
-                    Some("Reset to default FSRS weights.".to_string());
-            }
+                Err(err_msg) => {
+                    self.report_error_message("Skill Profile Update Failed", err_msg, None);
+                }
+            },
             Message::CalendarDateCheckTick => {
                 self.reconcile_local_date_rollover(Local::now().date_naive());
             }

@@ -24,7 +24,7 @@ pub(super) fn render_modal_overlay<'a>(dialog: Element<'a, Message>) -> Element<
 }
 
 pub(super) const ABOUT_ACKNOWLEDGEMENTS: [&str; 4] = [
-    "GUI & Scheduling: Iced, FSRS (fsrs-rs), and bundled SQLite (rusqlite, Public Domain).",
+    "GUI & Storage: Iced, and bundled SQLite (rusqlite, Public Domain).",
     "Audio & Inference: CPAL, Rodio, Symphonia, Opus, and ONNX Runtime (ort, MIT).",
     "Japanese G2P & Dictionary: jpreprocess, Open JTalk, and NAIST-JDIC (BSD-3-Clause).",
     "Phoneme CTC Model: air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX (Apache-2.0; derived from rinna/japanese-hubert-base and prj-beatrice). See THIRD_PARTY_NOTICES.md for full transitive crate and asset notices.",
@@ -120,7 +120,7 @@ impl KotodamaApp {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-                text("Local-first Japanese pronunciation & pitch-accent trainer powered by Anki and FSRS.")
+                text("Local-first Japanese pronunciation & pitch-accent trainer powered by BYOR Anki audio and adaptive lessons.")
                     .size(13)
                     .color(colors.text_muted),
             ]
@@ -207,7 +207,7 @@ impl KotodamaApp {
                 text("Privacy & On-Device Processing")
                     .size(15)
                     .color(colors.text_primary),
-                text("All microphone recordings, F0 pitch extraction, ONNX phoneme scoring, and FSRS review logs run locally on your device. No audio or telemetry leaves your computer.")
+                text("All microphone recordings, F0 pitch extraction, ONNX phoneme scoring, and skill mastery logs run locally on your device. No audio or telemetry leaves your computer.")
                     .size(13)
                     .color(colors.text_muted),
                 text(format!("Database: {db_display}"))
@@ -284,7 +284,7 @@ impl KotodamaApp {
         let warning_box = container(
             column![
                 text("This permanently clears:").size(14).color(colors.danger),
-                text("• All FSRS card intervals, stability, difficulty, and due dates")
+                text("• Your Learner Skill Profile, perception mastery, and sentence ceiling")
                     .size(13)
                     .color(colors.text_primary),
                 text("• Every recorded review log and per-card pitch error history")
@@ -372,7 +372,7 @@ impl KotodamaApp {
         let warning_box = container(
             column![
                 text("This permanently deletes:").size(14).color(colors.danger),
-                text("• All SQLite databases (FSRS schedules, review logs, kana stats, imported cards)")
+                text("• All SQLite databases (skill profile, review logs, kana stats, imported cards)")
                     .size(13)
                     .color(colors.text_primary),
                 text("• Reference audio verification caches and file validation caches")

@@ -117,6 +117,18 @@ pub fn play_audio_file_at_speed(path: &Path, speed: PlaybackSpeed) -> Result<()>
     play_decoded_audio(decoded, speed)
 }
 
+/// Plays the native reference clip, pauses 300ms, and then plays the user's recorded take
+/// for immediate A/B contrast on failed production takes.
+pub fn play_ab_comparison(
+    native: DecodedAudio,
+    user_take: DecodedAudio,
+    speed: PlaybackSpeed,
+) -> Result<()> {
+    play_decoded_audio(native, speed)?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    play_decoded_audio(user_take, PlaybackSpeed::Normal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

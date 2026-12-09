@@ -92,15 +92,14 @@ pub enum Message {
     ToggleIncludeBasicShortWords(bool),
     /// Switches reference playback speed (`0.75x` or `1.0x`).
     SelectPlaybackSpeed(PlaybackSpeed),
+    /// Updates the daily lesson goal preset.
+    SetDailyGoalLessons(u32),
     /// Updates the daily card goal preset.
     SetDailyGoalCards(u32),
     /// Updates the daily practice duration goal preset in minutes.
     SetDailyGoalMinutes(u32),
     /// Updates the score-to-FSRS rating thresholds.
     SetScoreThresholds(ScoreThresholds),
-    OptimizeFsrsParameters,
-    FsrsParametersOptimized(Result<Vec<f32>, String>),
-    ResetFsrsParameters,
     /// Prompts for a folder and exports review history, kana stats, and pitch logs to CSV.
     ExportCsvRequested,
     /// Receives the outcome of exporting database records to CSV files.
@@ -381,6 +380,36 @@ pub enum Message {
     LanSyncPollTick,
     /// Dismisses a single toast notification by ID.
     DismissToast(u64),
+    /// Requests loading or refreshing Today's Lesson and the Learner Skill Profile.
+    LoadDailyLesson,
+    /// Receives the loaded Learner Skill Profile and Today's Lesson plan.
+    DailyLessonLoaded(
+        Result<
+            (
+                kotodama_core::models::LearnerSkillProfile,
+                Option<kotodama_core::models::DailyLessonPlan>,
+            ),
+            String,
+        >,
+    ),
+    /// Starts Today's adaptive Daily Lesson from Block 1.
+    StartDailyLesson,
+    /// Starts the optional Placement / Test-Out perception check.
+    StartPlacementCheck,
+    /// Selects a Kotu-style `1`–`4` pitch-shape perception option.
+    AnswerPerceptionOption(usize),
+    /// Advances to the next item or block in Today's Lesson.
+    AdvanceLessonItem,
+    /// Opens the linked Phase 17 micro-lesson guide in the Learn tab.
+    OpenLessonGuide(String),
+    /// Receives the updated DailyStreak after completing Today's Lesson.
+    DailyStreakRefreshed(DailyStreak),
+    /// Receives an updated Learner Skill Profile after a skill attempt or placement test-out.
+    SkillProfileUpdated(Result<kotodama_core::models::LearnerSkillProfile, String>),
+    /// Resets the Placement / Test-Out Check flag in Settings.
+    ResetPlacementTestOut,
+    /// Receives completion status for automatic A/B (`Native → 300ms → Your Take`) playback.
+    AbPlaybackFinished(Result<(), String>),
     /// Clears all currently visible toast notifications.
     ClearAllToasts,
 }

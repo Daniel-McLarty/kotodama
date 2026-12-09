@@ -18,7 +18,7 @@ use iced::{
 use kotodama_core::models::{
     CardPitchSummary, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
     KanaMistakeEntry, KanaSortOrder, KanaStats, MoraAttempt, NavTab, PitchErrorLogEntry,
-    ResolvedTheme,
+    ResolvedTheme, SkillCategory,
 };
 use kotodama_core::scoring::mora::{mora_equivalence_rule, normalize_to_hiragana};
 use crate::ui::Message;
@@ -429,6 +429,7 @@ pub fn view<'a>(
     let snapshot = &state.snapshot;
 
     let hero_and_kpis = render_streak_and_kpis(state, streak, snapshot, colors);
+    let skill_card = render_skill_mastery_card(snapshot, colors);
     let charts_card = render_accuracy_charts_card(state, snapshot, resolved_theme, colors);
     let kana_card = render_kana_breakdown_card(state, snapshot, colors);
     let pitch_card = render_card_pitch_history_card(state, snapshot, resolved_theme, colors);
@@ -436,6 +437,7 @@ pub fn view<'a>(
 
     column![
         hero_and_kpis,
+        skill_card,
         charts_card,
         kana_card,
         pitch_card,
@@ -443,6 +445,78 @@ pub fn view<'a>(
     ]
     .spacing(18)
     .width(Length::Fill)
+    .into()
+}
+
+fn render_skill_mastery_card<'a>(
+    snapshot: &'a DashboardSnapshot,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let profile = &snapshot.skill_profile;
+    let perception_pct = profile.category_mastery(SkillCategory::Perception);
+    let pitch_pct = profile.category_mastery(SkillCategory::PitchProduction);
+    let rhythm_pct = profile.category_mastery(SkillCategory::MoraRhythm);
+
+    let gate_badge = if profile.is_production_unlocked() {
+        container(
+            text("Production Unlocked")
+                .size(12)
+                .color(colors.sage),
+        )
+        .padding([4, 10])
+        .style(theme::badge_style(colors.sage_soft, colors.sage))
+    } else {
+        container(
+            text("Ear-First Gate (< 85%)")
+                .size(12)
+                .color(colors.amber),
+        )
+        .padding([4, 10])
+        .style(theme::badge_style(colors.amber_soft, colors.amber))
+    };
+
+    let ceiling_badge = container(
+        text(format!("Sentence Ceiling: <= {} morae", profile.sentence_length_ceiling))
+            .size(12)
+            .color(colors.text_primary),
+    )
+    .padding([4, 10])
+    .style(theme::badge_style(colors.card_muted, colors.border));
+
+    let skill_row = |label: &'static str, pct: f32, accent: Color| {
+        column![
+            row![
+                text(label).size(13).color(colors.text_primary),
+                space().width(Length::Fill),
+                text(format!("{pct:.0}%")).size(13).color(accent),
+            ]
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=100.0, pct)
+                .girth(8)
+                .style(theme::progress_bar_style(accent)),
+        ]
+        .spacing(5)
+    };
+
+    container(
+        column![
+            row![
+                text("Learner Skill Mastery").size(18).color(colors.text_primary),
+                space().width(Length::Fill),
+                ceiling_badge,
+                gate_badge,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            skill_row(SkillCategory::Perception.label(), perception_pct, colors.sage),
+            skill_row(SkillCategory::PitchProduction.label(), pitch_pct, colors.coral),
+            skill_row(SkillCategory::MoraRhythm.label(), rhythm_pct, colors.amber),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fill)
+    .padding(20)
+    .style(theme::card_style)
     .into()
 }
 
@@ -531,6 +605,7 @@ fn render_streak_and_kpis<'a>(
     .style(theme::card_style);
 
     let today_value = match streak.daily_goal {
+        DailyGoal::Lessons(_) => format!("{} lessons", streak.lessons_completed_today),
         DailyGoal::Cards(_) => format!("{} cards", streak.cards_practiced_today),
         DailyGoal::Minutes(_) => format!("{} min", streak.minutes_practiced_today),
     };

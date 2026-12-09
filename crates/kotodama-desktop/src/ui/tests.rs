@@ -861,6 +861,7 @@ fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
             total_sessions: 12,
             cards_practiced_today: 5,
             minutes_practiced_today: 8,
+            lessons_completed_today: 1,
             last_practice_date: Some(
                 NaiveDate::from_ymd_opt(2026, 11, 27).unwrap_or(NaiveDate::MIN),
             ),
@@ -886,6 +887,7 @@ fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
             recent_errors: vec![18.0, 14.0],
         }],
         pitch_error_logs: Vec::new(),
+        skill_profile: Default::default(),
     };
 
     let _ = app.update(Message::DashboardLoaded(Ok(snapshot)));
@@ -1108,6 +1110,7 @@ fn local_date_rollover_resets_daily_goal_and_breaks_missed_streak_in_app_and_db(
         total_sessions: 10,
         cards_practiced_today: 7,
         minutes_practiced_today: 4,
+        lessons_completed_today: 0,
         last_practice_date: Some(day1),
         daily_goal: DailyGoal::Cards(10),
     };
@@ -2135,7 +2138,12 @@ fn practice_evaluation_dual_target_accepts_reference_alternative_reading() -> an
 }
 
 #[test]
-fn fsrs_optimizer_persists_and_resets_custom_weights() -> anyhow::Result<()> {
+fn daily_lesson_goal_and_perception_flow_update_app_state_cleanly() -> anyhow::Result<()> {
+    use chrono::NaiveDate;
+    use kotodama_core::models::{
+        ByorCorpusEntry, LearnerSkillProfile, LessonBlockKind, PitchPatternKind,
+    };
+
     let dir = tempfile::tempdir()?;
     let settings_path = dir.path().join("settings.json");
     let deck_path = dir.path().join("deck_workspace.json");
@@ -2146,15 +2154,61 @@ fn fsrs_optimizer_persists_and_resets_custom_weights() -> anyhow::Result<()> {
         deck_path.clone(),
         db_path.clone(),
     );
-    let sample_weights = vec![0.4; 21];
-    let _ = app.update(Message::FsrsParametersOptimized(Ok(sample_weights.clone())));
-    assert_eq!(app.settings.fsrs_custom_weights, Some(sample_weights.clone()));
+    let _ = app.update(Message::SetDailyGoalLessons(2));
+    assert_eq!(app.settings.daily_goal, DailyGoal::Lessons(2));
+    assert_eq!(app.streak.daily_goal, DailyGoal::Lessons(2));
 
     let reloaded = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path);
-    assert_eq!(reloaded.settings.fsrs_custom_weights, Some(sample_weights));
+    assert_eq!(reloaded.settings.daily_goal, DailyGoal::Lessons(2));
 
-    let _ = app.update(Message::ResetFsrsParameters);
-    assert!(app.settings.fsrs_custom_weights.is_none());
+    let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+    let mut cards = Vec::new();
+    let mut corpus = Vec::new();
+    for id in 1..=6 {
+        cards.push(AnkiCard {
+            card_id: id,
+            note_id: id,
+            deck_name: "Core 2k".to_string(),
+            word: "桜".to_string(),
+            kana: "さくら".to_string(),
+            sentence: None,
+            sentence_kana: None,
+            word_audio: format!("w{id}.mp3"),
+            word_audio_sha256: None,
+            sentence_audio: None,
+            sentence_audio_sha256: None,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+            phonetic_profile: None,
+        });
+        corpus.push(ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: id,
+            word: "桜".to_string(),
+            canonical_kana: "さくら".to_string(),
+            pitch_pattern: PitchPatternKind::Heiban,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        });
+    }
+    let profile = LearnerSkillProfile::new();
+    let plan = kotodama_core::learn::generate_daily_lesson(today, &profile, &corpus, &cards);
+    let _ = app.update(Message::DailyLessonLoaded(Ok((profile, Some(plan)))));
+    assert!(app.daily_lesson.is_some());
+
+    let _ = app.update(Message::StartDailyLesson);
+    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
+    assert!(app.practice_state.lesson_active);
+    assert_eq!(
+        app.practice_state.current_lesson_block().map(|b| b.kind),
+        Some(LessonBlockKind::TeachingIntro)
+    );
     Ok(())
 }
 

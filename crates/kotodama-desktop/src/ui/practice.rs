@@ -16,17 +16,20 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use kotodama_core::models::{
-    AccentDropDiagnosis, AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
-    MoraChipTone, MoraJudgement, MoraPitchAnalysis, MoraTargetResolution, NavTab,
-    PhonemeModelStatus, PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus,
-    PracticeEvaluationResult, PracticeFocus, PracticeMicViewState, PracticeMode,
-    PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip, PronunciationHazard,
-    RecordedTake, ReferenceContourPreview, ReferenceVerificationRecord, ResolvedTheme,
-    ShadowingCountdownState,
+    AccentDropDiagnosis, AnkiCard, AppSettings, DailyLessonPlan, DailyStreak, DecodedAudio,
+    FsrsCardState, FsrsRating, LearnerSkillProfile, LessonBlock, LessonBlockKind,
+    LessonGradingState, LessonItem, MoraChipTone, MoraJudgement, MoraPitchAnalysis,
+    MoraTargetResolution, NavTab, PhonemeModelStatus, PitchLevel, PitchTransition, PlaybackSpeed,
+    PracticeDeckStatus, PracticeEvaluationResult, PracticeFocus, PracticeMicViewState,
+    PracticeMode, PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip,
+    PronunciationHazard, RecordedTake, ReferenceContourPreview, ReferenceVerificationRecord,
+    ResolvedTheme, ShadowingCountdownState,
 };
+use kotodama_core::learn::find_micro_lesson;
 use kotodama_core::scoring::card_targets::resolve_card_mora_target;
 use kotodama_core::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
 use crate::ui::theme::{self, ThemeTokens};
+use crate::ui::widgets::pitch_shape::{PitchShapeCell, PitchShapeData, pitch_shape_card};
 use crate::ui::{Message, MicMeterProgram};
 
 const COUNTDOWN_TOTAL_BEATS: u8 = 3;
@@ -118,6 +121,22 @@ pub struct PracticeState {
     pub flushed_session_minutes: u32,
     /// Aggregated end-of-session metrics.
     pub summary: PracticeSessionSummary,
+    /// Whether Today's adaptive Daily Lesson (or Placement Check) is active.
+    pub lesson_active: bool,
+    /// Ordered blocks in the active Daily Lesson.
+    pub lesson_blocks: Vec<LessonBlock>,
+    /// Current block index in `lesson_blocks`.
+    pub lesson_block_index: usize,
+    /// Current item index inside `lesson_blocks[lesson_block_index]`.
+    pub lesson_item_index: usize,
+    /// Whether the active lesson is the optional Placement / Test-Out Check.
+    pub is_placement_check: bool,
+    /// Number of correct answers in the active Placement Check.
+    pub placement_correct_count: usize,
+    /// Selected option index (`0..4`) in the current Perception Drill question.
+    pub perception_selected_option: Option<usize>,
+    /// Whether automatic A/B playback (`Native -> 300ms -> Your Take`) is playing.
+    pub ab_playback_active: bool,
     score_sum: f64,
     score_count: u32,
     mora_sum: f64,
@@ -162,6 +181,14 @@ impl Default for PracticeState {
             session_elapsed_ms: 0,
             flushed_session_minutes: 0,
             summary: PracticeSessionSummary::default(),
+            lesson_active: false,
+            lesson_blocks: Vec::new(),
+            lesson_block_index: 0,
+            lesson_item_index: 0,
+            is_placement_check: false,
+            placement_correct_count: 0,
+            perception_selected_option: None,
+            ab_playback_active: false,
             score_sum: 0.0,
             score_count: 0,
             mora_sum: 0.0,
@@ -176,7 +203,116 @@ impl Default for PracticeState {
 impl PracticeState {
     /// Returns the currently active [`AnkiCard`] in the practice queue, if any.
     pub fn current_card(&self) -> Option<&AnkiCard> {
-        self.queue.get(self.current_index)
+        if self.lesson_active {
+            self.current_lesson_item().map(|item| &item.card)
+        } else {
+            self.queue.get(self.current_index)
+        }
+    }
+
+    /// Returns the active [`LessonBlock`] when running Today's Lesson.
+    pub fn current_lesson_block(&self) -> Option<&LessonBlock> {
+        self.lesson_blocks.get(self.lesson_block_index)
+    }
+
+    /// Returns the active [`LessonItem`] when running Today's Lesson.
+    pub fn current_lesson_item(&self) -> Option<&LessonItem> {
+        self.current_lesson_block()
+            .and_then(|block| block.items.get(self.lesson_item_index))
+    }
+
+    /// Initializes Today's adaptive Daily Lesson session.
+    pub fn begin_daily_lesson(&mut self, plan: &DailyLessonPlan, blind_mode: bool) {
+        self.lesson_active = true;
+        self.is_placement_check = false;
+        self.placement_correct_count = 0;
+        self.lesson_blocks = plan
+            .blocks
+            .iter()
+            .filter(|b| !b.items.is_empty())
+            .cloned()
+            .collect();
+        self.lesson_block_index = 0;
+        self.lesson_item_index = 0;
+        self.perception_selected_option = None;
+        self.ab_playback_active = false;
+        self.session_elapsed_ms = 0;
+        self.flushed_session_minutes = 0;
+        self.summary = PracticeSessionSummary::default();
+        self.score_sum = 0.0;
+        self.score_count = 0;
+        self.mora_sum = 0.0;
+        self.mora_count = 0;
+        self.pitch_err_sum = 0.0;
+        self.pitch_err_count = 0;
+
+        if self.lesson_blocks.is_empty() {
+            self.phase = PracticePhase::SessionComplete { cap_reached: false };
+            self.card_started_at = None;
+        } else {
+            self.phase = PracticePhase::ActiveCard;
+            self.prepare_current_card(PracticeMode::CombinedShadowing, blind_mode);
+        }
+    }
+
+    /// Initializes the 4-item Placement / Test-Out perception check.
+    pub fn begin_placement_check(&mut self, items: Vec<LessonItem>) {
+        self.lesson_active = true;
+        self.is_placement_check = true;
+        self.placement_correct_count = 0;
+        self.lesson_blocks = if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![LessonBlock {
+                kind: LessonBlockKind::PerceptionDrill,
+                title: "Placement / Test-Out Check".to_string(),
+                subtitle: "Score 3/4 or higher to unlock Production drills immediately.".to_string(),
+                grading_state: LessonGradingState::Graded,
+                micro_lesson_id: None,
+                items,
+            }]
+        };
+        self.lesson_block_index = 0;
+        self.lesson_item_index = 0;
+        self.perception_selected_option = None;
+        self.ab_playback_active = false;
+        self.summary = PracticeSessionSummary::default();
+        if self.lesson_blocks.is_empty() {
+            self.phase = PracticePhase::SessionComplete { cap_reached: false };
+        } else {
+            self.phase = PracticePhase::ActiveCard;
+            self.prepare_current_card(PracticeMode::PitchAccent, false);
+        }
+    }
+
+    /// Advances to the next item or block in Today's Lesson; returns `false` when the lesson finishes.
+    pub fn advance_lesson_item(&mut self, blind_mode: bool) -> bool {
+        self.perception_selected_option = None;
+        self.ab_playback_active = false;
+        let current_block_len = self
+            .current_lesson_block()
+            .map_or(0, |b| b.items.len());
+        if self.lesson_item_index + 1 < current_block_len {
+            self.lesson_item_index += 1;
+        } else if self.lesson_block_index + 1 < self.lesson_blocks.len() {
+            self.lesson_block_index += 1;
+            self.lesson_item_index = 0;
+        } else {
+            self.phase = PracticePhase::SessionComplete { cap_reached: false };
+            self.card_started_at = None;
+            return false;
+        }
+
+        let mode = match self.current_lesson_block().map(|b| b.kind) {
+            Some(LessonBlockKind::SentenceShadowing) => PracticeMode::CombinedShadowing,
+            Some(LessonBlockKind::PerceptionDrill) => PracticeMode::PitchAccent,
+            _ => PracticeMode::CombinedShadowing,
+        };
+        self.prepare_current_card(mode, blind_mode);
+        if let Some(item) = self.current_lesson_item() {
+            self.target_clip = item.target_clip;
+        }
+        true
     }
 
     /// Initializes a new practice session queue and prepares the first card.
@@ -727,6 +863,8 @@ pub(super) struct PracticeViewContext<'a> {
     pub(super) deck_info: PracticeDeckStatus,
     pub(super) mic_state: PracticeMicViewState,
     pub(super) phoneme_model_status: &'a PhonemeModelStatus,
+    pub(super) skill_profile: &'a LearnerSkillProfile,
+    pub(super) daily_lesson: Option<&'a DailyLessonPlan>,
     pub(super) resolved_theme: ResolvedTheme,
 }
 
@@ -742,6 +880,8 @@ pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
             ctx.streak,
             ctx.deck_info,
             ctx.phoneme_model_status,
+            ctx.skill_profile,
+            ctx.daily_lesson,
             colors,
         ),
         PracticePhase::Loading { label } => render_loading(label, colors),
@@ -759,6 +899,8 @@ fn render_lobby<'a>(
     streak: &'a DailyStreak,
     deck_info: PracticeDeckStatus,
     phoneme_model_status: &'a PhonemeModelStatus,
+    skill_profile: &'a LearnerSkillProfile,
+    daily_lesson: Option<&'a DailyLessonPlan>,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
     let mode_pills = PracticeMode::ALL.iter().fold(
@@ -939,7 +1081,15 @@ fn render_lobby<'a>(
     .padding(18)
     .style(theme::card_style);
 
-    let mut root = column![mode_pills];
+    let todays_lesson_card = render_todays_lesson_lobby_card(
+        deck_info,
+        streak,
+        skill_profile,
+        daily_lesson,
+        colors,
+    );
+
+    let mut root = column![todays_lesson_card, mode_pills];
     if let Some(banner) = render_phoneme_model_banner(phoneme_model_status, colors) {
         root = root.push(banner);
     }
@@ -947,6 +1097,150 @@ fn render_lobby<'a>(
         .push(shortcuts_card)
         .spacing(18)
         .width(Length::Fill)
+        .into()
+}
+
+fn render_todays_lesson_lobby_card<'a>(
+    deck_info: PracticeDeckStatus,
+    streak: &'a DailyStreak,
+    skill_profile: &'a LearnerSkillProfile,
+    daily_lesson: Option<&'a DailyLessonPlan>,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let gate_badge = if skill_profile.is_production_unlocked() {
+        container(text("Production Unlocked").size(12).color(colors.sage))
+            .padding([4, 10])
+            .style(theme::badge_style(colors.sage_soft, colors.sage))
+    } else {
+        container(text("Ear-First Gate (< 85%)").size(12).color(colors.amber))
+            .padding([4, 10])
+            .style(theme::badge_style(colors.amber_soft, colors.amber))
+    };
+
+    let ceiling_badge = container(
+        text(format!(
+            "Sentence Ceiling: <= {} morae",
+            skill_profile.sentence_length_ceiling
+        ))
+        .size(12)
+        .color(colors.text_primary),
+    )
+    .padding([4, 10])
+    .style(theme::badge_style(colors.card_muted, colors.border));
+
+    let mut body = column![
+        row![
+            column![
+                text("Today's Adaptive Lesson")
+                    .size(22)
+                    .color(colors.text_primary),
+                text(format!(
+                    "Daily Goal: {} · {} day streak",
+                    streak.goal_progress_label(),
+                    streak.current_streak_days
+                ))
+                .size(13)
+                .color(colors.sage),
+            ]
+            .spacing(4),
+            space().width(Length::Fill),
+            ceiling_badge,
+            gate_badge,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(14);
+
+    if let Some(plan) = daily_lesson {
+        body = body.push(
+            text(format!("Focus Skill: {}", plan.focus_label))
+                .size(14)
+                .color(colors.text_muted),
+        );
+
+        let mut block_list = column![].spacing(8);
+        for block in &plan.blocks {
+            if block.items.is_empty() {
+                continue;
+            }
+            let (badge_fg, badge_bg) = match block.grading_state {
+                LessonGradingState::UngradedTeaching => (colors.sage, colors.sage_soft),
+                LessonGradingState::UngradedWarmup => (colors.amber, colors.amber_soft),
+                LessonGradingState::Graded => (colors.coral, colors.coral_soft),
+            };
+            block_list = block_list.push(
+                container(
+                    row![
+                        column![
+                            text(&block.title).size(14).color(colors.text_primary),
+                            text(format!("{} items · {}", block.items.len(), block.subtitle))
+                                .size(12)
+                                .color(colors.text_muted),
+                        ]
+                        .spacing(2),
+                        space().width(Length::Fill),
+                        container(text(block.grading_state.badge()).size(11).color(badge_fg))
+                            .padding([4, 10])
+                            .style(theme::badge_style(badge_bg, badge_fg)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(theme::muted_card_style),
+            );
+        }
+        body = body.push(block_list);
+    } else if deck_info.has_deck {
+        body = body.push(
+            text("Indexing your BYOR Anki corpus for Today's Lesson...")
+                .size(14)
+                .color(colors.text_muted),
+        );
+    } else {
+        body = body.push(
+            text("Connect an Anki deck to generate your adaptive Teach -> Perceive -> Produce daily lesson.")
+                .size(14)
+                .color(colors.text_muted),
+        );
+    }
+
+    let mut actions = row![].spacing(10).align_y(Alignment::Center);
+    if deck_info.has_deck {
+        let mut start_btn = button(text("Start Today's Lesson").size(14))
+            .padding([10, 20])
+            .style(theme::primary_button_style);
+        if daily_lesson.is_some() {
+            start_btn = start_btn.on_press(Message::StartDailyLesson);
+        } else {
+            start_btn = start_btn.on_press(Message::LoadDailyLesson);
+        }
+        actions = actions.push(start_btn);
+
+        if !skill_profile.is_production_unlocked() && daily_lesson.is_some() {
+            actions = actions.push(
+                button(text("Take Placement / Test-Out Check").size(14))
+                    .padding([10, 16])
+                    .style(theme::secondary_button_style)
+                    .on_press(Message::StartPlacementCheck),
+            );
+        }
+    } else {
+        actions = actions.push(
+            button(text("Open Deck Setup").size(14))
+                .padding([10, 18])
+                .style(theme::primary_button_style)
+                .on_press(Message::OpenSetupModal),
+        );
+    }
+    body = body.push(actions);
+
+    container(body)
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style)
         .into()
 }
 
@@ -974,6 +1268,13 @@ fn render_active_card<'a>(
     ctx: &PracticeViewContext<'a>,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
+    if ctx.state.lesson_active
+        && let Some(block) = ctx.state.current_lesson_block()
+        && let Some(item) = ctx.state.current_lesson_item()
+    {
+        return render_active_lesson_item(ctx, block, item, colors);
+    }
+
     let Some(card) = ctx.state.current_card() else {
         return render_session_complete(ctx.state, ctx.streak, false, colors);
     };
@@ -1020,6 +1321,281 @@ fn render_active_card<'a>(
         .spacing(16)
         .width(Length::Fill)
         .into()
+}
+
+fn render_active_lesson_item<'a>(
+    ctx: &PracticeViewContext<'a>,
+    block: &'a LessonBlock,
+    item: &'a LessonItem,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let (badge_fg, badge_bg) = match block.grading_state {
+        LessonGradingState::UngradedTeaching => (colors.sage, colors.sage_soft),
+        LessonGradingState::UngradedWarmup => (colors.amber, colors.amber_soft),
+        LessonGradingState::Graded => (colors.coral, colors.coral_soft),
+    };
+
+    let lesson_header = container(
+        row![
+            column![
+                text(format!(
+                    "Block {} / {} · {}",
+                    ctx.state.lesson_block_index + 1,
+                    ctx.state.lesson_blocks.len(),
+                    block.title
+                ))
+                .size(16)
+                .color(colors.text_primary),
+                text(format!(
+                    "Item {} / {} · {}",
+                    ctx.state.lesson_item_index + 1,
+                    block.items.len(),
+                    block.subtitle
+                ))
+                .size(12)
+                .color(colors.text_muted),
+            ]
+            .spacing(3),
+            space().width(Length::Fill),
+            container(text(block.grading_state.badge()).size(12).color(badge_fg))
+                .padding([5, 12])
+                .style(theme::badge_style(badge_bg, badge_fg)),
+            button(text("Exit Lesson").size(12))
+                .padding([6, 12])
+                .style(theme::secondary_button_style)
+                .on_press(Message::PracticeEndSession),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(16)
+    .style(theme::card_style);
+
+    match block.kind {
+        LessonBlockKind::TeachingIntro => {
+            let micro_summary = block
+                .micro_lesson_id
+                .as_deref()
+                .and_then(find_micro_lesson);
+            let mut guide_col = column![].spacing(10);
+            if let Some(lesson) = micro_summary {
+                guide_col = guide_col.push(
+                    text(format!("Guide {}: {}", lesson.number, lesson.title))
+                        .size(18)
+                        .color(colors.text_primary),
+                );
+                guide_col = guide_col.push(text(lesson.summary).size(14).color(colors.text_muted));
+                guide_col = guide_col.push(
+                    button(text("Open Full Guide in Learn").size(13))
+                        .padding([8, 14])
+                        .style(theme::secondary_button_style)
+                        .on_press(Message::OpenLessonGuide(lesson.id.to_string())),
+                );
+            }
+
+            let play_label = if ctx.state.is_playing_reference {
+                "Playing Native BYOR Clip..."
+            } else {
+                "Play Native BYOR Example (Space)"
+            };
+            let mut play_btn = button(text(play_label).size(14))
+                .padding([10, 18])
+                .style(theme::secondary_button_style);
+            if !ctx.state.is_playing_reference {
+                play_btn = play_btn.on_press(Message::PracticePlayReference);
+            }
+
+            let teaching_card = container(
+                column![
+                    guide_col,
+                    container(
+                        column![
+                            text(&item.card.word).size(30).color(colors.text_primary),
+                            text(&item.card.kana).size(18).color(colors.sage),
+                        ]
+                        .spacing(4),
+                    )
+                    .width(Length::Fill)
+                    .padding(16)
+                    .style(theme::muted_card_style),
+                    row![
+                        play_btn,
+                        space().width(Length::Fill),
+                        button(text("Continue (Enter) →").size(14))
+                            .padding([10, 20])
+                            .style(theme::primary_button_style)
+                            .on_press(Message::AdvanceLessonItem),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(16),
+            )
+            .width(Length::Fill)
+            .padding(20)
+            .style(theme::card_style);
+
+            column![lesson_header, teaching_card]
+                .spacing(16)
+                .width(Length::Fill)
+                .into()
+        }
+        LessonBlockKind::PerceptionDrill => {
+            let Some(question) = &item.perception else {
+                return column![lesson_header]
+                    .spacing(16)
+                    .width(Length::Fill)
+                    .into();
+            };
+
+            let play_label = if ctx.state.is_playing_reference {
+                "Playing Native Audio..."
+            } else {
+                "Listen to Native Audio (Space)"
+            };
+            let mut play_btn = button(text(play_label).size(14))
+                .padding([10, 18])
+                .style(theme::secondary_button_style);
+            if !ctx.state.is_playing_reference {
+                play_btn = play_btn.on_press(Message::PracticePlayReference);
+            }
+
+            let selected_idx = ctx.state.perception_selected_option;
+            let mut choices_col = column![].spacing(10);
+            for opt in &question.options {
+                let shape = PitchShapeData {
+                    word: None,
+                    morae: opt
+                        .mora_specs
+                        .iter()
+                        .map(|(k, h, d)| PitchShapeCell {
+                            kana: k.clone(),
+                            is_high: *h,
+                            drop_after: *d,
+                        })
+                        .collect(),
+                    pattern_label: None,
+                    gloss: None,
+                };
+                let diagram = pitch_shape_card(shape, ctx.resolved_theme);
+                let is_selected = selected_idx == Some(opt.index);
+                let status_text = if selected_idx.is_some() {
+                    if opt.is_correct {
+                        "✓ Correct Pattern"
+                    } else if is_selected {
+                        "✗ Incorrect"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+
+                let mut opt_btn = button(
+                    row![
+                        container(text(format!("{}", opt.index + 1)).size(14).color(colors.text_primary))
+                            .padding([6, 10])
+                            .style(theme::badge_style(colors.card_muted, colors.border)),
+                        diagram,
+                        column![
+                            text(&opt.label).size(14).color(colors.text_primary),
+                            text(status_text).size(12).color(if opt.is_correct {
+                                colors.sage
+                            } else {
+                                colors.danger
+                            }),
+                        ]
+                        .spacing(2),
+                        space().width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(12)
+                .style(theme::secondary_button_style);
+
+                if selected_idx.is_none() {
+                    opt_btn = opt_btn.on_press(Message::AnswerPerceptionOption(opt.index));
+                }
+                choices_col = choices_col.push(opt_btn);
+            }
+
+            let mut card_col = column![
+                row![
+                    column![
+                        text(if question.is_particle_phrase {
+                            "Particle Phrase Pitch Recognition"
+                        } else {
+                            "Isolated Word Pitch Recognition"
+                        })
+                        .size(18)
+                        .color(colors.text_primary),
+                        text(&question.word).size(26).color(colors.text_primary),
+                    ]
+                    .spacing(4),
+                    space().width(Length::Fill),
+                    play_btn,
+                ]
+                .align_y(Alignment::Center),
+                choices_col,
+            ]
+            .spacing(14);
+
+            if selected_idx.is_some() {
+                card_col = card_col.push(
+                    row![
+                        space().width(Length::Fill),
+                        button(text("Next Item (Enter) →").size(14))
+                            .padding([10, 20])
+                            .style(theme::primary_button_style)
+                            .on_press(Message::AdvanceLessonItem),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            let perception_card = container(card_col)
+                .width(Length::Fill)
+                .padding(20)
+                .style(theme::card_style);
+
+            column![lesson_header, perception_card]
+                .spacing(16)
+                .width(Length::Fill)
+                .into()
+        }
+        LessonBlockKind::UngradedWarmup
+        | LessonBlockKind::BlockedProduction
+        | LessonBlockKind::SentenceShadowing => {
+            let prompt_card = render_prompt_card(ctx.state, &item.card, ctx.settings, colors);
+            let mode_panel = if block.kind == LessonBlockKind::SentenceShadowing {
+                render_shadowing_panel(ctx.state, &item.card, ctx.resolved_theme, colors)
+            } else {
+                render_pitch_panel(ctx.state, ctx.resolved_theme, colors)
+            };
+            let capture_bar = render_capture_bar(
+                ctx.state,
+                ctx.settings,
+                ctx.mic_state,
+                ctx.resolved_theme,
+                colors,
+            );
+            let rating_bar = render_rating_bar(ctx.state, colors);
+
+            let mut col = column![lesson_header];
+            if let Some(banner) = render_phoneme_model_banner(ctx.phoneme_model_status, colors) {
+                col = col.push(banner);
+            }
+            col.push(prompt_card)
+                .push(mode_panel)
+                .push(capture_bar)
+                .push(rating_bar)
+                .spacing(16)
+                .width(Length::Fill)
+                .into()
+        }
+    }
 }
 
 fn render_phoneme_model_banner<'a>(
@@ -2078,6 +2654,75 @@ fn render_rating_bar<'a>(
     state: &'a PracticeState,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
+    if state.lesson_active {
+        let mut body = column![].spacing(12);
+        if state.ab_playback_active {
+            body = body.push(
+                text("Automatic A/B Playback: Native -> 300ms -> Your Take...")
+                    .size(13)
+                    .color(colors.amber),
+            );
+        }
+        if let Some(eval) = &state.last_evaluation {
+            let is_warmup = state
+                .current_lesson_block()
+                .is_some_and(|b| b.grading_state == LessonGradingState::UngradedWarmup);
+            let headline = if is_warmup {
+                format!(
+                    "Warmup Calibration: {:.1}% (Ungraded)",
+                    eval.breakdown.combined_score_percent
+                )
+            } else {
+                format!(
+                    "Score: {:.1}%",
+                    eval.breakdown.combined_score_percent
+                )
+            };
+            body = body.push(
+                row![
+                    column![
+                        text(headline).size(15).color(colors.text_primary),
+                        text(if is_warmup {
+                            "Mic & pitch calibrated. Continue when ready."
+                        } else if eval.breakdown.combined_score_percent >= 70.0 {
+                            "Nice take! Skill mastery updated."
+                        } else {
+                            "Listen to the Native -> Your Take comparison, then try again or continue."
+                        })
+                        .size(12)
+                        .color(colors.sage),
+                    ]
+                    .spacing(2),
+                    space().width(Length::Fill),
+                    button(text("Continue Lesson (Enter) →").size(13))
+                        .padding([8, 16])
+                        .style(theme::primary_button_style)
+                        .on_press(Message::AdvanceLessonItem),
+                ]
+                .align_y(Alignment::Center),
+            );
+        } else {
+            body = body.push(
+                row![
+                    text("Record your take above, or skip to the next item.")
+                        .size(13)
+                        .color(colors.text_muted),
+                    space().width(Length::Fill),
+                    button(text("Skip Item →").size(13))
+                        .padding([8, 14])
+                        .style(theme::secondary_button_style)
+                        .on_press(Message::AdvanceLessonItem),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        return container(body)
+            .width(Length::Fill)
+            .padding(16)
+            .style(theme::card_style)
+            .into();
+    }
+
     let recommended = state
         .last_evaluation
         .as_ref()

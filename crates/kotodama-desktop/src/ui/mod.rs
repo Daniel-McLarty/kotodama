@@ -167,6 +167,8 @@ impl KotodamaApp {
                         .map_or(0, RecordingSession::elapsed_ms),
                 },
                 phoneme_model_status: &self.phoneme_model_status,
+                skill_profile: &self.skill_profile,
+                daily_lesson: self.daily_lesson.as_ref(),
                 resolved_theme,
             }),
             NavTab::Learn => learn::view(LearnViewContext {

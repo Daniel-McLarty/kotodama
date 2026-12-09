@@ -13,8 +13,7 @@ use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, 
 use crate::audio::capture;
 use kotodama_core::models::{
     DEFAULT_MIC_INPUT_GAIN, DailyGoal, DeckSource, MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN,
-    PhonemeModelDownloadProgress, PhonemeModelStatus, PlaybackSpeed, ResolvedTheme,
-    ScoreThresholds, ThemePreference,
+    PhonemeModelDownloadProgress, PhonemeModelStatus, PlaybackSpeed, ResolvedTheme, ThemePreference,
 };
 use kotodama_core::scoring::model_manager;
 use crate::ui::messages::Message;
@@ -132,13 +131,18 @@ impl KotodamaApp {
                 )
             });
 
-        let goal_presets = [5_u32, 10, 20, 30].into_iter().fold(row![].spacing(10), |r, count| {
-            let selected = self.settings.daily_goal == DailyGoal::Cards(count);
+        let lesson_goal_presets = [1_u32, 2, 3].into_iter().fold(row![].spacing(10), |r, count| {
+            let selected = self.settings.daily_goal == DailyGoal::Lessons(count);
+            let label = if count == 1 {
+                "1 lesson".to_string()
+            } else {
+                format!("{count} lessons")
+            };
             r.push(
-                button(text(format!("{count} cards")).size(14))
+                button(text(label).size(14))
                     .padding([8, 14])
                     .style(theme::pill_button_style(selected))
-                    .on_press(Message::SetDailyGoalCards(count)),
+                    .on_press(Message::SetDailyGoalLessons(count)),
             )
         });
 
@@ -176,8 +180,8 @@ impl KotodamaApp {
                 ]
                 .spacing(8),
                 column![
-                    text("Daily Session Goal").size(14).color(colors.text_muted),
-                    goal_presets,
+                    text("Daily Lesson Goal").size(14).color(colors.text_muted),
+                    lesson_goal_presets,
                     minute_goal_presets,
                 ]
                 .spacing(8),
@@ -188,103 +192,44 @@ impl KotodamaApp {
         .padding(20)
         .style(theme::card_style);
 
-        let thresholds = &self.settings.score_thresholds;
-        let threshold_presets = [
-            ("Lenient (40/65/85)", ScoreThresholds::lenient()),
-            ("Balanced (50/75/90)", ScoreThresholds::balanced()),
-            ("Strict (60/80/92)", ScoreThresholds::strict()),
-        ]
-        .into_iter()
-        .fold(row![].spacing(10), |r, (label, preset)| {
-            let selected = thresholds == &preset;
-            r.push(
-                button(text(label).size(13))
-                    .padding([8, 14])
-                    .style(theme::pill_button_style(selected))
-                    .on_press(Message::SetScoreThresholds(preset)),
-            )
-        });
-
-        let fsrs_card = container(
-            column![
-                text("FSRS Score Thresholds").size(18).color(colors.text_primary),
-                text("Choose how combined mora and pitch scores map automatically to FSRS ratings.")
-                    .size(14)
-                    .color(colors.text_muted),
-                threshold_presets,
-                text(format!(
-                    "Again < {:.0}% · Hard >= {:.0}% · Good >= {:.0}% · Easy >= {:.0}%",
-                    thresholds.hard_min, thresholds.hard_min, thresholds.good_min, thresholds.easy_min
-                ))
-                .size(13)
-                .color(colors.sage),
-            ]
-            .spacing(12),
-        )
-        .width(Length::Fill)
-        .padding(20)
-        .style(theme::card_style);
-
-        let min_reviews = kotodama_core::scoring::fsrs_bridge::MIN_REVIEWS_FOR_FSRS_OPTIMIZATION;
-        let review_count = self.total_review_count;
-        let can_optimize = review_count >= min_reviews && !self.is_optimizing_fsrs;
-        let has_custom_weights = self.settings.fsrs_custom_weights.is_some();
-        let weights_badge_label = if let Some(weights) = &self.settings.fsrs_custom_weights {
-            format!("Personalized ({} params)", weights.len())
+        let gate_status = if self.skill_profile.is_production_unlocked() {
+            if self.skill_profile.placement_tested_out {
+                "Production Unlocked (Placement Test-Out Passed)"
+            } else {
+                "Production Unlocked (>= 85% Ear Perception)"
+            }
         } else {
-            "Default Weights".to_string()
+            "Ear-First Perception Gate Active (< 85%)"
         };
-        let optimize_btn_label = if self.is_optimizing_fsrs {
-            "Optimizing...".to_string()
-        } else if review_count < min_reviews {
-            format!("Optimize FSRS Parameters ({review_count} / {min_reviews})")
-        } else {
-            "Optimize FSRS Parameters".to_string()
-        };
-        let mut optimize_btn = button(text(optimize_btn_label).size(13))
-            .padding([8, 14])
-            .style(theme::primary_button_style);
-        if can_optimize {
-            optimize_btn = optimize_btn.on_press(Message::OptimizeFsrsParameters);
-        }
-        let mut reset_weights_btn = button(text("Reset to Default Weights").size(13))
-            .padding([8, 14])
-            .style(theme::secondary_button_style);
-        if has_custom_weights && !self.is_optimizing_fsrs {
-            reset_weights_btn = reset_weights_btn.on_press(Message::ResetFsrsParameters);
-        }
-        let mut fsrs_optimizer_body = column![
+        let mut skill_profile_body = column![
             row![
-                text("Optimize FSRS Parameters").size(18).color(colors.text_primary),
+                text("Learner Skill Profile & Curriculum").size(18).color(colors.text_primary),
                 space().width(Length::Fill),
-                container(text(weights_badge_label).size(12).color(if has_custom_weights {
-                    colors.sage
-                } else {
-                    colors.text_muted
-                }))
+                container(
+                    text(format!("Ceiling: <= {} morae", self.skill_profile.sentence_length_ceiling))
+                        .size(12)
+                        .color(colors.sage),
+                )
                 .padding([4, 10])
-                .style(theme::badge_style(
-                    if has_custom_weights { colors.sage_soft } else { colors.card_muted },
-                    if has_custom_weights { colors.sage } else { colors.border },
-                )),
+                .style(theme::badge_style(colors.sage_soft, colors.sage)),
             ]
             .align_y(Alignment::Center),
             text(format!(
-                "Train personalized FSRS memory parameters from your local review history ({review_count} / {min_reviews} reviews)."
+                "Adaptive Daily Lessons select fresh BYOR exemplars from your connected deck based on your rolling skill mastery. Status: {gate_status}."
             ))
             .size(14)
             .color(colors.text_muted),
-            row![optimize_btn, reset_weights_btn]
-                .spacing(10)
-                .align_y(Alignment::Center),
         ]
         .spacing(12);
-        if let Some(status) = &self.last_fsrs_optimize_status {
-            fsrs_optimizer_body = fsrs_optimizer_body.push(
-                text(status).size(13).color(colors.sage),
+        if self.skill_profile.placement_tested_out {
+            skill_profile_body = skill_profile_body.push(
+                button(text("Reset Placement Test-Out").size(13))
+                    .padding([8, 14])
+                    .style(theme::secondary_button_style)
+                    .on_press(Message::ResetPlacementTestOut),
             );
         }
-        let fsrs_optimizer_card = container(fsrs_optimizer_body)
+        let skill_profile_card = container(skill_profile_body)
             .width(Length::Fill)
             .padding(20)
             .style(theme::card_style);
@@ -358,9 +303,8 @@ impl KotodamaApp {
             appearance_card,
             mic_calibration_card,
             ergonomics_card,
-            fsrs_optimizer_card,
+            skill_profile_card,
             exclusions_card,
-            fsrs_card,
             reset_progress_card,
             factory_reset_card
         ]

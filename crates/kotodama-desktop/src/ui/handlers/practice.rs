@@ -15,10 +15,11 @@ use crate::audio::playback;
 use kotodama_core::audio::dsp;
 use kotodama_core::models::{
     AnkiCard, CombinedScoreBreakdown, DailyGoal, DecodedAudio, DeckAudioReport, DeckConfig,
-    FsrsCardState, FsrsRating, MicLevelSnapshot, MoraAttempt, MoraTargetResolution,
-    PhonemeModelStatus, PitchExtractionConfig, PracticeEvaluationResult, PracticeMode,
-    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview, ReferenceMoraAlignment,
-    ReferenceRealization, ReferenceVerificationRecord, ScoreThresholds, VadConfig,
+    FsrsCardState, FsrsRating, LessonBlockKind, LessonGradingState, MicLevelSnapshot, MoraAttempt,
+    MoraTargetResolution, NavTab, PhonemeModelStatus, PitchExtractionConfig,
+    PracticeEvaluationResult, PracticeMode, PracticeShortcutAction, PracticeTargetClip,
+    ReferenceContourPreview, ReferenceMoraAlignment, ReferenceRealization,
+    ReferenceVerificationRecord, ScoreThresholds, VadConfig,
 };
 use kotodama_core::scoring::card_targets;
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
@@ -53,6 +54,171 @@ impl KotodamaApp {
         message: Message,
     ) -> ControlFlow<Task<Message>, Message> {
         match message {
+            Message::LoadDailyLesson => {
+                return ControlFlow::Break(self.launch_daily_lesson_refresh());
+            }
+            Message::DailyLessonLoaded(result) => match result {
+                Ok((profile, plan)) => {
+                    self.skill_profile = profile.clone();
+                    self.dashboard_state.snapshot.skill_profile = profile;
+                    self.daily_lesson = plan;
+                }
+                Err(err_msg) => {
+                    self.report_error_message("Failed to Load Daily Lesson", err_msg, None);
+                }
+            },
+            Message::StartDailyLesson => {
+                if let Some(plan) = self.daily_lesson.clone() {
+                    self.stop_practice_audio_and_countdown();
+                    self.practice_state
+                        .begin_daily_lesson(&plan, self.settings.blind_mode);
+                    return ControlFlow::Break(self.launch_active_card_background_tasks());
+                }
+                return ControlFlow::Break(self.launch_daily_lesson_refresh());
+            }
+            Message::StartPlacementCheck => {
+                let cards = self.loaded_cards.clone();
+                let mut corpus = Vec::new();
+                for card in cards.iter().take(60) {
+                    let word_utt = card_targets::resolve_canonical_card_target(
+                        card,
+                        PracticeTargetClip::Word,
+                    )
+                    .ok()
+                    .flatten();
+                    let sentence_utt = card
+                        .sentence_audio
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|_| {
+                            card_targets::resolve_canonical_card_target(
+                                card,
+                                PracticeTargetClip::Sentence,
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                    if let Some(entry) = kotodama_core::models::ByorCorpusEntry::from_card_and_targets(
+                        card,
+                        word_utt.as_ref(),
+                        sentence_utt.as_ref(),
+                    ) {
+                        corpus.push(entry);
+                    }
+                }
+                let items = kotodama_core::learn::generate_placement_check(&corpus, &cards);
+                if items.is_empty() {
+                    self.report_warning(
+                        "Placement Check Unavailable",
+                        "No multi-mora BYOR recordings are available in the active deck yet.",
+                        None,
+                    );
+                } else {
+                    self.stop_practice_audio_and_countdown();
+                    self.practice_state.begin_placement_check(items);
+                    return ControlFlow::Break(self.launch_active_card_background_tasks());
+                }
+            }
+            Message::AnswerPerceptionOption(opt_idx) => {
+                if !self.practice_state.lesson_active
+                    || self.practice_state.perception_selected_option.is_some()
+                {
+                    return ControlFlow::Break(Task::none());
+                }
+                let Some(item) = self.practice_state.current_lesson_item().cloned() else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let Some(question) = &item.perception else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let Some(opt) = question.options.get(opt_idx) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let is_correct = opt.is_correct;
+                self.practice_state.perception_selected_option = Some(opt_idx);
+                if self.practice_state.is_placement_check {
+                    if is_correct {
+                        self.practice_state.placement_correct_count += 1;
+                    }
+                    return ControlFlow::Break(Task::none());
+                }
+
+                let score = if is_correct { 100.0 } else { 0.0 };
+                let skill = question.target_skill;
+                let db_path = match self.resolve_db_path() {
+                    Ok(path) => path,
+                    Err(_) => return ControlFlow::Break(Task::none()),
+                };
+                return ControlFlow::Break(Task::perform(
+                    run_blocking(move || {
+                        let mut db = KotodamaDb::open(&db_path)?;
+                        db.record_skill_attempt(skill, score, is_correct)
+                    }),
+                    Message::SkillProfileUpdated,
+                ));
+            }
+            Message::AdvanceLessonItem => {
+                if !self.practice_state.lesson_active {
+                    return ControlFlow::Break(Task::none());
+                }
+                self.stop_practice_audio_and_countdown();
+                let is_placement = self.practice_state.is_placement_check;
+                let placement_passed = self.practice_state.placement_correct_count >= 3;
+                let minutes_spent = (self.practice_state.session_elapsed_ms / 60_000) as u32;
+                let has_next = self
+                    .practice_state
+                    .advance_lesson_item(self.settings.blind_mode);
+                if has_next {
+                    return ControlFlow::Break(self.launch_active_card_background_tasks());
+                }
+                let db_path = match self.resolve_db_path() {
+                    Ok(path) => path,
+                    Err(_) => return ControlFlow::Break(Task::none()),
+                };
+                if is_placement {
+                    if placement_passed {
+                        return ControlFlow::Break(Task::perform(
+                            run_blocking(move || {
+                                let mut db = KotodamaDb::open(&db_path)?;
+                                db.set_placement_tested_out(true)
+                            }),
+                            Message::SkillProfileUpdated,
+                        ));
+                    }
+                    return ControlFlow::Break(self.launch_daily_lesson_refresh());
+                }
+                let today = Local::now().date_naive();
+                return ControlFlow::Break(Task::perform(
+                    run_blocking(move || {
+                        let mut db = KotodamaDb::open(&db_path)?;
+                        let streak = db.record_completed_daily_lesson(today, minutes_spent)?;
+                        Ok(streak)
+                    }),
+                    |res: Result<kotodama_core::models::DailyStreak, String>| match res {
+                        Ok(streak) => Message::DailyStreakRefreshed(streak),
+                        Err(_) => Message::LoadDailyLesson,
+                    },
+                ));
+            }
+            Message::DailyStreakRefreshed(streak) => {
+                self.streak = streak.clone();
+                self.dashboard_state.snapshot.streak = streak;
+                return ControlFlow::Break(self.launch_daily_lesson_refresh());
+            }
+            Message::OpenLessonGuide(lesson_id) => {
+                self.stop_practice_audio_and_countdown();
+                self.active_tab = NavTab::Learn;
+                self.learn_sub_tab = crate::ui::learn::LearnSubTab::MicroLessons;
+                if let Some(lesson) = kotodama_core::learn::find_micro_lesson(&lesson_id) {
+                    self.selected_lesson_id = lesson.id;
+                }
+            }
+            Message::AbPlaybackFinished(res) => {
+                self.practice_state.ab_playback_active = false;
+                if let Err(err_msg) = res {
+                    self.report_error_message("A/B Playback Failed", err_msg, None);
+                }
+            }
             Message::SelectPracticeFocus(focus) => {
                 self.active_practice_focus = focus;
             }
@@ -188,7 +354,55 @@ impl KotodamaApp {
                         {
                             self.practice_state.selected_mora_index = Some(0);
                         }
+                        let score_pct = evaluation.breakdown.combined_score_percent;
                         self.practice_state.last_evaluation = Some(evaluation);
+
+                        if self.practice_state.lesson_active
+                            && let Some(block) = self.practice_state.current_lesson_block().cloned()
+                            && let Some(item) = self.practice_state.current_lesson_item().cloned()
+                            && block.grading_state == LessonGradingState::Graded
+                        {
+                            let mut tasks = Vec::new();
+                            if let Ok(db_path) = self.resolve_db_path() {
+                                let skill = item.target_skill;
+                                let is_sentence = block.kind == LessonBlockKind::SentenceShadowing;
+                                let deck_name = item.card.deck_name.clone();
+                                let card_id = item.card.card_id;
+                                tasks.push(Task::perform(
+                                    run_blocking(move || {
+                                        let mut db = KotodamaDb::open(&db_path)?;
+                                        let mut profile =
+                                            db.record_skill_attempt(skill, score_pct, score_pct >= 70.0)?;
+                                        if is_sentence {
+                                            profile = db.record_sentence_ceiling_score(score_pct)?;
+                                        }
+                                        let _ = db.mark_byor_exemplars_practiced(
+                                            &deck_name,
+                                            &[card_id],
+                                        );
+                                        Ok(profile)
+                                    }),
+                                    Message::SkillProfileUpdated,
+                                ));
+                            }
+                            if score_pct < 70.0
+                                && let Some(native) = self.practice_state.reference_audio.clone()
+                                && let Some(take) = self.practice_state.last_take.as_ref()
+                            {
+                                let user_audio = take.playable_audio().clone();
+                                let speed = self.settings.playback_speed;
+                                self.practice_state.ab_playback_active = true;
+                                tasks.push(Task::perform(
+                                    run_blocking(move || {
+                                        playback::play_ab_comparison(native, user_audio, speed)
+                                    }),
+                                    Message::AbPlaybackFinished,
+                                ));
+                            }
+                            if !tasks.is_empty() {
+                                return ControlFlow::Break(Task::batch(tasks));
+                            }
+                        }
                     }
                     Err(err_msg) => {
                         self.report_error_message(
@@ -1042,11 +1256,30 @@ impl KotodamaApp {
             PracticeShortcutAction::PlayReference => self.update(Message::PracticePlayReference),
             PracticeShortcutAction::ToggleRecord => self.update(Message::PracticeToggleRecording),
             PracticeShortcutAction::PlayUserTake => self.update(Message::PracticePlayUserTake),
-            PracticeShortcutAction::RateCard(rating) => self.update(Message::PracticeSubmitRating {
-                rating,
-                is_manual: true,
-            }),
+            PracticeShortcutAction::RateCard(rating) => {
+                if self.practice_state.lesson_active
+                    && self
+                        .practice_state
+                        .current_lesson_block()
+                        .is_some_and(|b| b.kind == LessonBlockKind::PerceptionDrill)
+                {
+                    let idx = match rating {
+                        FsrsRating::Again => 0,
+                        FsrsRating::Hard => 1,
+                        FsrsRating::Good => 2,
+                        FsrsRating::Easy => 3,
+                    };
+                    return self.update(Message::AnswerPerceptionOption(idx));
+                }
+                self.update(Message::PracticeSubmitRating {
+                    rating,
+                    is_manual: true,
+                })
+            }
             PracticeShortcutAction::AcceptRecommended => {
+                if self.practice_state.lesson_active {
+                    return self.update(Message::AdvanceLessonItem);
+                }
                 if let Some(rating) = self
                     .practice_state
                     .last_evaluation
@@ -1424,5 +1657,50 @@ fn manual_rating_score_percent(rating: FsrsRating, thresholds: &ScoreThresholds)
         FsrsRating::Hard => ((thresholds.hard_min + thresholds.good_min) * 0.5).clamp(0.0, 100.0),
         FsrsRating::Good => ((thresholds.good_min + thresholds.easy_min) * 0.5).clamp(0.0, 100.0),
         FsrsRating::Easy => ((thresholds.easy_min + 100.0) * 0.5).clamp(0.0, 100.0),
+    }
+}
+
+impl KotodamaApp {
+    /// Loads the Learner Skill Profile, indexes the BYOR corpus if needed, and generates Today's Lesson.
+    pub(crate) fn launch_daily_lesson_refresh(&mut self) -> Task<Message> {
+        let db_path = match self.resolve_db_path() {
+            Ok(path) => path,
+            Err(_) => return Task::none(),
+        };
+        let deck_name = self
+            .deck_workspace
+            .active_deck
+            .as_ref()
+            .map(|d| d.deck_name.clone());
+        let workspace_cards = self.loaded_cards.clone();
+        let today = Local::now().date_naive();
+
+        Task::perform(
+            run_blocking(move || {
+                let mut db = KotodamaDb::open(&db_path)?;
+                let profile = db.load_skill_profile()?;
+                let Some(deck_name) = deck_name else {
+                    return Ok((profile, None));
+                };
+                let cards = if workspace_cards.is_empty() {
+                    db.load_imported_cards(&deck_name)?
+                } else {
+                    workspace_cards
+                };
+                if cards.is_empty() {
+                    return Ok((profile, None));
+                }
+                let mut corpus = db.load_byor_corpus(&deck_name)?;
+                if corpus.is_empty() {
+                    let _ = db.index_byor_corpus_for_deck(&deck_name, &cards)?;
+                    corpus = db.load_byor_corpus(&deck_name)?;
+                }
+                let plan = kotodama_core::learn::generate_daily_lesson(
+                    today, &profile, &corpus, &cards,
+                );
+                Ok((profile, Some(plan)))
+            }),
+            Message::DailyLessonLoaded,
+        )
     }
 }
