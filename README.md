@@ -16,10 +16,11 @@
 - **Word & Sentence Shape-Aware Pitch & 2-State (`H`/`L`) Viterbi Decoding**
   - Extracts fundamental frequency ($F_0$), normalizes speaker range with z-score semitone normalization (floored to prevent monotone noise amplification), and compares contours against native audio using a Sakoe-Chiba banded, slope-weighted Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
   - Projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve and runs a 2-state (`H`/`L`) Viterbi pass (skipping devoiced/unvoiced morae) against canonical `jpreprocess` accent patterns to show per-mora `H`/`L` states and pinpoint early or late pitch drops.
-- **Combined Shadowing & Ergonomics**
+- **Combined Shadowing & Smart Curriculum**
   - Plays the reference clip with a `3 · 2 · 1` countdown, records your take with optional Voice Activity Detection (VAD) auto-stop after trailing silence, and includes pitch-preserving `0.75x` / `1.0x` playback and **Blind / Audio-Only Mode**.
-- **Independent FSRS Scheduling & Adaptive UI**
-  - Dedicated local SQLite database powered by `fsrs`, mapping scores to `Again`, `Hard`, `Good`, and `Easy` ratings with configurable thresholds and manual `1`–`4` overrides.
+  - Scans imported cards with zero-inference G2P hazard analysis (`っ` geminates, long vowels, tricky morae, and deck-internal minimal pairs) to introduce unseen cards in progressive difficulty order, auto-promote `<= 2`-mora words to **Sentence Shadowing**, and power **Targeted Focus Challenges** (`Doubled Consonants`, `Long Vowels`, `Minimal Pairs`, `Tricky Morae`, `Weakest Kana`).
+- **Independent FSRS Scheduling & Personalized Optimizer**
+  - Dedicated local SQLite database powered by `fsrs`, mapping scores to `Again`, `Hard`, `Good`, and `Easy` ratings with configurable thresholds, manual `1`–`4` overrides, and an in-app **Optimize FSRS Parameters** trainer (unlocked at `400+` reviews) with one-click reset to defaults.
   - Adaptive cross-platform Light & Dark theme (`System`, `Light`, `Dark`) with warm cream/charcoal surfaces and coral/amber/sage accents.
 - **Analytics Dashboard & Exports**
   - Tracks daily streaks, daily card or minute goals, accuracy-over-time trend charts, per-card pitch error history, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).

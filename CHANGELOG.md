@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-09
+
+### Added
+- **Structural Phonetic Hazard Analyzer & Progressive Curriculum (`kotodama-scoring`, `kotodama-core`, `kotodama-desktop`):** Added `hazards::analyze_utterance_hazards`, `PronunciationHazard` (`Sokuon`, `LongVowel`, `MultiMoraPitch`, `TrickyMora`, `MinimalPair`), `PhoneticProfile`, and `detect_minimal_pair_indices` to classify card hazards and compute deterministic difficulty scores on import/sync with zero ONNX inference; unseen cards now introduce in progressive difficulty order (`list_due_card_ids_curriculum`).
+- **Targeted Focus Challenges & Card Hazard Badges (`kotodama-core`, `kotodama-desktop`):** Added `PracticeFocus` (`All Due`, `Doubled Consonants (っ)`, `Long Vowels`, `Minimal Pairs`, `Tricky Morae`, `Weakest Kana`) selectors in the Practice Lobby and Session Complete views, along with subtle hazard badges on active Practice cards.
+- **Auto-Promotion for 1–2 Mora Words (`kotodama-core`, `kotodama-desktop`):** Automatically defaults `<= 2`-mora base words with `Sentence Audio` to Sentence Shadowing (`PracticeTargetClip::Sentence`), and hides basic `<= 2`-mora cards without sentence audio or phonetic hazards unless *"Include basic 1-2 mora words"* is enabled in Settings.
+- **Personalized FSRS Parameter Optimizer (`kotodama-core`, `kotodama-desktop`):** Added async `optimize_fsrs_parameters` over local SQLite `review_logs` (unlocked at `>= 400` logged reviews with a live `X / 400` progress counter), `FsrsScheduler::with_weights`, persisted `fsrs_custom_weights` in `AppSettings`, and **"Optimize FSRS Parameters"** / **"Reset to Default Weights"** controls in Settings.
+
+### Fixed
+- **HTML/Dialogue Sanitization, Word Fallback & `いう`/`ゆう` Equivalence (`kotodama-scoring`, `kotodama-core`):** Cleaned HTML markup (`<br>`, `<div>`, `&nbsp;`) and speaker prefixes before splitting multi-turn dialogues in `card_targets`, always included the card's base word reading in sentence verification candidates, added spoken `いう` → `ゆう` (`[y u u]`) allophone equivalence, and skipped automated pitch-mismatch auto-exclusion when detected voiced morae `< 3` (including `0` voiced morae / `···`).
+
 ## [1.3.3] - 2026-12-09
 
 ### Fixed

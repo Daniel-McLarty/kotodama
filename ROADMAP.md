@@ -16,7 +16,11 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Add unit tests for multi-turn `A: ... B: ...` dialogue matching, parenthetical stripping, and `< 3` voiced-mora pitch exclusion guards.
     - Run workspace test, clippy, rustdoc, and `cargo deny check licenses`, bump version to `1.3.3`, update `CHANGELOG.md`, tag `v1.3.3`, and push with `--follow-tags`.
 
-- [ ] **Phase 16: Smart Pronunciation Curriculum, Challenge Drills & FSRS Optimizer (`v1.4.0`)**
+- [x] **Phase 16: Smart Pronunciation Curriculum, Challenge Drills, FSRS Optimizer & Scoring Fixes (`v1.4.0`)**
+  - **Reference Verification & Allophone Fixes (`kotodama-scoring` & `kotodama-core`):**
+    - Strip HTML tags/linebreaks (`<br>`, `<div>`, `&nbsp;`) and speaker prefixes (`A:`, `B:`, `Ａ：`, `Ｂ：`) before splitting multi-turn dialogue prompts, and always include the card's base word reading in the candidate verification target set so single-word audio clips (`はい`, `いいえ`, `お願いします`) verify against their word reading even when the sentence field contains a full dialogue.
+    - Add spoken `いう` → `ゆう` (`[y u u]`) allophone equivalence for `言う` (`いう`) in `kotodama-scoring`.
+    - Skip automated pitch-mismatch auto-exclusion when the detected voiced pitch contour in the reference audio has `< 3` voiced morae (including `0` voiced morae / `--` on short voiceless-heavy words like `ちょっと` or `世界`).
   - **Structural Phonetic Hazard Analyzer & Difficulty Scoring (`kotodama-scoring` & `kotodama-core`):**
     - Scan every imported card's canonical `jpreprocess` mora/phoneme sequence on import/sync (< 10 ms per deck, zero ONNX inference) and classify phonetic hazards (`PronunciationHazard`): geminate `っ` (*sokuon*), long vowels (*chōon* `おう`/`えい`/doubled vowels/`ー`), multi-mora pitch contours (`>= 3` voiced morae), tricky morae (`ふ`, `つ`/`す`/`ず`, `ら`-row, devoiced `い`/`う`, assimilated `ん`), and deck-internal minimal pairs (same kana reading with differing pitch accent or single-mora/vowel-length contrast).
     - Compute a deterministic **Phonetic Difficulty Score** for each card and introduce unseen cards in progressive difficulty order (clean multi-mora baseline → single-feature traps → minimal pairs & multi-hazard sentences) rather than raw Anki creation order.
@@ -30,7 +34,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Add an **"Optimize FSRS Parameters"** section in Settings backed by `fsrs`'s parameter optimizer over the local SQLite review log, unlocked once the user has logged enough reviews (e.g., `>= 400` reviews, with a live progress counter `X / 400`).
     - Run optimization asynchronously, persist custom FSRS weights in SQLite/config, apply them to scheduling/replay, and provide a **"Reset to Default Weights"** option.
   - **Tests & Release (`v1.4.0`):**
-    - Add unit tests covering hazard classification, difficulty-ramp ordering, short-word auto-promotion to Sentence Shadowing, targeted challenge filtering, and FSRS weight optimization persistence/reset.
+    - Add unit tests covering HTML/dialogue sanitization + word-reading verification fallback, `いう`/`ゆう` equivalence, `< 3` detected voiced-mora pitch guard, hazard classification, difficulty-ramp ordering, short-word auto-promotion to Sentence Shadowing, targeted challenge filtering, and FSRS weight optimization persistence/reset.
     - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.4.0`, update `CHANGELOG.md` and `README.md`, tag `v1.4.0`, and push with `--follow-tags`.
 
 - [ ] **Phase 17: Android Companion App & Multi-Device Release (`v2.0.0`)**
