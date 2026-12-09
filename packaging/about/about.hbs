@@ -1,0 +1,58 @@
+# Third-Party Notices
+
+Kotodama is licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)**. See `LICENSE` for the full license text.
+
+This document lists third-party models, dictionaries, native libraries, and transitive Rust crates used by Kotodama.
+
+---
+
+## Bundled & Downloaded Data Assets and Native Runtimes
+
+### Japanese HuBERT Phoneme CTC Model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`)
+
+- **License:** `Apache-2.0`
+- **Upstream Lineage:** Derived from `rinna/japanese-hubert-base` (Apache-2.0) and the `prj-beatrice` ReazonSpeech phoneme-CTC fine-tune, quantized and exported to ONNX by `air-air`.
+- **Source:** https://huggingface.co/air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX
+
+### Japanese G2P & Dictionary Data (`jpreprocess` / Open JTalk / NAIST-JDIC)
+
+- **License:** `BSD-3-Clause`
+- **Notice:** Kotodama embeds compiled NAIST-JDIC dictionary data via `jpreprocess` (an Open JTalk rewrite in Rust).
+
+### ONNX Runtime (via `ort`)
+
+- **License:** `MIT`
+- **Notice:** Native ONNX Runtime binaries are dynamically/statically linked by `ort-sys` / `ort` (`MIT` / `Apache-2.0`).
+
+### SQLite (via `rusqlite` / `libsqlite3-sys`)
+
+- **License:** Public Domain (`blessing`)
+- **Notice:** Bundled SQLite C sources are in the public domain.
+
+---
+
+## Transitive Rust Dependencies (Generated SBOM)
+
+### Summary by License
+
+{{#each overview}}
+- **{{{name}}}** (`{{{id}}}`) — {{count}} crate usages
+{{/each}}
+
+---
+
+## License Texts & Crate Attributions
+
+{{#each licenses}}
+### {{{name}}}
+
+Used by:
+{{#each used_by}}
+- `{{{crate.name}}}` `{{{crate.version}}}`{{#if crate.repository}} — {{{crate.repository}}}{{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}
