@@ -136,7 +136,15 @@ pub fn decode_hl_viterbi(
     mora_z_scores: &[Option<f32>],
     phrase_indices: Option<&[usize]>,
 ) -> Vec<Option<PitchLevel>> {
-    let voiced: Vec<(usize, f32)> = mora_z_scores
+    let phrase_normalized;
+    let effective_z = if let Some(phrases) = phrase_indices {
+        phrase_normalized = normalize_z_scores_per_phrase(mora_z_scores, phrases);
+        phrase_normalized.as_slice()
+    } else {
+        mora_z_scores
+    };
+
+    let voiced: Vec<(usize, f32)> = effective_z
         .iter()
         .enumerate()
         .filter_map(|(idx, &z_opt)| z_opt.filter(|z| z.is_finite()).map(|z| (idx, z)))
@@ -218,6 +226,50 @@ pub fn decode_hl_viterbi(
         }
     }
     decoded
+}
+
+fn normalize_z_scores_per_phrase(
+    mora_z_scores: &[Option<f32>],
+    phrase_indices: &[usize],
+) -> Vec<Option<f32>> {
+    let mut out = mora_z_scores.to_vec();
+    let mut start = 0_usize;
+    while start < mora_z_scores.len() {
+        let phrase_id = phrase_indices.get(start).copied();
+        let mut end = start + 1;
+        while end < mora_z_scores.len() && phrase_indices.get(end).copied() == phrase_id {
+            end += 1;
+        }
+        let phrase_voiced: Vec<f32> = mora_z_scores[start..end]
+            .iter()
+            .filter_map(|&z| z.filter(|v| v.is_finite()))
+            .collect();
+        if phrase_voiced.len() >= 2 {
+            let (min_z, max_z) = phrase_voiced
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &z| {
+                    (lo.min(z), hi.max(z))
+                });
+            if (max_z - min_z) >= VITERBI_MONOTONE_SPAN_THRESHOLD {
+                let mean = phrase_voiced.iter().sum::<f32>() / phrase_voiced.len() as f32;
+                let var = phrase_voiced
+                    .iter()
+                    .map(|&z| (z - mean) * (z - mean))
+                    .sum::<f32>()
+                    / phrase_voiced.len() as f32;
+                let std = var.sqrt().max(0.35);
+                for slot in &mut out[start..end] {
+                    if let Some(z) = *slot
+                        && z.is_finite()
+                    {
+                        *slot = Some((z - mean) / std);
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    out
 }
 
 /// Evaluates a single audio contour's Viterbi `H`/`L` pitch states directly against a [`CanonicalUtterance`].
@@ -1078,5 +1130,39 @@ mod tests {
                 < 70.0
         );
         Ok(())
+    }
+
+    #[test]
+    fn phrase_scoped_viterbi_tolerates_natural_sentence_downdrift() {
+        // Phrase 0: LHH (+0.6, +1.8, +1.8)
+        // Phrase 1: LHL (-0.4, +0.9, -0.4)
+        // Phrase 2: LHH (-1.8, -0.3, -0.3) -> globally negative even on High morae due to downdrift!
+        let z_scores = vec![
+            Some(0.6),
+            Some(1.8),
+            Some(1.8),
+            Some(-0.4),
+            Some(0.9),
+            Some(-0.4),
+            Some(-1.8),
+            Some(-0.3),
+            Some(-0.3),
+        ];
+        let phrases = vec![0, 0, 0, 1, 1, 1, 2, 2, 2];
+        let decoded = decode_hl_viterbi(&z_scores, Some(&phrases));
+        assert_eq!(
+            decoded,
+            vec![
+                Some(PitchLevel::Low),
+                Some(PitchLevel::High),
+                Some(PitchLevel::High),
+                Some(PitchLevel::Low),
+                Some(PitchLevel::High),
+                Some(PitchLevel::Low),
+                Some(PitchLevel::Low),
+                Some(PitchLevel::High),
+                Some(PitchLevel::High),
+            ]
+        );
     }
 }

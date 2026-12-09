@@ -52,6 +52,8 @@
 
 /// Local ONNX Japanese phoneme CTC model downloader, cache manager, and `ort` backend.
 pub mod assets;
+/// Rhythm timing analysis, RMS loudness-spike detection, and pattern coaching cues.
+pub mod coaching;
 /// Digital signal processing primitives (`YIN` F0, semitone normalization, DTW, WSOLA, resampling).
 pub mod dsp;
 /// Pure-Rust canonical Japanese G2P and dictionary pitch extraction backed by `jpreprocess`.
