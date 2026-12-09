@@ -315,7 +315,7 @@ mod tests {
             resolve_canonical_card_target_candidates(&card, PracticeTargetClip::Sentence)?;
         let kanas: Vec<&str> = candidates.iter().map(|c| c.canonical_kana.as_str()).collect();
         assert!(
-            kanas.iter().any(|k| *k == "はい"),
+            kanas.contains(&"はい"),
             "expected base word reading 'はい' in sentence candidates: {kanas:?}"
         );
         assert!(

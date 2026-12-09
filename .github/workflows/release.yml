@@ -52,6 +52,9 @@ jobs:
       - name: Install cargo-packager and cargo-generate-rpm
         run: cargo binstall --no-confirm cargo-packager cargo-generate-rpm
 
+      - name: Build optimized release binary
+        run: cargo build --release --locked -p kotodama-desktop
+
       - name: Package .deb
         run: (cd crates/kotodama-desktop && cargo packager --release --formats deb)
 
@@ -177,6 +180,9 @@ jobs:
       - name: Install cargo-packager
         run: cargo binstall --no-confirm cargo-packager
 
+      - name: Build optimized release binary
+        run: cargo build --release --locked -p kotodama-desktop --target x86_64-pc-windows-msvc
+
       - name: Package NSIS (.exe) and WiX (.msi) installers
         shell: pwsh
         run: |
@@ -244,6 +250,9 @@ jobs:
 
       - name: Install cargo-packager
         run: cargo binstall --no-confirm cargo-packager
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked -p kotodama-desktop --target ${{ matrix.target }}
 
       - name: Package macOS .dmg bundle
         run: (cd crates/kotodama-desktop && cargo packager --release --target ${{ matrix.target }} --formats dmg)
