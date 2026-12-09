@@ -585,7 +585,6 @@ mod tests {
             card_id: card.card_id,
             target_kana_sequence: card.kana.clone(),
             is_sentence: false,
-            reference_mora_phonemes: None,
             target_mora_units: None,
             canonical_utterance: None,
             user_audio: user_audio.clone(),

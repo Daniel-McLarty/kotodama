@@ -29,7 +29,8 @@ fn shared_jpreprocess() -> Result<&'static JPreprocess<DefaultTokenizer>> {
 
 /// Analyzes Japanese text using `jpreprocess` and NAIST-JDIC into canonical morae and Tokyo pitch levels.
 pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
-    let cleaned = clean_anki_field_text(text);
+    let without_furigana = strip_ruby_annotations(text);
+    let cleaned = clean_anki_field_text(&without_furigana);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         bail!("Cannot run Japanese G2P on empty text");
@@ -252,6 +253,36 @@ fn is_terminal_mora_phonemes(phonemes: &[String]) -> bool {
             "a" | "i" | "u" | "e" | "o" | "I" | "U" | "N" | "cl"
         )
     })
+}
+
+fn strip_ruby_annotations(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_rt = lower.find("<rt");
+        let next_rp = lower.find("<rp");
+        let next_tag = match (next_rt, next_rp) {
+            (Some(a), Some(b)) => Some((a.min(b), if a <= b { "</rt>" } else { "</rp>" })),
+            (Some(a), None) => Some((a, "</rt>")),
+            (None, Some(b)) => Some((b, "</rp>")),
+            (None, None) => None,
+        };
+        let Some((start_idx, close_tag)) = next_tag else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start_idx]);
+        let after_start = &rest[start_idx..];
+        let after_lower = &lower[start_idx..];
+        if let Some(close_rel) = after_lower.find(close_tag) {
+            rest = &after_start[close_rel + close_tag.len()..];
+        } else {
+            out.push_str(after_start);
+            break;
+        }
+    }
+    out
 }
 
 fn is_long_vowel_continuation_mora(
