@@ -19,9 +19,10 @@ use kotodama_core::models::{
     AccentDropDiagnosis, AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
     MoraChipTone, MoraJudgement, MoraPitchAnalysis, MoraTargetResolution, NavTab,
     PhonemeModelStatus, PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus,
-    PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeSessionSummary,
-    PracticeShortcutAction, PracticeTargetClip, RecordedTake, ReferenceContourPreview,
-    ReferenceVerificationRecord, ResolvedTheme, ShadowingCountdownState,
+    PracticeEvaluationResult, PracticeFocus, PracticeMicViewState, PracticeMode,
+    PracticeSessionSummary, PracticeShortcutAction, PracticeTargetClip, PronunciationHazard,
+    RecordedTake, ReferenceContourPreview, ReferenceVerificationRecord, ResolvedTheme,
+    ShadowingCountdownState,
 };
 use kotodama_core::scoring::card_targets::resolve_card_mora_target;
 use kotodama_core::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
@@ -720,6 +721,7 @@ fn draw_contour_segments(
 pub(super) struct PracticeViewContext<'a> {
     pub(super) state: &'a PracticeState,
     pub(super) active_mode: PracticeMode,
+    pub(super) active_focus: PracticeFocus,
     pub(super) settings: &'a AppSettings,
     pub(super) streak: &'a DailyStreak,
     pub(super) deck_info: PracticeDeckStatus,
@@ -735,6 +737,7 @@ pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
     match &ctx.state.phase {
         PracticePhase::Lobby => render_lobby(
             ctx.active_mode,
+            ctx.active_focus,
             ctx.settings,
             ctx.streak,
             ctx.deck_info,
@@ -751,6 +754,7 @@ pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
 
 fn render_lobby<'a>(
     active_mode: PracticeMode,
+    active_focus: PracticeFocus,
     settings: &'a AppSettings,
     streak: &'a DailyStreak,
     deck_info: PracticeDeckStatus,
@@ -884,6 +888,23 @@ fn render_lobby<'a>(
             .width(Length::Fill)
             .padding(14)
             .style(theme::muted_card_style),
+            column![
+                text("Practice Focus / Challenge")
+                    .size(13)
+                    .color(colors.text_muted),
+                PracticeFocus::ALL.iter().fold(
+                    row![].spacing(8).align_y(Alignment::Center),
+                    |acc, &focus| {
+                        acc.push(
+                            button(text(focus.label()).size(12))
+                                .padding([6, 12])
+                                .style(theme::pill_button_style(focus == active_focus))
+                                .on_press(Message::SelectPracticeFocus(focus)),
+                        )
+                    },
+                ),
+            ]
+            .spacing(8),
             action_row,
         ]
         .spacing(14),
@@ -1234,6 +1255,21 @@ fn render_prompt_card<'a>(
                 .padding([4, 10])
                 .style(theme::badge_style(colors.amber_soft, colors.amber)),
         );
+    }
+
+    if let Some(profile) = &card.phonetic_profile {
+        for &hazard in profile
+            .hazards
+            .iter()
+            .filter(|h| !matches!(h, PronunciationHazard::MultiMoraPitch))
+            .take(3)
+        {
+            badges = badges.push(
+                container(text(hazard.badge()).size(11).color(colors.text_muted))
+                    .padding([4, 9])
+                    .style(theme::badge_style(colors.card_muted, colors.border)),
+            );
+        }
     }
 
     let has_sentence_audio = card
@@ -2200,6 +2236,26 @@ fn render_session_complete<'a>(
                     .on_press(Message::SelectTab(NavTab::Dashboard)),
             ]
             .spacing(10),
+            column![
+                text("Targeted Focus Challenges")
+                    .size(13)
+                    .color(colors.text_muted),
+                PracticeFocus::ALL
+                    .iter()
+                    .filter(|&&f| f != PracticeFocus::AllDue)
+                    .fold(
+                        row![].spacing(8).align_y(Alignment::Center),
+                        |acc, &focus| {
+                            acc.push(
+                                button(text(focus.label()).size(12))
+                                    .padding([7, 12])
+                                    .style(theme::secondary_button_style)
+                                    .on_press(Message::PracticeStartFocusChallenge(focus)),
+                            )
+                        },
+                    ),
+            ]
+            .spacing(8),
         ]
         .spacing(16),
     )

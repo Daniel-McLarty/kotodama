@@ -13,7 +13,7 @@ use crate::sync::LanSyncServerHandle;
 use kotodama_core::models::{
     AnkiCard, AppErrorToast, AppSettings, DailyStreak, DeckConfig, DeckWorkspaceConfig,
     ImportProgress, InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, NavTab, PairedDevice,
-    PairingQrPayload, PhonemeModelStatus, PracticeMode, RecordedTake,
+    PairingQrPayload, PhonemeModelStatus, PracticeFocus, PracticeMode, RecordedTake,
 };
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -34,6 +34,7 @@ pub(super) const RESET_CONFIRMATION_PHRASE: &str = "RESET";
 pub struct KotodamaApp {
     pub(super) active_tab: NavTab,
     pub(super) active_mode: PracticeMode,
+    pub(super) active_practice_focus: PracticeFocus,
     pub(super) show_setup_modal: bool,
     pub(super) show_about_modal: bool,
     pub(super) about_link_copied: bool,
@@ -100,6 +101,7 @@ impl Default for KotodamaApp {
         Self {
             active_tab: NavTab::Dashboard,
             active_mode: PracticeMode::CombinedShadowing,
+            active_practice_focus: PracticeFocus::AllDue,
             show_setup_modal: true,
             show_about_modal: false,
             about_link_copied: false,

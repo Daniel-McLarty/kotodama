@@ -53,6 +53,13 @@ impl KotodamaApp {
         message: Message,
     ) -> ControlFlow<Task<Message>, Message> {
         match message {
+            Message::SelectPracticeFocus(focus) => {
+                self.active_practice_focus = focus;
+            }
+            Message::PracticeStartFocusChallenge(focus) => {
+                self.active_practice_focus = focus;
+                return ControlFlow::Break(self.handle_practice_start_session(false));
+            }
             Message::PracticeStartSession { extra_study } => {
                 return ControlFlow::Break(self.handle_practice_start_session(extra_study));
             }
@@ -439,6 +446,7 @@ impl KotodamaApp {
         let fallback_media_dir = self.setup_state.effective_media_dir();
         let db_path = self.resolve_db_path_opt();
         let include_basic_short = self.settings.include_basic_short_words;
+        let focus = self.active_practice_focus;
 
         self.practice_state.extra_study_mode = extra_study;
         self.practice_state.phase = PracticePhase::Loading {
@@ -492,14 +500,14 @@ impl KotodamaApp {
                     );
                 }
 
-                let active_ids: Vec<i64> = workspace
+                let active_cards: Vec<&AnkiCard> = workspace
                     .filter_active_cards(&deck_name, &cards)
                     .into_iter()
                     .filter(|card| {
-                        include_basic_short
+                        focus != kotodama_core::models::PracticeFocus::AllDue
+                            || include_basic_short
                             || !kotodama_core::scoring::practice::is_basic_short_word_card(card)
                     })
-                    .map(|card| card.card_id)
                     .collect();
 
                 if let Some(db_path) = db_path {
@@ -511,8 +519,30 @@ impl KotodamaApp {
                         }
                         let _ = db.sync_imported_deck(&deck_to_sync, &cards, &fresh_audio_report);
                     }
+                    let weakest_kana = if focus == kotodama_core::models::PracticeFocus::WeakestKana
+                    {
+                        let stats = db.list_all_kana_stats()?;
+                        kotodama_core::scoring::practice::weakest_kana_from_stats(&stats, 5)
+                    } else {
+                        Vec::new()
+                    };
+                    let active_ids = kotodama_core::scoring::practice::filter_cards_for_focus(
+                        &active_cards,
+                        focus,
+                        &weakest_kana,
+                    );
                     let latest_pitch = db.latest_pitch_errors_by_card()?;
-                    let ordered_ids = if extra_study {
+                    let ordered_ids = if focus != kotodama_core::models::PracticeFocus::AllDue {
+                        let due_first =
+                            db.list_due_card_ids_curriculum(&cards, &active_ids, Utc::now())?;
+                        let mut combined = due_first;
+                        for id in active_ids {
+                            if !combined.contains(&id) {
+                                combined.push(id);
+                            }
+                        }
+                        combined
+                    } else if extra_study {
                         active_ids
                     } else {
                         db.list_due_card_ids_curriculum(&cards, &active_ids, Utc::now())?
@@ -531,9 +561,14 @@ impl KotodamaApp {
                         first_previews,
                     })
                 } else {
+                    let ordered_ids = kotodama_core::scoring::practice::filter_cards_for_focus(
+                        &active_cards,
+                        focus,
+                        &[],
+                    );
                     Ok(PreparedPracticeDeck {
                         cards,
-                        ordered_ids: active_ids,
+                        ordered_ids,
                         latest_pitch: BTreeMap::new(),
                         discovered_media,
                         first_fsrs: None,

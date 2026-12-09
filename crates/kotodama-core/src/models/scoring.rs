@@ -67,6 +67,48 @@ impl PracticeMode {
     }
 }
 
+/// Targeted drill filter for Practice sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PracticeFocus {
+    /// Standard due FSRS pronunciation queue.
+    #[default]
+    AllDue,
+    /// Cards containing doubled consonants (`っ` / *sokuon*).
+    DoubledConsonants,
+    /// Cards containing long vowels (*chōon* `ー`, `おう`, `えい`, doubled vowels).
+    LongVowels,
+    /// Cards participating in deck-internal pitch or length minimal pairs.
+    PitchMinimalPairs,
+    /// Cards containing tricky morae (`ふ`, `つ`/`す`/`ず`, `ら`-row, devoiced `い`/`う`, `ん`).
+    TrickyMorae,
+    /// Cards containing the learner's weakest kana from `KanaStats`.
+    WeakestKana,
+}
+
+impl PracticeFocus {
+    /// Ordered list of all practice focus options.
+    pub const ALL: [Self; 6] = [
+        Self::AllDue,
+        Self::DoubledConsonants,
+        Self::LongVowels,
+        Self::PitchMinimalPairs,
+        Self::TrickyMorae,
+        Self::WeakestKana,
+    ];
+
+    /// Human-readable label for the Practice Focus selector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllDue => "All Due",
+            Self::DoubledConsonants => "Doubled Consonants (っ)",
+            Self::LongVowels => "Long Vowels",
+            Self::PitchMinimalPairs => "Minimal Pairs",
+            Self::TrickyMorae => "Tricky Morae",
+            Self::WeakestKana => "Weakest Kana",
+        }
+    }
+}
+
 /// Single mora pronunciation attempt evaluated against a target kana.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoraAttempt {

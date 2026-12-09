@@ -8,7 +8,7 @@ use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, CsvExportReport, DailyStreak, DashboardSnapshot,
     DashboardTimeRange, DecodedAudio, DeckConfig, DeckSyncReport, FsrsCardState, FsrsRating,
     FsrsSchedulingOutcome, ImportProgress, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
-    PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeMode,
+    PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeFocus, PracticeMode,
     PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview,
     ReferenceVerificationRecord, ScoreThresholds, ThemePreference,
 };
@@ -65,6 +65,8 @@ pub enum Message {
     SelectTab(NavTab),
     /// Changes the selected pronunciation practice mode.
     SelectPracticeMode(PracticeMode),
+    SelectPracticeFocus(PracticeFocus),
+    PracticeStartFocusChallenge(PracticeFocus),
     /// Updates the cached OS light/dark preference when detected or changed live.
     SystemThemeChanged(iced::theme::Mode),
     /// Sets the user's theme preference (`System`, `Light`, or `Dark`).

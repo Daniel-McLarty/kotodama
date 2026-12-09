@@ -141,6 +141,7 @@ impl KotodamaApp {
             NavTab::Practice => practice::view(PracticeViewContext {
                 state: &self.practice_state,
                 active_mode: self.active_mode,
+                active_focus: self.active_practice_focus,
                 settings: &self.settings,
                 streak: &self.streak,
                 deck_info: PracticeDeckStatus {

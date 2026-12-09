@@ -5,7 +5,8 @@
 use anyhow::{Result, bail};
 
 use crate::models::{
-    AnkiCard, CombinedScoreBreakdown, PhoneticProfile, PracticeMode, ScoreThresholds,
+    AnkiCard, CombinedScoreBreakdown, KanaStats, PhoneticProfile, PracticeFocus, PracticeMode,
+    PronunciationHazard, ScoreThresholds,
 };
 
 /// Combines mora clarity and pitch contour metrics into a weighted score and FSRS rating.
@@ -88,6 +89,65 @@ pub fn is_basic_short_word_card(card: &AnkiCard) -> bool {
     card.phonetic_profile
         .as_ref()
         .is_some_and(PhoneticProfile::is_basic_short_word)
+}
+
+/// Extracts up to `limit` weakest kana from `stats`, ordered by lowest accuracy then highest attempts.
+pub fn weakest_kana_from_stats(stats: &[KanaStats], limit: usize) -> Vec<String> {
+    let mut entries: Vec<(&str, f32, u64)> = stats
+        .iter()
+        .filter(|s| s.total_attempts > 0 && s.accuracy_percent() < 100.0)
+        .map(|s| (s.kana.as_str(), s.accuracy_percent(), s.total_attempts))
+        .collect();
+    entries.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    entries
+        .into_iter()
+        .take(limit)
+        .map(|(k, _, _)| kotodama_scoring::mora::normalize_to_hiragana(k))
+        .collect()
+}
+
+/// Filters `cards` to those matching `focus`, returning their `card_id`s in deck order.
+pub fn filter_cards_for_focus(
+    cards: &[&AnkiCard],
+    focus: PracticeFocus,
+    weakest_kana: &[String],
+) -> Vec<i64> {
+    cards
+        .iter()
+        .filter(|card| card_matches_focus(card, focus, weakest_kana))
+        .map(|card| card.card_id)
+        .collect()
+}
+
+fn card_matches_focus(card: &AnkiCard, focus: PracticeFocus, weakest_kana: &[String]) -> bool {
+    let profile = card.phonetic_profile.as_ref();
+    match focus {
+        PracticeFocus::AllDue => true,
+        PracticeFocus::DoubledConsonants => {
+            profile.is_some_and(|p| p.has_hazard(PronunciationHazard::Sokuon))
+        }
+        PracticeFocus::LongVowels => {
+            profile.is_some_and(|p| p.has_hazard(PronunciationHazard::LongVowel))
+        }
+        PracticeFocus::PitchMinimalPairs => {
+            profile.is_some_and(|p| p.has_hazard(PronunciationHazard::MinimalPair))
+        }
+        PracticeFocus::TrickyMorae => {
+            profile.is_some_and(|p| p.has_hazard(PronunciationHazard::TrickyMora))
+        }
+        PracticeFocus::WeakestKana => {
+            if weakest_kana.is_empty() {
+                return profile.is_some_and(|p| p.has_hazard(PronunciationHazard::TrickyMora));
+            }
+            let hira = kotodama_scoring::mora::normalize_to_hiragana(&card.kana);
+            let morae = kotodama_scoring::mora::segment_kana_into_morae(&hira);
+            morae.iter().any(|m| weakest_kana.contains(m))
+        }
+    }
 }
 
 /// Computes the mean pitch accent error percentage across `logs`, or `None` when empty.
@@ -237,5 +297,75 @@ mod tests {
             &mut short_with_hazard,
         ));
         assert!(!is_basic_short_word_card(&short_with_hazard));
+    }
+
+    #[test]
+    fn targeted_focus_filters_cards_by_hazard_and_weakest_kana() {
+        let mk_card = |id, word: &str, kana: &str| AnkiCard {
+            card_id: id,
+            note_id: id * 10,
+            deck_name: "Core 2k".to_string(),
+            word: word.to_string(),
+            kana: kana.to_string(),
+            sentence: None,
+            sentence_kana: None,
+            word_audio: format!("{id}.mp3"),
+            word_audio_sha256: None,
+            sentence_audio: None,
+            sentence_audio_sha256: None,
+            anki_queue: AnkiCard::LEARNED_QUEUE,
+            audio_issues: Vec::new(),
+            last_pitch_error_percent: None,
+            phonetic_profile: None,
+        };
+        let mut cards = vec![
+            mk_card(1, "切手", "きって"),
+            mk_card(2, "おばあさん", "おばあさん"),
+            mk_card(3, "橋", "はし"),
+            mk_card(4, "箸", "はし"),
+            mk_card(5, "好き", "すき"),
+        ];
+        crate::scoring::card_targets::annotate_deck_phonetic_profiles(&mut cards);
+        let refs: Vec<&AnkiCard> = cards.iter().collect();
+
+        assert_eq!(
+            filter_cards_for_focus(&refs, PracticeFocus::DoubledConsonants, &[]),
+            vec![1]
+        );
+        assert_eq!(
+            filter_cards_for_focus(&refs, PracticeFocus::LongVowels, &[]),
+            vec![2]
+        );
+        assert_eq!(
+            filter_cards_for_focus(&refs, PracticeFocus::PitchMinimalPairs, &[]),
+            vec![3, 4]
+        );
+        assert_eq!(
+            filter_cards_for_focus(&refs, PracticeFocus::TrickyMorae, &[]),
+            vec![2, 5]
+        );
+
+        let mut kana_stats = BTreeMap::new();
+        let now = Utc::now();
+        let attempt = MoraAttempt::from_judgement(
+            &MoraJudgement {
+                expected_kana: "す".to_string(),
+                heard_kana: Some("つ".to_string()),
+                confidence: 0.4,
+            },
+            5,
+            now,
+        );
+        kana_stats
+            .entry("す".to_string())
+            .or_insert_with(|| KanaStats::new("す"))
+            .record_attempt(&attempt);
+        let stats_vec: Vec<KanaStats> = kana_stats.into_values().collect();
+        let weakest = weakest_kana_from_stats(&stats_vec, 3);
+        assert_eq!(weakest, vec!["す".to_string()]);
+        assert_eq!(
+            filter_cards_for_focus(&refs, PracticeFocus::WeakestKana, &weakest),
+            vec![5]
+        );
     }
 }
