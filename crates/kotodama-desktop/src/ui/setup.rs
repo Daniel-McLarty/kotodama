@@ -411,42 +411,55 @@ pub fn view<'a>(
         .into()
 }
 
-/// Renders an interactive list of excluded cards with individual Restore buttons.
+/// Renders an interactive list of excluded cards with individual Restore buttons and exclusion reasons.
 pub(super) fn render_excluded_entries_list<'a>(
     deck_name: &str,
-    entries: &[(i64, String)],
+    entries: &[(i64, String, Option<String>)],
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let rows = entries.iter().fold(column![].spacing(8), |col, (card_id, label)| {
-        let deck = deck_name.to_string();
-        let id = *card_id;
-        col.push(
-            container(
-                row![
-                    column![
-                        text(label.clone()).size(13).color(colors.text_primary),
-                        text(format!("Card ID: {id}"))
-                            .size(11)
-                            .color(colors.text_muted),
+    let rows = entries
+        .iter()
+        .fold(column![].spacing(8), |col, (card_id, label, reason)| {
+            let deck = deck_name.to_string();
+            let id = *card_id;
+            let mut info = column![
+                text(label.clone()).size(13).color(colors.text_primary),
+                text(format!("Card ID: {id}"))
+                    .size(11)
+                    .color(colors.text_muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill);
+
+            if let Some(reason_text) = reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                info = info.push(
+                    text(format!("Reason: {reason_text}"))
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .size(11)
+                        .color(colors.amber),
+                );
+            }
+
+            col.push(
+                container(
+                    row![
+                        info,
+                        button(text("Restore").size(12))
+                            .padding([6, 12])
+                            .style(theme::secondary_button_style)
+                            .on_press(Message::RestoreCard {
+                                deck_name: deck,
+                                card_id: id,
+                            }),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(text("Restore").size(12))
-                        .padding([6, 12])
-                        .style(theme::secondary_button_style)
-                        .on_press(Message::RestoreCard {
-                            deck_name: deck,
-                            card_id: id,
-                        }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::muted_card_style),
             )
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(theme::muted_card_style),
-        )
-    });
+        });
 
     rows.into()
 }
@@ -468,7 +481,7 @@ fn render_gigo_banner<'a>(
     .align_y(Alignment::Center);
 
     let excluded_entries = active_deck_name
-        .map(|name| workspace.excluded_entries_for_deck(name))
+        .map(|name| workspace.excluded_entries_with_reasons_for_deck(name))
         .unwrap_or_default();
     let excluded_count = excluded_entries.len();
 
@@ -503,7 +516,7 @@ fn render_gigo_banner<'a>(
 
     let mut content = column![
         header,
-        text("Kotodama grades your pronunciation and pitch contour directly against your Anki deck's audio. Missing clips, files shorter than 200 ms, or clipped recordings are flagged automatically before practice.")
+        text("Kotodama grades your pronunciation and pitch contour directly against your Anki deck's audio. Missing, short (< 200 ms), clipped, or canonical G2P reading/pitch-mismatched recordings are flagged automatically before practice.")
             .size(14)
             .color(colors.text_primary),
     ]
@@ -1670,6 +1683,7 @@ mod tests {
                 too_short_clips: 1,
                 clipped_clips: 0,
                 decode_failures: 0,
+                ..DeckAudioReport::default()
             }),
             show_excluded_list: true,
             ..Default::default()
@@ -1718,10 +1732,16 @@ mod tests {
             flagged_cards: 0,
             ..Default::default()
         });
-        workspace.exclude_card("Core 2k", 501, Some("水 (みず)".to_string()));
+        workspace.exclude_card_with_reason(
+            "Core 2k",
+            501,
+            Some("水 (みず)".to_string()),
+            Some("Pitch accent mismatch (expected LH, heard HL)".to_string()),
+        );
         let _ = view(&state, &workspace, &cards, ResolvedTheme::Dark);
 
-        let entries = workspace.excluded_entries_for_deck("Core 2k");
+        let entries = workspace.excluded_entries_with_reasons_for_deck("Core 2k");
+        assert_eq!(entries[0].2.as_deref(), Some("Pitch accent mismatch (expected LH, heard HL)"));
         let _ = render_excluded_entries_list("Core 2k", &entries, theme::tokens(ResolvedTheme::Dark));
     }
 }

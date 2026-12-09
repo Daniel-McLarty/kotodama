@@ -18,7 +18,7 @@ use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer
 use kotodama_core::models::{
     AccentDropDiagnosis, AnkiCard, AppSettings, DailyStreak, DecodedAudio, FsrsCardState, FsrsRating,
     MoraAttempt, MoraChipTone, MoraPitchAnalysis, MoraTargetResolution, NavTab, PhonemeModelStatus,
-    PitchTransition, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
+    PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus, PracticeEvaluationResult,
     PracticeMicViewState, PracticeMode, PracticeSessionSummary, PracticeShortcutAction,
     PracticeTargetClip, RecordedTake, ReferenceContourPreview, ResolvedTheme,
     ShadowingCountdownState,
@@ -1452,12 +1452,20 @@ fn resolve_display_morae_and_note(
     attempts: Option<&[MoraAttempt]>,
 ) -> (Vec<String>, &'static str, Option<&'static str>, bool) {
     match resolve_card_mora_target(card, clip) {
-        MoraTargetResolution::Ready { kana, is_sentence } => (
-            segment_kana_into_morae(&kana),
-            if is_sentence { "Sentence" } else { "Word" },
-            None,
-            true,
-        ),
+        MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
+            let morae = match canonical.as_ref() {
+                Some(c) if !c.morae.is_empty() => {
+                    c.morae.iter().map(|m| m.kana.clone()).collect()
+                }
+                _ => segment_kana_into_morae(&kana),
+            };
+            (
+                morae,
+                if is_sentence { "Sentence" } else { "Word" },
+                None,
+                true,
+            )
+        }
         MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
             if let Some(list) = attempts.filter(|a| !a.is_empty()) {
                 (
@@ -1694,23 +1702,21 @@ fn render_mora_pitch_feedback<'a>(
             (colors.amber, colors.amber_soft, colors.amber)
         };
 
+        let target_badge = m.canonical_pitch.or(m.reference_pitch);
+        let user_tag = m
+            .user_pitch
+            .map(PitchLevel::label)
+            .unwrap_or_else(|| m.user_transition.arrow());
+        let expected_tag = target_badge
+            .map(PitchLevel::label)
+            .unwrap_or_else(|| m.reference_transition.arrow());
+
         let chip_label = if m.transition_matched {
-            format!("{} {}", m.kana, m.user_transition.arrow())
+            format!("{} {user_tag}", m.kana)
         } else if let Some(note) = m.note.as_deref() {
-            format!(
-                "{} {} (ref {}) · {}",
-                m.kana,
-                m.user_transition.arrow(),
-                m.reference_transition.arrow(),
-                note
-            )
+            format!("{} {user_tag} (exp {expected_tag}) · {note}", m.kana)
         } else {
-            format!(
-                "{} {} (ref {})",
-                m.kana,
-                m.user_transition.arrow(),
-                m.reference_transition.arrow()
-            )
+            format!("{} {user_tag} (exp {expected_tag})", m.kana)
         };
 
         chips = chips.push(
@@ -1728,7 +1734,7 @@ fn render_mora_pitch_feedback<'a>(
                     .color(colors.text_primary),
                 space().width(Length::Fill),
                 text(format!(
-                    "{:.0}% transitions matched",
+                    "{:.0}% H/L pitch matched",
                     mora_pitch.transition_accuracy_percent
                 ))
                 .size(12)
@@ -2525,6 +2531,9 @@ mod tests {
                         user_median_semitones: Some(-1.2),
                         reference_transition: PitchTransition::Start,
                         user_transition: PitchTransition::Start,
+                        canonical_pitch: Some(PitchLevel::Low),
+                        reference_pitch: Some(PitchLevel::Low),
+                        user_pitch: Some(PitchLevel::Low),
                         transition_matched: true,
                         note: None,
                     },
@@ -2537,6 +2546,9 @@ mod tests {
                         user_median_semitones: Some(-1.8),
                         reference_transition: PitchTransition::Rise,
                         user_transition: PitchTransition::Drop,
+                        canonical_pitch: Some(PitchLevel::High),
+                        reference_pitch: Some(PitchLevel::High),
+                        user_pitch: Some(PitchLevel::Low),
                         transition_matched: false,
                         note: Some("Dropped early".to_string()),
                     },
@@ -2549,6 +2561,9 @@ mod tests {
                         user_median_semitones: Some(-1.5),
                         reference_transition: PitchTransition::Drop,
                         user_transition: PitchTransition::Flat,
+                        canonical_pitch: Some(PitchLevel::Low),
+                        reference_pitch: Some(PitchLevel::Low),
+                        user_pitch: Some(PitchLevel::Low),
                         transition_matched: false,
                         note: Some("Expected drop here".to_string()),
                     },

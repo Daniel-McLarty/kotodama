@@ -223,7 +223,9 @@ impl KotodamaApp {
         .style(theme::card_style);
 
         let exclusions_card = if let Some(deck_name) = self.active_or_selected_deck_name() {
-            let entries = self.deck_workspace.excluded_entries_for_deck(deck_name);
+            let entries = self
+                .deck_workspace
+                .excluded_entries_with_reasons_for_deck(deck_name);
             let count = entries.len();
             let mut body = column![
                 row![

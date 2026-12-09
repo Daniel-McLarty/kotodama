@@ -309,6 +309,7 @@ fn deck_import_persists_workspace_and_surfaces_gigo_warning_toast() -> anyhow::R
         too_short_clips: 0,
         clipped_clips: 0,
         decode_failures: 0,
+        ..DeckAudioReport::default()
     };
 
     let sync_report = DeckSyncReport {
@@ -406,6 +407,7 @@ fn card_exclusions_filter_practice_queue_and_persist_across_reloads() -> anyhow:
         too_short_clips: 0,
         clipped_clips: 0,
         decode_failures: 0,
+        ..DeckAudioReport::default()
     };
 
     let sync_report = DeckSyncReport {
@@ -1357,8 +1359,9 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
     })?;
     assert!(pitch_only.pitch_analysis.is_some());
 
-    // When neither sentence kana nor reference sentence audio is available in MoraPurity,
-    // an actionable error is returned instead of silently grading against word_kana.
+    // When neither canonical sentence text/kana nor reference sentence audio is available in
+    // MoraPurity, an actionable error is returned instead of silently grading against word_kana.
+    card.sentence = None;
     let missing_ref = evaluate_practice_take(PracticeEvaluationInput {
         card: &card,
         mode: PracticeMode::MoraPurity,
@@ -1802,6 +1805,97 @@ fn lan_sync_pairing_modal_regeneration_copy_and_device_revocation_update_state()
     assert!(app.paired_devices.is_empty());
 
     let _ = app.update(Message::ToggleLanSync(false));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn canonical_auto_exclusion_survives_sync_outcome_and_restore_clears_reason() -> anyhow::Result<()> {
+    let (dir, settings_path, deck_path) = temp_config_paths("canonical_auto_exclusion_ui");
+    let db_path = dir.join("kotodama.db");
+    let mut app = KotodamaApp::with_storage_paths(settings_path, deck_path, db_path.clone());
+
+    let cfg = DeckConfig {
+        deck_name: "Core 2k".to_string(),
+        source: DeckSource::LocalCollection {
+            collection_path: dir.join("collection.anki2"),
+            media_dir: dir.join("collection.media"),
+        },
+        field_mapping: FieldMapping {
+            word_field: "Expression".to_string(),
+            kana_field: "Reading".to_string(),
+            sentence_field: None,
+            sentence_kana_field: None,
+            word_audio_field: "WordAudio".to_string(),
+            sentence_audio_field: None,
+        },
+        last_synced_at: Some(Utc::now()),
+        flagged_audio_count: 1,
+    };
+    let card = AnkiCard {
+        card_id: 901,
+        note_id: 1901,
+        deck_name: "Core 2k".to_string(),
+        word: "飴".to_string(),
+        kana: "あめ".to_string(),
+        sentence: None,
+        sentence_kana: None,
+        word_audio: "ame.wav".to_string(),
+        word_audio_sha256: Some("abc".to_string()),
+        sentence_audio: None,
+        sentence_audio_sha256: None,
+        anki_queue: AnkiCard::LEARNED_QUEUE,
+        audio_issues: vec![AudioQualityIssue::CanonicalPitchMismatch {
+            expected_pattern: "LH".to_string(),
+            observed_pattern: "HL".to_string(),
+            detail: "Dropped early".to_string(),
+        }],
+        last_pitch_error_percent: None,
+    };
+
+    let audio_report = DeckAudioReport {
+        total_cards: 1,
+        total_clips_checked: 1,
+        flagged_cards: 1,
+        canonical_pitch_mismatches: 1,
+        verified_clips: 1,
+        auto_excluded_cards: 1,
+        ..DeckAudioReport::default()
+    };
+    {
+        let mut db = KotodamaDb::open(&db_path)?;
+        let _ = db.sync_imported_deck(&cfg, std::slice::from_ref(&card), &audio_report)?;
+        let added = db.apply_canonical_auto_exclusions(
+            "Core 2k",
+            &[(901, "飴 (あめ)".to_string(), "Pitch accent mismatch".to_string())],
+            &std::collections::HashSet::new(),
+        )?;
+        assert_eq!(added, 1);
+    }
+
+    let sync_report = DeckSyncReport {
+        deck_name: "Core 2k".to_string(),
+        added_cards: 1,
+        updated_cards: 0,
+        removed_cards: 0,
+        total_cards: 1,
+        preserved_exclusions: 0,
+        preserved_fsrs_states: 0,
+        audio_report,
+    };
+    let _ = app.update(Message::DeckImportCompleted(Ok((cfg, vec![card], sync_report))));
+
+    let entries = app.deck_workspace.excluded_entries_with_reasons_for_deck("Core 2k");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 901);
+    assert_eq!(entries[0].2.as_deref(), Some("Pitch accent mismatch"));
+
+    let _ = app.update(Message::RestoreCard {
+        deck_name: "Core 2k".to_string(),
+        card_id: 901,
+    });
+    assert!(app.deck_workspace.excluded_entries_with_reasons_for_deck("Core 2k").is_empty());
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

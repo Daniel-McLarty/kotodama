@@ -360,20 +360,14 @@ mod integration_tests {
             .find(|c| c.card_id == 5001)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing card 5001"))?;
-        assert_eq!(
+        assert!(matches!(
             mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Word),
-            MoraTargetResolution::Ready {
-                kana: "みず".to_string(),
-                is_sentence: false,
-            }
-        );
-        assert_eq!(
+            MoraTargetResolution::Ready { kana, is_sentence: false, canonical: Some(_) } if kana == "みず"
+        ));
+        assert!(matches!(
             mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence),
-            MoraTargetResolution::Ready {
-                kana: "みずおのむ。".to_string(),
-                is_sentence: true,
-            }
-        );
+            MoraTargetResolution::Ready { kana, is_sentence: true, canonical: Some(_) } if kana == "みずおのむ"
+        ));
 
         let ref_word = playback::decode_audio_file(&media_dir.join("mizu.wav"))?;
         let user_word = make_tone(16_000, 650, 200.0);
@@ -397,16 +391,16 @@ mod integration_tests {
             card_id: mizu_card.card_id,
             target_kana_sequence: mizu_card.kana.clone(),
             is_sentence: false,
-            reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: None,
             user_audio: user_word,
             recorded_at: day1_ts,
         })?;
         assert_eq!(word_mora.attempts.len(), 2);
 
-        let (sent_kana, sent_is_sentence) =
+        let (sent_kana, sent_is_sentence, sent_canonical) =
             match mora::resolve_card_mora_target(&mizu_card, PracticeTargetClip::Sentence) {
-                MoraTargetResolution::Ready { kana, is_sentence } => (kana, is_sentence),
+                MoraTargetResolution::Ready { kana, is_sentence, canonical } => (kana, is_sentence, canonical),
                 MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
                     anyhow::bail!("expected ready sentence kana")
                 }
@@ -415,8 +409,8 @@ mod integration_tests {
             card_id: mizu_card.card_id,
             target_kana_sequence: sent_kana,
             is_sentence: sent_is_sentence,
-            reference_mora_phonemes: None,
             target_mora_units: None,
+            canonical_utterance: sent_canonical,
             user_audio: user_sentence,
             recorded_at: day1_ts,
         })?;

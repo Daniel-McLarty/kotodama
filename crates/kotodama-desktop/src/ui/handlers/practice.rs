@@ -16,7 +16,8 @@ use kotodama_core::models::{
     AnkiCard, CombinedScoreBreakdown, DailyGoal, DecodedAudio, DeckAudioReport, DeckConfig,
     FsrsCardState, FsrsRating, MicLevelSnapshot, MoraTargetResolution, PhonemeModelStatus,
     PitchExtractionConfig, PracticeEvaluationResult, PracticeMode, PracticeShortcutAction,
-    PracticeTargetClip, ReferenceContourPreview, ScoreThresholds, VadConfig,
+    PracticeTargetClip, ReferenceContourPreview, ReferenceMoraAlignment, ScoreThresholds,
+    VadConfig,
 };
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
@@ -1052,10 +1053,17 @@ pub(crate) fn evaluate_practice_take(
 
     let resolution = mora::resolve_card_mora_target(input.card, input.target_clip);
     let mut ref_alignment = match (&resolution, input.mora_scorer, reference.as_ref()) {
-        (MoraTargetResolution::Ready { kana, is_sentence }, Some(scorer), Some(ref_buf)) => scorer
-            .analyze_reference_morae(kana, ref_buf, *is_sentence)
-            .ok()
-            .flatten(),
+        (MoraTargetResolution::Ready { kana, is_sentence, canonical }, Some(scorer), Some(ref_buf)) => {
+            let spans = if let Some(c) = canonical.as_ref() {
+                scorer.align_canonical_morae(c, ref_buf, *is_sentence)
+            } else {
+                scorer.align_morae(kana, ref_buf, *is_sentence)
+            };
+            spans.ok().flatten().map(|mora_spans| ReferenceMoraAlignment {
+                mora_spans,
+                derived_mora_units: None,
+            })
+        }
         _ => None,
     };
 
@@ -1104,15 +1112,13 @@ pub(crate) fn evaluate_practice_take(
                 )
             })?;
             match &resolution {
-                MoraTargetResolution::Ready { kana, is_sentence } => {
+                MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
                     Some(scorer.score_morae(&kotodama_core::models::MoraScoreRequest {
                         card_id: input.card.card_id,
                         target_kana_sequence: kana.clone(),
                         is_sentence: *is_sentence,
-                        reference_mora_phonemes: ref_alignment
-                            .as_ref()
-                            .map(|a| a.observed_mora_phonemes.clone()),
                         target_mora_units: None,
+                        canonical_utterance: canonical.clone(),
                         user_audio: input.scored_audio.clone(),
                         recorded_at: now,
                     })?)
@@ -1136,8 +1142,8 @@ pub(crate) fn evaluate_practice_take(
                         card_id: input.card.card_id,
                         target_kana_sequence,
                         is_sentence: true,
-                        reference_mora_phonemes: Some(align.observed_mora_phonemes.clone()),
                         target_mora_units: Some(derived_units.clone()),
+                        canonical_utterance: None,
                         user_audio: input.scored_audio.clone(),
                         recorded_at: now,
                     })?)
@@ -1162,10 +1168,15 @@ pub(crate) fn evaluate_practice_take(
                     .map(|m| m.mora_spans.clone())
                     .filter(|s| !s.is_empty())
                     .or_else(|| match &resolution {
-                        MoraTargetResolution::Ready { kana, is_sentence } => scorer
-                            .align_morae(kana, &input.scored_audio, *is_sentence)
+                        MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
+                            if let Some(c) = canonical.as_ref() {
+                                scorer.align_canonical_morae(c, &input.scored_audio, *is_sentence)
+                            } else {
+                                scorer.align_morae(kana, &input.scored_audio, *is_sentence)
+                            }
                             .ok()
-                            .flatten(),
+                            .flatten()
+                        }
                         MoraTargetResolution::DeriveFromReferenceAudio { .. } => ref_align
                             .derived_mora_units
                             .as_deref()
@@ -1176,12 +1187,17 @@ pub(crate) fn evaluate_practice_take(
                                     .flatten()
                             }),
                     });
-                Some(pitch::score_pitch_with_mora_alignment(
+                let canonical_ref = match &resolution {
+                    MoraTargetResolution::Ready { canonical, .. } => canonical.as_ref(),
+                    MoraTargetResolution::DeriveFromReferenceAudio { .. } => None,
+                };
+                Some(pitch::score_pitch_with_canonical_mora_alignment(
                     ref_buf,
                     &input.scored_audio,
                     &pitch_cfg,
                     Some(&ref_align.mora_spans),
                     user_spans.as_deref(),
+                    canonical_ref,
                 )?)
             } else {
                 Some(pitch::score_pitch(

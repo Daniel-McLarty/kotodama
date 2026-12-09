@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use anyhow::Result;
 use chrono::Utc;
 use iced::Task;
 
 use kotodama_core::anki::{reader, validator};
 use crate::audio::playback;
 use kotodama_core::models::{AnkiCard, DeckAudioReport, DeckConfig, DeckSyncReport};
+use kotodama_core::scoring::model_manager::{self, OrtPhonemeCtcBackend};
+use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
+use kotodama_core::scoring::verifier;
+use kotodama_core::storage::db::KotodamaDb;
 use crate::ui::handlers::{
     normalize_optional_field, persist_or_fallback_deck_sync, resolve_media_dir_for_source,
 };
@@ -357,6 +364,19 @@ impl KotodamaApp {
         let has_issues = audio_report.has_issues();
         let warning_summary = has_issues.then(|| audio_report.summary_line());
 
+        if let Some(db_path) = self.resolve_db_path_opt()
+            && let Ok(db) = KotodamaDb::open(&db_path)
+            && let Ok(meta) = db.load_deck_workspace_metadata()
+        {
+            let deck_names: Vec<String> = meta.excluded_card_ids.keys().cloned().collect();
+            for deck in deck_names {
+                for (id, label, reason) in meta.excluded_entries_with_reasons_for_deck(&deck) {
+                    self.deck_workspace
+                        .exclude_card_with_reason(&deck, id, Some(label), reason);
+                }
+            }
+        }
+
         self.deck_workspace
             .saved_mappings
             .insert(config.deck_name.clone(), config.field_mapping.clone());
@@ -521,25 +541,32 @@ impl KotodamaApp {
 
         self.setup_state.is_busy = true;
         self.setup_state.busy_label = Some(format!(
-            "Importing learned cards and checking audio quality for {deck_name}..."
+            "Importing learned cards and verifying audio for {deck_name}..."
         ));
         let db_path = self.resolve_db_path_opt();
+        let scorer = self.phoneme_scorer.clone();
+        let ready_cache_dir = self
+            .resolve_phoneme_cache_dir()
+            .filter(|dir| model_manager::inspect_cached_model(dir).is_ready());
 
         Task::perform(
             run_blocking(move || {
                 let mut cards = reader::import_learned_cards(&source, &deck_name, &mapping)?;
-                let report = validator::validate_deck_cards(&mut cards, &media_dir);
-                let config = DeckConfig {
+                let mut config = DeckConfig {
                     deck_name,
                     source,
                     field_mapping: mapping,
                     last_synced_at: Some(Utc::now()),
-                    flagged_audio_count: report.flagged_cards,
+                    flagged_audio_count: 0,
                 };
-                config.validate()?;
-
-                let sync_report =
-                    persist_or_fallback_deck_sync(db_path.as_deref(), &config, &mut cards, report)?;
+                let sync_report = validate_verify_and_sync_deck(
+                    db_path.as_deref(),
+                    &mut config,
+                    &mut cards,
+                    Some(media_dir.as_path()),
+                    scorer,
+                    ready_cache_dir,
+                )?;
                 Ok((config, cards, sync_report))
             }),
             Message::DeckImportCompleted,
@@ -561,6 +588,10 @@ impl KotodamaApp {
 
         let db_path = self.resolve_db_path_opt();
         let fallback_media_dir = self.setup_state.effective_media_dir();
+        let scorer = self.phoneme_scorer.clone();
+        let ready_cache_dir = self
+            .resolve_phoneme_cache_dir()
+            .filter(|dir| model_manager::inspect_cached_model(dir).is_ready());
 
         self.is_syncing_deck = true;
         Task::perform(
@@ -575,33 +606,25 @@ impl KotodamaApp {
                     .filter(|dir| dir.is_dir())
                     .or_else(|| resolve_media_dir_for_source(&active.source))
                     .or(fallback_media_dir);
-                let report = if let Some(ref media_dir) = discovered_media {
-                    validator::validate_deck_cards(&mut cards, media_dir)
-                } else {
-                    DeckAudioReport {
-                        total_cards: cards.len(),
-                        ..DeckAudioReport::default()
-                    }
-                };
 
                 let mut updated_source = active.source;
                 if let Some(ref dir) = discovered_media {
                     updated_source.set_media_dir(dir.clone());
                 }
-                let updated_config = DeckConfig {
+                let mut updated_config = DeckConfig {
                     deck_name: active.deck_name,
                     source: updated_source,
                     field_mapping: active.field_mapping,
                     last_synced_at: Some(Utc::now()),
-                    flagged_audio_count: report.flagged_cards,
+                    flagged_audio_count: 0,
                 };
-                updated_config.validate()?;
-
-                let sync_report = persist_or_fallback_deck_sync(
+                let sync_report = validate_verify_and_sync_deck(
                     db_path.as_deref(),
-                    &updated_config,
+                    &mut updated_config,
                     &mut cards,
-                    report,
+                    discovered_media.as_deref(),
+                    scorer,
+                    ready_cache_dir,
                 )?;
 
                 Ok(DeckSyncOutcome {
@@ -614,4 +637,75 @@ impl KotodamaApp {
             Message::DeckSyncCompleted,
         )
     }
+}
+
+fn validate_verify_and_sync_deck(
+    db_path: Option<&Path>,
+    config: &mut DeckConfig,
+    cards: &mut Vec<AnkiCard>,
+    media_dir: Option<&Path>,
+    scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
+    ready_cache_dir: Option<PathBuf>,
+) -> Result<DeckSyncReport> {
+    let mut db = db_path.and_then(|path| KotodamaDb::open(path).ok());
+    let existing_by_id: HashMap<i64, AnkiCard> = db
+        .as_ref()
+        .and_then(|conn| conn.load_imported_cards(&config.deck_name).ok())
+        .map(|list| list.into_iter().map(|c| (c.card_id, c)).collect())
+        .unwrap_or_default();
+
+    let mut report = match media_dir {
+        Some(dir) => validator::validate_deck_cards(cards, dir),
+        None => DeckAudioReport {
+            total_cards: cards.len(),
+            ..DeckAudioReport::default()
+        },
+    };
+
+    let force_recheck_card_ids: HashSet<i64> = cards
+        .iter()
+        .filter_map(|card| {
+            let prev = existing_by_id.get(&card.card_id)?;
+            let changed = prev.word != card.word
+                || prev.kana != card.kana
+                || prev.sentence != card.sentence
+                || prev.sentence_kana != card.sentence_kana
+                || prev.word_audio != card.word_audio
+                || prev.sentence_audio != card.sentence_audio
+                || prev.word_audio_sha256 != card.word_audio_sha256
+                || prev.sentence_audio_sha256 != card.sentence_audio_sha256;
+            changed.then_some(card.card_id)
+        })
+        .collect();
+
+    if let Some(dir) = media_dir {
+        let active_scorer = scorer.or_else(|| {
+            ready_cache_dir
+                .as_deref()
+                .and_then(|cache_dir| OrtPhonemeCtcBackend::load_from_dir(cache_dir).ok())
+                .map(|backend| Arc::new(PhonemeCtcMoraScorer::new(backend)))
+        });
+        if let Some(active_scorer) = active_scorer {
+            let failures = verifier::verify_deck_reference_audio(
+                cards,
+                dir,
+                active_scorer.as_ref(),
+                db.as_ref(),
+                &mut report,
+            );
+            if !failures.is_empty()
+                && let Some(ref mut conn) = db
+            {
+                report.auto_excluded_cards = conn.apply_canonical_auto_exclusions(
+                    &config.deck_name,
+                    &failures,
+                    &force_recheck_card_ids,
+                )?;
+            }
+        }
+    }
+
+    config.flagged_audio_count = report.flagged_cards;
+    config.validate()?;
+    persist_or_fallback_deck_sync(db_path, config, cards, report)
 }
