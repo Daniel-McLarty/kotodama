@@ -7,14 +7,14 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["Daniel McLarty"]
 repository = "https://github.com/Daniel-McLarty/kotodama"
 
 [workspace.dependencies]
-kotodama-scoring = { path = "crates/kotodama-scoring", version = "1.4.0" }
+kotodama-scoring = { path = "crates/kotodama-scoring", version = "1.5.0" }
 anyhow = "1.0.105"
 chrono = { version = "0.4.45", features = ["serde"] }
 cpal = "0.18.2"

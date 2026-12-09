@@ -37,7 +37,52 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Add unit tests covering HTML/dialogue sanitization + word-reading verification fallback, `いう`/`ゆう` equivalence, `< 3` detected voiced-mora pitch guard, hazard classification, difficulty-ramp ordering, short-word auto-promotion to Sentence Shadowing, targeted challenge filtering, and FSRS weight optimization persistence/reset.
     - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.4.0`, update `CHANGELOG.md` and `README.md`, tag `v1.4.0`, and push with `--follow-tags`.
 
-- [ ] **Phase 17: Android Companion App & Multi-Device Release (`v2.0.0`)**
+- [x] **Phase 17: Phonetics Reference Library, Rhythm/Phrase Grading & Learn View (`v1.5.0`)**
+  - **Built-In Micro-Lessons & Mora Reference Content (`kotodama-core`):**
+    - Author and bundle complete, zero-dependency **Micro-Lesson Guides** (full teaching text, structured rules, and pitch-shape diagram specs) covering:
+      1. *Mora Timing & Pitch vs. English Stress*
+      2. *The Four Pitch Patterns (Heiban, Atamadaka, Nakadaka, Odaka)*
+      3. *Particle Attachment Rules (Heiban vs. Odaka with `が`/`を`/`に`, `の` flattening, accented particles)*
+      4. *Vowel Devoicing (Museika in `です`/`ます` and voiceless consonant pairs)*
+      5. *Long Vowels (Chōon), Geminates (`っ`), & Assimilated `ん`*
+      6. *Verb & i-Adjective Conjugation Pitch Shifts*
+    - Author and bundle the complete **Kana & Mora Pronunciation Reference Table** (all basic gojūon, dakuten/handakuten, yōon, `っ`, and `ん` with IPA, articulation mechanics, English-speaker traps, and native speaker allophones/variations such as bilabial `ふ` `[ɸɯ]`, alveolar tap `ら`-row `[ɾ]`, word-medial `が` `[ŋ]`/`[g]`, and devoicing environments), wired to pull matching example audio clips from the user's imported Anki deck.
+  - **Mora Timing / Rhythm Grading & Phrase-Scoped Pitch Coaching (`kotodama-scoring`):**
+    - Use existing HuBERT CTC frame alignments to compute relative **mora duration ratios** and flag rushed long vowels (*chōon* `< 1.5x` average mora duration) and clipped geminates (`っ`).
+    - Evaluate sentence pitch locally per `jpreprocess` accentual phrase (*bunsetsu*) so natural sentence downdrift does not penalize later phrases, and detect RMS loudness spikes on high morae (*"Keep volume steady—change pitch, not loudness"*).
+    - Generate concise, plain-language **pattern coaching cues** tied to the active pitch/rhythm rule.
+  - **Learn / Reference Sidebar View & Reusable Pitch-Diagram Widget (`kotodama-desktop`):**
+    - Add a **Learn** view in the sidebar housing the full built-in Phonetics Micro-Lessons and interactive **Mora Pronunciation Chart** (tapping any mora opens its IPA, articulation/variation notes, and playable deck audio examples).
+    - Build the reusable Iced **Kana Pitch-Shape Widget** (drawing high/low overlines and drop bars directly above kana) for use in both the Learn guides and Phase 18's Perception drills.
+  - **Tests & Release (`v1.5.0`):**
+    - Add unit tests covering micro-lesson and mora-chart data completeness, BYOR audio example matching per mora/rule, mora duration-ratio grading, phrase-scoped pitch evaluation, and RMS loudness-spike detection.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.5.0`, update `CHANGELOG.md`, tag `v1.5.0`, and push with `--follow-tags`.
+
+- [ ] **Phase 18: Adaptive Lesson Planner, BYOR Corpus Engine & Dojo Overhaul (`v1.6.0`)**
+  - **Reframe Anki as BYOR Corpus & Replace Card-SRS (`kotodama-core`):**
+    - Replace per-card FSRS scheduling and "X cards/day" goals with a sync-safe **Learner Skill Profile** in SQLite tracking rolling mastery across:
+      - **Pitch Perception** (`Atamadaka`, `Nakadaka`, `Flat (Heiban/Odaka)` on isolated words, `Heiban vs. Odaka` with particles, and `っ`/long-vowel contrast).
+      - **Pitch Production** (per pitch pattern, distinguishing standard vs. heavy-initial *Heiban*).
+      - **Mora Purity & Rhythm** (per kana, phonetic hazard, duration accuracy, and loudness-vs-pitch control).
+      - **Sentence Length Ceiling** (current comfortable mora length, dynamically scaled by rolling accuracy).
+    - Index imported Anki decks as a **BYOR (Bring Your Own Recordings)** media corpus by pitch pattern, mora count, hazards, particle context, and sentence length—selecting fresh, varied exemplars (HVPT) instead of repeating cards on SRS intervals, and removing FSRS queue/optimizer logic from active practice.
+  - **Adaptive Daily Lesson Planner: Teach → Guided Example → Graded Drill (`kotodama-core`):**
+    - Implement a deterministic **Daily Lesson Generator** that builds a structured multi-block lesson (~5–10 minutes) separating **ungraded teaching/warmup** from **graded assessment**:
+      1. **Teaching Intro Block (Ungraded):** Pairs the relevant Phase 17 micro-lesson with 2–3 playable BYOR deck recordings matching today's target skill.
+      2. **Gated Ear-First Perception Block:** Starts learners with Kotu-style multiple-choice pitch-shape perception drills (collapsing *Heiban* + *Odaka* on isolated words and separating them on particle phrases) and unlocks Production at `>= 85%` mastery (with an optional **Placement / Test-Out Check**).
+      3. **Ungraded Warmup + Blocked Production Drills:** Offers an ungraded calibration take before graded blocked sets (5–8 varied words sharing the same pitch pattern or rhythm hazard) targeting weakest skills.
+      4. **Ceiling-Bounded Sentence Shadowing:** Introduces sentences strictly at or just above the learner's current **Sentence Length Ceiling** (`<= 8` morae first, expanding only as accuracy stabilizes).
+    - Track the **Daily Streak** by completed Daily Lessons rather than card count.
+  - **Lesson-First Practice UI, Kotu-Style Perception Bank & Skill Dashboard (`kotodama-desktop`):**
+    - Replace the card-queue Practice view with **Today's Lesson** (block progress, clear **Teaching / Ungraded Warmup** vs. **Graded** state badges, Kotu-style `1`–`4` pitch-shape choice bank in Perception Mode, and **Automatic A/B Playback** `Native → 300ms → Your Take` on failed production takes).
+    - Update the **Dashboard** with **Skill Mastery Bars** (Ear Perception, Pitch Patterns, Mora Rhythm/Hazards, Current Sentence Ceiling) and **Daily Lesson Streak**, and clean stale FSRS/card-count copy out of Settings and About.
+  - **Full Documentation, Spec & Agent Boundary Overhaul:**
+    - Rewrite `README.md`, `SPEC.md`, `AGENTS.md`, and `CHANGELOG.md` to reflect the BYOR corpus architecture, Learner Skill Profile, Teach-Before-Grade Daily Lesson Planner, and removal of FSRS card-queue scheduling (updating Phase 19's mobile sync spec accordingly).
+  - **Tests & Release (`v1.6.0`):**
+    - Add unit tests covering Skill Profile persistence/updates, perception-gated progression, isolated-word vs. particle-phrase multiple-choice distractor rules, adaptive Daily Lesson generation, sentence-length ceiling scaling, and BYOR exemplar variety.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.6.0`, tag `v1.6.0`, and push with `--follow-tags`.
+
+- [ ] **Phase 19: Android Mobile Client via UniFFI (`v2.0.0`)**
   - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, FSRS, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
   - Build the Android companion app (`mobile/android`, Kotlin + Jetpack Compose):
     - Native 16 kHz mono mic capture (`AudioRecord` / `Oboe`) and playback.

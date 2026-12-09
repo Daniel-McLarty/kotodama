@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-09
+
+### Added
+- **Built-In Phonetics Micro-Lessons & Mora Pronunciation Reference (`kotodama-core`):** Authored and bundled 6 complete, zero-dependency micro-lessons (*Mora Timing & Pitch vs. English Stress*, *The Four Pitch Patterns*, *Particle Attachment Rules*, *Vowel Devoicing*, *Long Vowels, Geminates & Assimilated `ん`*, and *Verb & i-Adjective Conjugation Pitch Shifts*) alongside the complete 106-entry Kana & Mora Pronunciation Reference Table (45 gojūon, 25 dakuten/handakuten, 33 yōon, `っ`, `ん`, `ー`) with IPA, articulation mechanics, English-speaker traps, native allophones/variations, and `find_deck_examples_for_mora` / `find_deck_examples_for_lesson` BYOR deck audio matching.
+- **Mora Rhythm Grading, Phrase-Scoped Pitch & Loudness Coaching (`kotodama-scoring`, `kotodama-core`, `kotodama-desktop`):** Added `coaching::evaluate_mora_rhythm` (flagging rushed *chōon* `< 1.5x` average mora duration and clipped `っ` geminates), `coaching::detect_rms_loudness_spikes` (*"Keep volume steady—change pitch, not loudness"*), `coaching::generate_pattern_coaching_cues`, and phrase-scoped (*bunsetsu*) local z-score normalization in `decode_hl_viterbi` so natural sentence downdrift does not penalize later accent phrases.
+- **Learn Sidebar View & Reusable Kana Pitch-Shape Widget (`kotodama-desktop`):** Added `NavTab::Learn` housing the 6 Phonetics Micro-Lessons, interactive Mora Pronunciation Chart with playable deck audio examples, and the reusable `KanaPitchShapeCanvas` widget drawing high/low overlines and drop bars directly above kana.
+
 ## [1.4.0] - 2026-12-09
 
 ### Added
