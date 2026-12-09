@@ -20,6 +20,67 @@ const MIN_GEMINATE_DURATION_RATIO: f32 = 0.55;
 const MIN_FALLBACK_GEMINATE_FRAMES: f32 = 2.0;
 const MAX_GEMINATE_CLOSURE_RMS_RATIO: f32 = 0.35;
 
+struct CtcLogProbView<'a> {
+    frames: usize,
+    vocab_size: usize,
+    blank_id: usize,
+    log_probs: &'a [f32],
+}
+
+impl CtcLogProbView<'_> {
+    fn blank_only(&self) -> f32 {
+        (0..self.frames)
+            .map(|t| self.log_probs[t * self.vocab_size + self.blank_id].max(NEG_INF_LP))
+            .sum()
+    }
+
+    fn forward_log_prob(&self, units: &[ForwardUnit<'_>]) -> f32 {
+        ctc_forward_log_prob(self.frames, self.vocab_size, self.blank_id, self.log_probs, units)
+    }
+
+    fn wildcard_log_prob(
+        &self,
+        base_fwd: &[ForwardUnit<'_>],
+        replace_idx: usize,
+        disallowed_ids: &[usize],
+        all_speech_ids: &[usize],
+    ) -> Option<f32> {
+        let competing_ids: Vec<usize> = all_speech_ids
+            .iter()
+            .copied()
+            .filter(|id| !disallowed_ids.contains(id))
+            .collect();
+        if competing_ids.is_empty() {
+            return None;
+        }
+        let mut sub_fwd = base_fwd.to_vec();
+        sub_fwd[replace_idx] = ForwardUnit {
+            canonical_symbol: "__WILD__",
+            allowed_ids: competing_ids,
+            allow_skip_blank: false,
+        };
+        Some(self.forward_log_prob(&sub_fwd))
+    }
+
+    fn delete_range_log_prob(&self, canon_fwd: &[ForwardUnit<'_>], range: std::ops::Range<usize>) -> f32 {
+        let mut del_fwd = Vec::with_capacity(canon_fwd.len().saturating_sub(range.len()));
+        del_fwd.extend_from_slice(&canon_fwd[..range.start]);
+        del_fwd.extend_from_slice(&canon_fwd[range.end..]);
+        self.forward_log_prob(&del_fwd)
+    }
+}
+
+struct LlrScoringContext<'a> {
+    matrix: &'a CtcLogitsMatrix,
+    ctc_view: &'a CtcLogProbView<'a>,
+    probs: &'a [f32],
+    token_index: &'a HashMap<&'a str, usize>,
+    all_speech_ids: &'a [usize],
+    units: &'a [TargetPhonemeUnit],
+    unit_spans: &'a [(usize, usize)],
+    canon_fwd: &'a [ForwardUnit<'a>],
+    ll_canon: f32,
+}
 #[derive(Clone)]
 struct ForwardUnit<'a> {
     canonical_symbol: &'a str,
@@ -39,30 +100,15 @@ impl<'a> ForwardUnit<'a> {
 
 pub(super) fn validate_ctc_matrix(matrix: &CtcLogitsMatrix) -> Result<()> {
     if matrix.vocab_size == 0 || matrix.vocab.len() != matrix.vocab_size {
-        bail!(
-            "Invalid CTC logits vocabulary: size {} with {} entries",
-            matrix.vocab_size,
-            matrix.vocab.len()
-        );
+        bail!("Invalid CTC logits vocabulary: size {} with {} entries", matrix.vocab_size, matrix.vocab.len());
     }
     if matrix.blank_id >= matrix.vocab_size {
-        bail!(
-            "Invalid CTC blank token ID {} for vocabulary size {}",
-            matrix.blank_id,
-            matrix.vocab_size
-        );
+        bail!("Invalid CTC blank token ID {} for vocabulary size {}", matrix.blank_id, matrix.vocab_size);
     }
-    let expected = matrix
-        .frames
-        .checked_mul(matrix.vocab_size)
+    let expected = matrix.frames.checked_mul(matrix.vocab_size)
         .ok_or_else(|| anyhow::anyhow!("CTC logits dimensions overflowed usize"))?;
     if matrix.logits.len() != expected {
-        bail!(
-            "CTC logits length {} does not match {} frames x {} vocab",
-            matrix.logits.len(),
-            matrix.frames,
-            matrix.vocab_size
-        );
+        bail!("CTC logits length {} does not match {} frames x {} vocab", matrix.logits.len(), matrix.frames, matrix.vocab_size);
     }
     Ok(())
 }
@@ -111,22 +157,19 @@ pub(super) fn score_ctc_logits_with_plan(
     }
 
     let unit_spans = viterbi_forced_align_units(
-        matrix.frames,
-        matrix.vocab_size,
-        matrix.blank_id,
-        &log_probs,
-        units,
+        matrix.frames, matrix.vocab_size, matrix.blank_id, &log_probs, units,
     );
     let (audio_duration_ms, edge_pad_ms) = timing.unwrap_or((matrix.frames as f32 * 20.0, 0.0));
     let mora_spans = build_mora_time_spans(
-        mora_plans,
-        units,
-        &unit_spans,
-        matrix.frames,
-        audio_duration_ms,
-        edge_pad_ms,
+        mora_plans, units, &unit_spans, matrix.frames, audio_duration_ms, edge_pad_ms,
     );
 
+    let ctc_view = CtcLogProbView {
+        frames: matrix.frames,
+        vocab_size: matrix.vocab_size,
+        blank_id: matrix.blank_id,
+        log_probs: &log_probs,
+    };
     let all_speech_ids: Vec<usize> = matrix
         .vocab
         .iter()
@@ -136,14 +179,8 @@ pub(super) fn score_ctc_logits_with_plan(
         .collect();
 
     let canon_fwd: Vec<ForwardUnit<'_>> = units.iter().map(ForwardUnit::from_target).collect();
-    let ll_canon = ctc_forward_log_prob(
-        matrix.frames,
-        matrix.vocab_size,
-        matrix.blank_id,
-        &log_probs,
-        &canon_fwd,
-    );
-    let ll_blank = blank_only_log_prob(matrix.frames, matrix.vocab_size, matrix.blank_id, &log_probs);
+    let ll_canon = ctc_view.forward_log_prob(&canon_fwd);
+    let ll_blank = ctc_view.blank_only();
     let greedy_fwd: Vec<ForwardUnit<'_>> = recognized_phonemes
         .iter()
         .filter_map(|sym| {
@@ -154,13 +191,7 @@ pub(super) fn score_ctc_logits_with_plan(
             })
         })
         .collect();
-    let ll_free = ctc_forward_log_prob(
-        matrix.frames,
-        matrix.vocab_size,
-        matrix.blank_id,
-        &log_probs,
-        &greedy_fwd,
-    );
+    let ll_free = ctc_view.forward_log_prob(&greedy_fwd);
     let speech_gain = (ll_free - ll_blank).max(0.0);
     let utt_explanation_ratio = if speech_gain > 1e-3 {
         (ll_canon - ll_blank) / speech_gain
@@ -168,23 +199,23 @@ pub(super) fn score_ctc_logits_with_plan(
         0.0
     };
 
+    let llr_ctx = LlrScoringContext {
+        matrix,
+        ctc_view: &ctc_view,
+        probs: &probs,
+        token_index,
+        all_speech_ids: &all_speech_ids,
+        units,
+        unit_spans: &unit_spans,
+        canon_fwd: &canon_fwd,
+        ll_canon,
+    };
     let mut mora_llr = Vec::with_capacity(mora_plans.len());
     let mut mora_devoiced_used = vec![false; mora_plans.len()];
     let mut mora_llr_pass = Vec::with_capacity(mora_plans.len());
 
     for (mora_idx, plan) in mora_plans.iter().enumerate() {
-        let (llr, devoiced_elision) = compute_mora_llr(
-            plan,
-            units,
-            &unit_spans,
-            &canon_fwd,
-            ll_canon,
-            matrix,
-            &log_probs,
-            &probs,
-            token_index,
-            &all_speech_ids,
-        );
+        let (llr, devoiced_elision) = compute_mora_llr(plan, &llr_ctx);
         let passed = llr >= MIN_MORA_LLR && !plan.unit_range.is_empty();
         if passed {
             if devoiced_elision {
@@ -428,10 +459,72 @@ fn evaluate_timing_constraints(
     (passed, notes)
 }
 
-fn blank_only_log_prob(frames: usize, vocab_size: usize, blank_id: usize, log_probs: &[f32]) -> f32 {
-    (0..frames)
-        .map(|t| log_probs[t * vocab_size + blank_id].max(NEG_INF_LP))
-        .sum()
+fn compute_mora_llr(plan: &MoraPlan, ctx: &LlrScoringContext<'_>) -> (f32, bool) {
+    let best_sub_ll = plan
+        .unit_range
+        .clone()
+        .filter_map(|u_idx| {
+            ctx.ctc_view.wildcard_log_prob(
+                ctx.canon_fwd,
+                u_idx,
+                &ctx.units[u_idx].allowed_ids,
+                ctx.all_speech_ids,
+            )
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let llr_sub = if best_sub_ll.is_finite() { ctx.ll_canon - best_sub_ll } else { 0.0 };
+    let base_llr = if plan.is_long_vowel_continuation {
+        llr_sub
+    } else {
+        llr_sub.min(
+            ctx.ll_canon - ctx.ctc_view.delete_range_log_prob(ctx.canon_fwd, plan.unit_range.clone()),
+        )
+    };
+
+    if base_llr >= MIN_MORA_LLR {
+        return (base_llr, false);
+    }
+
+    if plan.is_devoicing_env && plan.unit_range.len() >= 2 {
+        let vowel_idx = plan.unit_range.end - 1;
+        let onset_idx = plan.unit_range.start;
+        if ctx.units[vowel_idx].is_devoicable_vowel {
+            let mut devoiced_fwd = Vec::with_capacity(ctx.canon_fwd.len().saturating_sub(1));
+            devoiced_fwd.extend_from_slice(&ctx.canon_fwd[..vowel_idx]);
+            devoiced_fwd.extend_from_slice(&ctx.canon_fwd[vowel_idx + 1..]);
+            let ll_devoiced = ctx.ctc_view.forward_log_prob(&devoiced_fwd);
+            if ll_devoiced > ctx.ll_canon
+                && let Some(ll_sub_onset) = ctx.ctc_view.wildcard_log_prob(
+                    &devoiced_fwd,
+                    onset_idx,
+                    &ctx.units[onset_idx].allowed_ids,
+                    ctx.all_speech_ids,
+                )
+            {
+                let ll_del_mora =
+                    ctx.ctc_view.delete_range_log_prob(ctx.canon_fwd, plan.unit_range.clone());
+                let devoiced_llr = (ll_devoiced - ll_sub_onset).min(ll_devoiced - ll_del_mora);
+                let sf = ctx.unit_spans[onset_idx].0;
+                let ef = (ctx.unit_spans[vowel_idx].1.max(ctx.unit_spans[onset_idx].1) + 2)
+                    .min(ctx.matrix.frames.saturating_sub(1));
+                let conflicting_v = max_conflicting_vowel_prob(
+                    sf,
+                    ef,
+                    &ctx.units[vowel_idx].allowed_ids,
+                    ctx.matrix.vocab_size,
+                    ctx.probs,
+                    ctx.token_index,
+                );
+                if devoiced_llr >= MIN_MORA_LLR && conflicting_v < MAX_CONFLICTING_DEVOICED_VOWEL_PROB
+                {
+                    return (devoiced_llr, true);
+                }
+            }
+        }
+    }
+
+    (base_llr, false)
 }
 
 fn log_add_exp(a: f32, b: f32) -> f32 {
@@ -461,7 +554,7 @@ fn ctc_forward_log_prob(
         return f32::NEG_INFINITY;
     }
     if units.is_empty() {
-        return blank_only_log_prob(frames, vocab_size, blank_id, log_probs);
+        return CtcLogProbView { frames, vocab_size, blank_id, log_probs }.blank_only();
     }
 
     let num_states = 2 * units.len() + 1;
@@ -505,135 +598,6 @@ fn ctc_forward_log_prob(
     }
 
     log_add_exp(prev[num_states - 1], prev[num_states - 2])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_mora_llr(
-    plan: &MoraPlan,
-    units: &[TargetPhonemeUnit],
-    unit_spans: &[(usize, usize)],
-    canon_fwd: &[ForwardUnit<'_>],
-    ll_canon: f32,
-    matrix: &CtcLogitsMatrix,
-    log_probs: &[f32],
-    probs: &[f32],
-    token_index: &HashMap<&str, usize>,
-    all_speech_ids: &[usize],
-) -> (f32, bool) {
-    let mut best_sub_ll = f32::NEG_INFINITY;
-    for u_idx in plan.unit_range.clone() {
-        let competing_ids: Vec<usize> = all_speech_ids
-            .iter()
-            .copied()
-            .filter(|id| !units[u_idx].allowed_ids.contains(id))
-            .collect();
-        if competing_ids.is_empty() {
-            continue;
-        }
-        let mut sub_fwd = canon_fwd.to_vec();
-        sub_fwd[u_idx] = ForwardUnit {
-            canonical_symbol: "__WILD__",
-            allowed_ids: competing_ids,
-            allow_skip_blank: false,
-        };
-        best_sub_ll = best_sub_ll.max(ctc_forward_log_prob(
-            matrix.frames,
-            matrix.vocab_size,
-            matrix.blank_id,
-            log_probs,
-            &sub_fwd,
-        ));
-    }
-
-    let llr_sub = if best_sub_ll.is_finite() {
-        ll_canon - best_sub_ll
-    } else {
-        0.0
-    };
-    let base_llr = if plan.is_long_vowel_continuation {
-        llr_sub
-    } else {
-        let mut del_fwd = Vec::with_capacity(canon_fwd.len());
-        del_fwd.extend_from_slice(&canon_fwd[..plan.unit_range.start]);
-        del_fwd.extend_from_slice(&canon_fwd[plan.unit_range.end..]);
-        let ll_del = ctc_forward_log_prob(
-            matrix.frames,
-            matrix.vocab_size,
-            matrix.blank_id,
-            log_probs,
-            &del_fwd,
-        );
-        llr_sub.min(ll_canon - ll_del)
-    };
-
-    if base_llr >= MIN_MORA_LLR {
-        return (base_llr, false);
-    }
-
-    if plan.is_devoicing_env && plan.unit_range.len() >= 2 {
-        let vowel_idx = plan.unit_range.end - 1;
-        let onset_idx = plan.unit_range.start;
-        if units[vowel_idx].is_devoicable_vowel {
-            let mut devoiced_fwd = Vec::with_capacity(canon_fwd.len().saturating_sub(1));
-            devoiced_fwd.extend_from_slice(&canon_fwd[..vowel_idx]);
-            devoiced_fwd.extend_from_slice(&canon_fwd[vowel_idx + 1..]);
-            let ll_devoiced = ctc_forward_log_prob(
-                matrix.frames,
-                matrix.vocab_size,
-                matrix.blank_id,
-                log_probs,
-                &devoiced_fwd,
-            );
-            if ll_devoiced > ll_canon {
-                let competing_ids: Vec<usize> = all_speech_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !units[onset_idx].allowed_ids.contains(id))
-                    .collect();
-                let mut sub_onset = devoiced_fwd;
-                sub_onset[onset_idx] = ForwardUnit {
-                    canonical_symbol: "__WILD__",
-                    allowed_ids: competing_ids,
-                    allow_skip_blank: false,
-                };
-                let ll_sub_onset = ctc_forward_log_prob(
-                    matrix.frames,
-                    matrix.vocab_size,
-                    matrix.blank_id,
-                    log_probs,
-                    &sub_onset,
-                );
-                let mut del_mora = Vec::with_capacity(canon_fwd.len());
-                del_mora.extend_from_slice(&canon_fwd[..plan.unit_range.start]);
-                del_mora.extend_from_slice(&canon_fwd[plan.unit_range.end..]);
-                let ll_del_mora = ctc_forward_log_prob(
-                    matrix.frames,
-                    matrix.vocab_size,
-                    matrix.blank_id,
-                    log_probs,
-                    &del_mora,
-                );
-                let devoiced_llr = (ll_devoiced - ll_sub_onset).min(ll_devoiced - ll_del_mora);
-                let sf = unit_spans[onset_idx].0;
-                let ef = (unit_spans[vowel_idx].1.max(unit_spans[onset_idx].1) + 2)
-                    .min(matrix.frames.saturating_sub(1));
-                let conflicting_v = max_conflicting_vowel_prob(
-                    sf,
-                    ef,
-                    &units[vowel_idx].allowed_ids,
-                    matrix.vocab_size,
-                    probs,
-                    token_index,
-                );
-                if devoiced_llr >= MIN_MORA_LLR && conflicting_v < MAX_CONFLICTING_DEVOICED_VOWEL_PROB
-                {
-                    return (devoiced_llr, true);
-                }
-            }
-        }
-    }
-
-    (base_llr, false)
 }
 
 fn max_conflicting_vowel_prob(
@@ -691,16 +655,16 @@ fn count_unit_active_frames(
         .count()
 }
 
-fn median_usize(values: &mut [usize]) -> Option<f32> {
+fn median_f32(values: &mut [f32]) -> Option<f32> {
     if values.is_empty() {
         return None;
     }
-    values.sort_unstable();
+    values.sort_by(f32::total_cmp);
     let mid = values.len() / 2;
     Some(if values.len().is_multiple_of(2) {
-        0.5 * (values[mid - 1] as f32 + values[mid] as f32)
+        0.5 * (values[mid - 1] + values[mid])
     } else {
-        values[mid] as f32
+        values[mid]
     })
 }
 
@@ -723,22 +687,18 @@ fn median_regular_vowel_frames(
                     && (!require_non_devoicable || !u.is_devoicable_vowel)
                     && unit_active_frames[u_idx] > 0
                 {
-                    vals.push(unit_active_frames[u_idx]);
+                    vals.push(unit_active_frames[u_idx] as f32);
                 }
             }
         }
         if !vals.is_empty() {
-            return median_usize(&mut vals);
+            return median_f32(&mut vals);
         }
     }
     None
 }
 
-fn count_regular_passed_vowels(
-    units: &[TargetPhonemeUnit],
-    mora_plans: &[MoraPlan],
-    mora_passed: &[bool],
-) -> usize {
+fn count_regular_passed_vowels(units: &[TargetPhonemeUnit], mora_plans: &[MoraPlan], mora_passed: &[bool]) -> usize {
     mora_plans
         .iter()
         .enumerate()
@@ -753,21 +713,17 @@ fn count_regular_passed_vowels(
         .count()
 }
 
-fn median_regular_mora_frames(
-    mora_plans: &[MoraPlan],
-    mora_passed: &[bool],
-    unit_active_frames: &[usize],
-) -> Option<f32> {
-    let mut vals: Vec<usize> = mora_plans
+fn median_regular_mora_frames(mora_plans: &[MoraPlan], mora_passed: &[bool], unit_active_frames: &[usize]) -> Option<f32> {
+    let mut vals: Vec<f32> = mora_plans
         .iter()
         .enumerate()
         .filter(|&(idx, p)| mora_passed[idx] && !p.is_geminate && !p.is_long_vowel_continuation)
         .filter_map(|(_, p)| {
             let sum: usize = p.unit_range.clone().map(|i| unit_active_frames[i]).sum();
-            (sum > 0).then_some(sum)
+            (sum > 0).then_some(sum as f32)
         })
         .collect();
-    median_usize(&mut vals)
+    median_f32(&mut vals)
 }
 
 fn segment_ac_rms(audio: &DecodedAudio, start_ms: f32, end_ms: f32) -> Option<f32> {
@@ -778,23 +734,14 @@ fn segment_ac_rms(audio: &DecodedAudio, start_ms: f32, end_ms: f32) -> Option<f3
     if mono.is_empty() {
         return None;
     }
-    let start_idx = ((start_ms * audio.sample_rate as f32 / 1000.0).floor() as usize)
-        .min(mono.len().saturating_sub(1));
-    let end_idx = ((end_ms * audio.sample_rate as f32 / 1000.0).ceil() as usize)
-        .clamp(start_idx + 1, mono.len());
+    let start_idx = ((start_ms * audio.sample_rate as f32 / 1000.0).floor() as usize).min(mono.len().saturating_sub(1));
+    let end_idx = ((end_ms * audio.sample_rate as f32 / 1000.0).ceil() as usize).clamp(start_idx + 1, mono.len());
     let slice = &mono[start_idx..end_idx];
     if slice.len() < 4 {
         return None;
     }
     let mean = slice.iter().map(|&s| f64::from(s)).sum::<f64>() / slice.len() as f64;
-    let var = slice
-        .iter()
-        .map(|&s| {
-            let d = f64::from(s) - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / slice.len() as f64;
+    let var = slice.iter().map(|&s| (f64::from(s) - mean).powi(2)).sum::<f64>() / slice.len() as f64;
     Some(var.sqrt() as f32)
 }
 
@@ -808,22 +755,18 @@ fn median_regular_speech_ac_rms(
         .iter()
         .enumerate()
         .filter(|&(idx, p)| mora_passed[idx] && !p.is_geminate)
-        .filter_map(|(idx, _)| {
-            mora_spans
-                .get(idx)
-                .and_then(|span| segment_ac_rms(audio, span.nucleus_start_ms, span.nucleus_end_ms))
-        })
+        .filter_map(|(idx, _)| mora_spans.get(idx).and_then(|s| segment_ac_rms(audio, s.nucleus_start_ms, s.nucleus_end_ms)))
         .collect();
-    if vals.is_empty() {
+    median_f32(&mut vals)
+}
+
+fn finite_log_sum_exp(values: &[f32]) -> Option<f32> {
+    let max_v = values.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    if !max_v.is_finite() {
         return None;
     }
-    vals.sort_by(f32::total_cmp);
-    let mid = vals.len() / 2;
-    Some(if vals.len().is_multiple_of(2) {
-        0.5 * (vals[mid - 1] + vals[mid])
-    } else {
-        vals[mid]
-    })
+    let sum: f64 = values.iter().copied().filter(|v| v.is_finite()).map(|v| f64::from(v - max_v).exp()).sum();
+    Some(max_v + (sum.max(1e-30).ln() as f32))
 }
 
 pub(super) fn compute_frame_log_softmax(matrix: &CtcLogitsMatrix) -> (Vec<f32>, Vec<f32>) {
@@ -833,19 +776,11 @@ pub(super) fn compute_frame_log_softmax(matrix: &CtcLogitsMatrix) -> (Vec<f32>, 
     for t in 0..matrix.frames {
         let row_start = t * matrix.vocab_size;
         let row = &matrix.logits[row_start..row_start + matrix.vocab_size];
-        let max_logit = row.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-        if !max_logit.is_finite() {
+        let Some(log_norm) = finite_log_sum_exp(row) else {
             probs[row_start + matrix.blank_id] = 1.0;
             log_probs[row_start + matrix.blank_id] = 0.0;
             continue;
-        }
-        let exp_sum: f64 = row
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .map(|v| f64::from(v - max_logit).exp())
-            .sum();
-        let log_norm = max_logit + (exp_sum.max(1e-30).ln() as f32);
+        };
         for c in 0..matrix.vocab_size {
             if row[c].is_finite() {
                 let lp = row[c] - log_norm;
@@ -858,15 +793,11 @@ pub(super) fn compute_frame_log_softmax(matrix: &CtcLogitsMatrix) -> (Vec<f32>, 
 }
 
 fn argmax_prob(row: &[f32], default_id: usize) -> (usize, f32) {
-    let mut best_id = default_id;
-    let mut best_prob = -1.0_f32;
-    for (id, &p) in row.iter().enumerate() {
-        if p > best_prob {
-            best_prob = p;
-            best_id = id;
-        }
-    }
-    (best_id, best_prob)
+    row.iter()
+        .enumerate()
+        .fold((default_id, -1.0_f32), |(best_id, best_p), (id, &p)| {
+            if p > best_p { (id, p) } else { (best_id, best_p) }
+        })
 }
 
 pub(super) fn greedy_ctc_decode(matrix: &CtcLogitsMatrix, probs: &[f32]) -> Vec<String> {
@@ -887,17 +818,7 @@ pub(super) fn greedy_ctc_decode(matrix: &CtcLogitsMatrix, probs: &[f32]) -> Vec<
 }
 
 fn log_sum_exp_slice(values: &[f32]) -> f32 {
-    let max_v = values.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-    if !max_v.is_finite() {
-        return NEG_INF_LP;
-    }
-    let sum: f64 = values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .map(|v| f64::from(v - max_v).exp())
-        .sum();
-    (max_v + (sum.max(1e-30).ln() as f32)).max(NEG_INF_LP)
+    finite_log_sum_exp(values).unwrap_or(NEG_INF_LP).max(NEG_INF_LP)
 }
 
 pub(super) fn viterbi_forced_align_units(
@@ -931,27 +852,20 @@ pub(super) fn viterbi_forced_align_units(
     let mut dp = vec![f32::NEG_INFINITY; frames * num_states];
     let mut back = vec![0_usize; frames * num_states];
     dp[0] = emission[0];
-    if num_states > 1 {
-        dp[1] = emission[1];
-    }
+    if num_states > 1 { dp[1] = emission[1]; }
 
     for t in 1..frames {
-        let prev_row = (t - 1) * num_states;
-        let curr_row = t * num_states;
+        let (prev_row, curr_row) = ((t - 1) * num_states, t * num_states);
         for s in 0..num_states {
-            let mut best_prev = dp[prev_row + s];
-            let mut best_idx = s;
+            let (mut best_prev, mut best_idx) = (dp[prev_row + s], s);
             if s >= 1 && dp[prev_row + s - 1] > best_prev {
-                best_prev = dp[prev_row + s - 1];
-                best_idx = s - 1;
+                (best_prev, best_idx) = (dp[prev_row + s - 1], s - 1);
             }
             if s >= 2 && s % 2 == 1 {
                 let unit_idx = (s - 1) / 2;
                 let distinct = units[unit_idx].canonical_symbol != units[unit_idx - 1].canonical_symbol;
-                if (distinct || units[unit_idx].is_long_vowel_unit) && dp[prev_row + s - 2] > best_prev
-                {
-                    best_prev = dp[prev_row + s - 2];
-                    best_idx = s - 2;
+                if (distinct || units[unit_idx].is_long_vowel_unit) && dp[prev_row + s - 2] > best_prev {
+                    (best_prev, best_idx) = (dp[prev_row + s - 2], s - 2);
                 }
             }
             if best_prev.is_finite() {
@@ -980,9 +894,7 @@ pub(super) fn viterbi_forced_align_units(
     let mut path = vec![0_usize; frames];
     for t in (0..frames).rev() {
         path[t] = state;
-        if t > 0 {
-            state = back[t * num_states + state];
-        }
+        if t > 0 { state = back[t * num_states + state]; }
     }
 
     let mut spans = vec![(usize::MAX, 0_usize); units.len()];
@@ -995,8 +907,8 @@ pub(super) fn viterbi_forced_align_units(
     }
     for (k, span) in spans.iter_mut().enumerate() {
         if span.0 == usize::MAX {
-            let fallback = (k * frames) / units.len().max(1);
-            *span = (fallback, fallback);
+            let fb = (k * frames) / units.len().max(1);
+            *span = (fb, fb);
         }
     }
     spans
@@ -1015,11 +927,7 @@ pub(super) fn build_mora_time_spans(
     }
     let safe_duration_ms = audio_duration_ms.max(0.0);
     let padded_duration_ms = safe_duration_ms + 2.0 * edge_pad_ms.max(0.0);
-    let frame_dur_ms = if padded_duration_ms > 0.0 {
-        padded_duration_ms / total_frames as f32
-    } else {
-        0.0
-    };
+    let frame_dur_ms = if padded_duration_ms > 0.0 { padded_duration_ms / total_frames as f32 } else { 0.0 };
     let frames_to_ms = |sf: usize, ef: usize| -> (f32, f32) {
         let start_ms = (sf as f32 * frame_dur_ms - edge_pad_ms).clamp(0.0, safe_duration_ms);
         let end_ms = ((ef + 1) as f32 * frame_dur_ms - edge_pad_ms).clamp(start_ms, safe_duration_ms);
@@ -1030,21 +938,15 @@ pub(super) fn build_mora_time_spans(
         .iter()
         .map(|plan| {
             let start_frame = unit_spans.get(plan.unit_range.start).map_or(0, |s| s.0);
-            let end_frame = plan
-                .unit_range
-                .end
-                .checked_sub(1)
-                .and_then(|idx| unit_spans.get(idx))
-                .map_or(start_frame, |s| s.1);
+            let end_frame = plan.unit_range.end.checked_sub(1).and_then(|i| unit_spans.get(i)).map_or(start_frame, |s| s.1);
             let (start_ms, end_ms) = frames_to_ms(start_frame, end_frame);
-            let mut nuc_start: Option<usize> = None;
-            let mut nuc_end: Option<usize> = None;
-            for unit_idx in plan.unit_range.clone() {
-                if units.get(unit_idx).is_some_and(|u| u.is_vowel)
-                    && let Some(&(sf, ef)) = unit_spans.get(unit_idx)
+            let (mut nuc_start, mut nuc_end): (Option<usize>, Option<usize>) = (None, None);
+            for u_idx in plan.unit_range.clone() {
+                if units.get(u_idx).is_some_and(|u| u.is_vowel)
+                    && let Some(&(sf, ef)) = unit_spans.get(u_idx)
                 {
-                    nuc_start = Some(nuc_start.map_or(sf, |cur| cur.min(sf)));
-                    nuc_end = Some(nuc_end.map_or(ef, |cur| cur.max(ef)));
+                    nuc_start = Some(nuc_start.map_or(sf, |c| c.min(sf)));
+                    nuc_end = Some(nuc_end.map_or(ef, |c| c.max(ef)));
                 }
             }
             let (nucleus_start_ms, nucleus_end_ms) = match (nuc_start, nuc_end) {

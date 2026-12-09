@@ -179,12 +179,10 @@ pub fn resolve_canonical_card_target(
             let clean_word = clean_anki_field_text(&card.word);
             if !clean_word.trim().is_empty()
                 && let Ok(word_utterance) = analyze_japanese_text(&clean_word)
+                && (explicit_word_kana.trim().is_empty()
+                    || readings_compatible(&word_utterance.canonical_kana, &explicit_word_kana))
             {
-                if explicit_word_kana.trim().is_empty()
-                    || readings_compatible(&word_utterance.canonical_kana, &explicit_word_kana)
-                {
-                    return Ok(Some(word_utterance));
-                }
+                return Ok(Some(word_utterance));
             }
             if !explicit_word_kana.trim().is_empty()
                 && let Ok(kana_utterance) = analyze_japanese_text(&explicit_word_kana)

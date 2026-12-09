@@ -159,13 +159,13 @@ pub fn decode_hl_viterbi(
         for curr_state in 0..2 {
             let mut best_cost = f32::INFINITY;
             let mut best_prev = 0_usize;
-            for prev_state in 0..2 {
+            for (prev_state, &prev_dp) in dp[k - 1].iter().enumerate() {
                 let trans = match (prev_state, curr_state) {
                     (0, 1) => rise_cost,
                     (1, 0) => VITERBI_DOWNSTEP_COST,
                     _ => 0.0,
                 };
-                let candidate = dp[k - 1][prev_state] + trans;
+                let candidate = prev_dp + trans;
                 if candidate < best_cost {
                     best_cost = candidate;
                     best_prev = prev_state;
@@ -515,118 +515,68 @@ fn diagnose_hl_downsteps(
 
     let (diagnosis, summary) = match (ref_drop, user_drop) {
         (Some(r), Some(u)) if u < r => {
-            let user_kana = morae[u].kana.clone();
-            let expected_kana = morae[r].kana.clone();
+            let (user_kana, expected_kana) = (morae[u].kana.clone(), morae[r].kana.clone());
             morae[u].note = Some("Dropped early".to_string());
             morae[r].note = Some("Expected drop here".to_string());
             let msg = format!(
-                "Pitch dropped early on '{}' (mora {}) — expected drop on '{}' (mora {}).",
-                user_kana,
+                "Pitch dropped early on '{user_kana}' (mora {}) — expected drop on '{expected_kana}' (mora {}).",
                 u + 1,
-                expected_kana,
                 r + 1
             );
-            (
-                AccentDropDiagnosis::DroppedEarly {
-                    user_mora_index: u,
-                    user_kana,
-                    expected_mora_index: Some(r),
-                    expected_kana: Some(expected_kana),
-                },
-                msg,
-            )
+            (AccentDropDiagnosis::DroppedEarly {
+                user_mora_index: u,
+                user_kana,
+                expected_mora_index: Some(r),
+                expected_kana: Some(expected_kana),
+            }, msg)
         }
         (Some(r), Some(u)) if u > r => {
-            let user_kana = morae[u].kana.clone();
-            let expected_kana = morae[r].kana.clone();
+            let (user_kana, expected_kana) = (morae[u].kana.clone(), morae[r].kana.clone());
             morae[r].note = Some("Expected drop here".to_string());
             morae[u].note = Some("Dropped late".to_string());
             let msg = format!(
-                "Pitch dropped late on '{}' (mora {}) — expected drop on '{}' (mora {}).",
-                user_kana,
+                "Pitch dropped late on '{user_kana}' (mora {}) — expected drop on '{expected_kana}' (mora {}).",
                 u + 1,
-                expected_kana,
                 r + 1
             );
-            (
-                AccentDropDiagnosis::DroppedLate {
-                    user_mora_index: u,
-                    user_kana,
-                    expected_mora_index: r,
-                    expected_kana,
-                },
-                msg,
-            )
+            (AccentDropDiagnosis::DroppedLate {
+                user_mora_index: u,
+                user_kana,
+                expected_mora_index: r,
+                expected_kana,
+            }, msg)
         }
         (Some(r), Some(_)) => {
             let expected_kana = morae[r].kana.clone();
             let mismatched_count = morae.iter().filter(|m| !m.transition_matched).count();
             if mismatched_count == 0 {
-                (
-                    AccentDropDiagnosis::MatchedDrop {
-                        mora_index: r,
-                        kana: expected_kana.clone(),
-                    },
-                    format!(
-                        "Pitch drop matched cleanly on '{}' (mora {}).",
-                        expected_kana,
-                        r + 1
-                    ),
-                )
+                let msg = format!("Pitch drop matched cleanly on '{expected_kana}' (mora {}).", r + 1);
+                (AccentDropDiagnosis::MatchedDrop { mora_index: r, kana: expected_kana }, msg)
             } else {
-                (
-                    AccentDropDiagnosis::TransitionMismatch { mismatched_count },
-                    format!(
-                        "Pitch dropped on '{}' (mora {}), with {mismatched_count} H/L mismatch(es).",
-                        expected_kana,
-                        r + 1
-                    ),
-                )
+                let msg = format!("Pitch dropped on '{expected_kana}' (mora {}), with {mismatched_count} H/L mismatch(es).", r + 1);
+                (AccentDropDiagnosis::TransitionMismatch { mismatched_count }, msg)
             }
         }
         (Some(r), None) => {
             let expected_kana = morae[r].kana.clone();
             morae[r].note = Some("Expected drop here".to_string());
-            (
-                AccentDropDiagnosis::MissedDrop {
-                    expected_mora_index: r,
-                    expected_kana: expected_kana.clone(),
-                },
-                format!(
-                    "Missed expected pitch drop on '{}' (mora {}).",
-                    expected_kana,
-                    r + 1
-                ),
-            )
+            let msg = format!("Missed expected pitch drop on '{expected_kana}' (mora {}).", r + 1);
+            (AccentDropDiagnosis::MissedDrop { expected_mora_index: r, expected_kana }, msg)
         }
         (None, Some(u)) => {
             let user_kana = morae[u].kana.clone();
             morae[u].note = Some("Unexpected drop".to_string());
-            (
-                AccentDropDiagnosis::UnexpectedDrop {
-                    user_mora_index: u,
-                    user_kana: user_kana.clone(),
-                },
-                format!(
-                    "Unexpected pitch drop on '{}' (mora {}) — expected flat pitch.",
-                    user_kana,
-                    u + 1
-                ),
-            )
+            let msg = format!("Unexpected pitch drop on '{user_kana}' (mora {}) — expected flat pitch.", u + 1);
+            (AccentDropDiagnosis::UnexpectedDrop { user_mora_index: u, user_kana }, msg)
         }
         (None, None) => {
             let mismatched_count = morae.iter().filter(|m| !m.transition_matched).count();
             if mismatched_count == 0 {
-                (
-                    AccentDropDiagnosis::MatchedUnaccented,
-                    "Pitch contour matched cleanly across all morae.".to_string(),
-                )
+                (AccentDropDiagnosis::MatchedUnaccented, "Pitch contour matched cleanly across all morae.".to_string())
             } else {
                 (
                     AccentDropDiagnosis::TransitionMismatch { mismatched_count },
-                    format!(
-                        "No accent drop mismatch, but {mismatched_count} mora H/L state(s) differed."
-                    ),
+                    format!("No accent drop mismatch, but {mismatched_count} mora H/L state(s) differed."),
                 )
             }
         }
@@ -800,34 +750,19 @@ mod tests {
     #[test]
     fn average_pitch_error_percent_computes_mean_or_none() {
         assert_eq!(average_pitch_error_percent(&[]), None);
-        let now = Utc::now();
-        let logs = vec![
-            PitchErrorLogEntry {
-                review_id: 1,
-                event_id: None,
-                device_id: None,
-                card_id: 10,
-                deck_name: "Core 2k".to_string(),
-                word: "橋".to_string(),
-                kana: "はし".to_string(),
-                pitch_error_percent: 12.0,
-                dtw_distance: 0.72,
-                reviewed_at: now,
-            },
-            PitchErrorLogEntry {
-                review_id: 2,
-                event_id: None,
-                device_id: None,
-                card_id: 10,
-                deck_name: "Core 2k".to_string(),
-                word: "橋".to_string(),
-                kana: "はし".to_string(),
-                pitch_error_percent: 18.0,
-                dtw_distance: 1.08,
-                reviewed_at: now,
-            },
-        ];
-        assert_eq!(average_pitch_error_percent(&logs), Some(15.0));
+        let mk = |review_id, pitch_error_percent, dtw_distance| PitchErrorLogEntry {
+            review_id,
+            event_id: None,
+            device_id: None,
+            card_id: 10,
+            deck_name: "Core 2k".to_string(),
+            word: "橋".to_string(),
+            kana: "はし".to_string(),
+            pitch_error_percent,
+            dtw_distance,
+            reviewed_at: Utc::now(),
+        };
+        assert_eq!(average_pitch_error_percent(&[mk(1, 12.0, 0.72), mk(2, 18.0, 1.08)]), Some(15.0));
     }
 
     fn mora_audio_fixture(
@@ -873,157 +808,104 @@ mod tests {
         (DecodedAudio { samples, sample_rate, channels: 1 }, spans)
     }
 
+    fn eval_canonical_audio(
+        segments: &[(&str, u64, f32)],
+        canonical: &CanonicalUtterance,
+        cfg: &PitchExtractionConfig,
+    ) -> Result<MoraPitchAnalysis> {
+        let (audio, spans) = mora_audio_fixture(16_000, segments, 0.5);
+        let f0 = crate::audio::dsp::extract_f0_contour(&audio, cfg)?;
+        let (st, _) = crate::audio::dsp::normalize_to_semitones(&f0)?;
+        let (z, _) = normalize_semitones_zscore(&st, cfg.min_zscore_std_semitones)?;
+        evaluate_canonical_pitch_alignment(&st, &z, 16_000, &spans, canonical, cfg)
+    }
+
+    fn eval_aligned_pair(
+        ref_seg: &[(&str, u64, f32)],
+        usr_seg: &[(&str, u64, f32)],
+        cfg: &PitchExtractionConfig,
+    ) -> Result<(PitchAnalysis, MoraPitchAnalysis)> {
+        let (ref_audio, ref_spans) = mora_audio_fixture(16_000, ref_seg, 0.5);
+        let (usr_audio, usr_spans) = mora_audio_fixture(16_000, usr_seg, 0.5);
+        let eval = score_pitch_with_mora_alignment(
+            &ref_audio,
+            &usr_audio,
+            cfg,
+            Some(&ref_spans),
+            Some(&usr_spans),
+        )?;
+        let mora = eval.mora_pitch.clone().expect("mora_pitch");
+        Ok((eval, mora))
+    }
+
     #[test]
     fn viterbi_hl_decodes_heiban_atamadaka_nakadaka_multi_phrase_and_monotone() -> Result<()> {
-        let heiban = decode_hl_viterbi(&[Some(-1.2), Some(0.9), Some(0.8), Some(0.7)], None);
+        use PitchLevel::{High as H, Low as L};
         assert_eq!(
-            heiban,
-            vec![
-                Some(PitchLevel::Low),
-                Some(PitchLevel::High),
-                Some(PitchLevel::High),
-                Some(PitchLevel::High),
-            ]
+            decode_hl_viterbi(&[Some(-1.2), Some(0.9), Some(0.8), Some(0.7)], None),
+            vec![Some(L), Some(H), Some(H), Some(H)]
         );
-
-        let atamadaka = decode_hl_viterbi(&[Some(1.3), Some(-0.7), Some(-0.8), Some(-0.9)], None);
         assert_eq!(
-            atamadaka,
-            vec![
-                Some(PitchLevel::High),
-                Some(PitchLevel::Low),
-                Some(PitchLevel::Low),
-                Some(PitchLevel::Low),
-            ]
+            decode_hl_viterbi(&[Some(1.3), Some(-0.7), Some(-0.8), Some(-0.9)], None),
+            vec![Some(H), Some(L), Some(L), Some(L)]
         );
-
-        let nakadaka = decode_hl_viterbi(&[Some(-1.0), Some(1.1), Some(-1.0)], None);
         assert_eq!(
-            nakadaka,
-            vec![
-                Some(PitchLevel::Low),
-                Some(PitchLevel::High),
-                Some(PitchLevel::Low),
-            ]
+            decode_hl_viterbi(&[Some(-1.0), Some(1.1), Some(-1.0)], None),
+            vec![Some(L), Some(H), Some(L)]
         );
-
         // Unvoiced mora skipped cleanly without breaking H->L downstep.
-        let with_unvoiced = decode_hl_viterbi(&[Some(-1.0), Some(1.1), None, Some(-1.0)], None);
         assert_eq!(
-            with_unvoiced,
-            vec![
-                Some(PitchLevel::Low),
-                Some(PitchLevel::High),
-                None,
-                Some(PitchLevel::Low),
-            ]
+            decode_hl_viterbi(&[Some(-1.0), Some(1.1), None, Some(-1.0)], None),
+            vec![Some(L), Some(H), None, Some(L)]
         );
-
         // Multi-phrase allows re-rise on phrase boundary (phrase 0: H-L, phrase 1: L-H-H).
-        let multi_phrase = decode_hl_viterbi(
-            &[Some(1.1), Some(-1.0), Some(-1.0), Some(1.0), Some(0.9)],
-            Some(&[0, 0, 1, 1, 1]),
-        );
         assert_eq!(
-            multi_phrase,
-            vec![
-                Some(PitchLevel::High),
-                Some(PitchLevel::Low),
-                Some(PitchLevel::Low),
-                Some(PitchLevel::High),
-                Some(PitchLevel::High),
-            ]
+            decode_hl_viterbi(
+                &[Some(1.1), Some(-1.0), Some(-1.0), Some(1.0), Some(0.9)],
+                Some(&[0, 0, 1, 1, 1]),
+            ),
+            vec![Some(H), Some(L), Some(L), Some(H), Some(H)]
         );
-
         // Monotone guard prevents spurious drops on flat contours.
         let monotone = decode_hl_viterbi(&[Some(0.1), Some(-0.1), Some(0.05), Some(-0.15)], None);
-        assert!(monotone.iter().all(|&p| p == Some(PitchLevel::Low)));
+        assert!(monotone.iter().all(|&p| p == Some(L)));
 
         // Canonical alignment against jpreprocess '橋' (L-H) vs swapped H-L audio.
         let hashi_canonical = g2p::analyze_japanese_text("橋")?;
         let cfg = PitchExtractionConfig::default();
-        let (good_audio, good_spans) =
-            mora_audio_fixture(16_000, &[("は", 200, 150.0), ("し", 200, 230.0)], 0.5);
-        let good_f0 = crate::audio::dsp::extract_f0_contour(&good_audio, &cfg)?;
-        let (good_st, _) = crate::audio::dsp::normalize_to_semitones(&good_f0)?;
-        let (good_z, _) = normalize_semitones_zscore(&good_st, cfg.min_zscore_std_semitones)?;
-        let good_eval = evaluate_canonical_pitch_alignment(
-            &good_st,
-            &good_z,
-            16_000,
-            &good_spans,
-            &hashi_canonical,
-            &cfg,
-        )?;
+        let good_eval =
+            eval_canonical_audio(&[("は", 200, 150.0), ("し", 200, 230.0)], &hashi_canonical, &cfg)?;
         assert!((good_eval.transition_accuracy_percent - 100.0).abs() < 1e-4);
         assert_eq!(good_eval.drop_diagnosis, AccentDropDiagnosis::MatchedUnaccented);
 
-        let (bad_audio, bad_spans) =
-            mora_audio_fixture(16_000, &[("は", 200, 230.0), ("し", 200, 150.0)], 0.5);
-        let bad_f0 = crate::audio::dsp::extract_f0_contour(&bad_audio, &cfg)?;
-        let (bad_st, _) = crate::audio::dsp::normalize_to_semitones(&bad_f0)?;
-        let (bad_z, _) = normalize_semitones_zscore(&bad_st, cfg.min_zscore_std_semitones)?;
-        let bad_eval = evaluate_canonical_pitch_alignment(
-            &bad_st,
-            &bad_z,
-            16_000,
-            &bad_spans,
-            &hashi_canonical,
-            &cfg,
-        )?;
+        let bad_eval =
+            eval_canonical_audio(&[("は", 200, 230.0), ("し", 200, 150.0)], &hashi_canonical, &cfg)?;
         assert!((bad_eval.transition_accuracy_percent - 0.0).abs() < 1e-4);
-        assert!(matches!(
-            bad_eval.drop_diagnosis,
-            AccentDropDiagnosis::UnexpectedDrop { .. }
-        ));
+        assert!(matches!(bad_eval.drop_diagnosis, AccentDropDiagnosis::UnexpectedDrop { .. }));
         Ok(())
     }
 
     #[test]
     fn mora_aligned_pitch_accepts_calm_vs_expressive_and_penalizes_swapped_accents() -> Result<()> {
         let cfg = PitchExtractionConfig::default();
-
-        let (ref_kokoro, ref_spans) = mora_audio_fixture(
-            16_000,
+        let (matched, mora_pitch) = eval_aligned_pair(
             &[("こ", 200, 175.0), ("こ", 200, 275.0), ("ろ", 200, 175.0)],
-            0.5,
-        );
-        let (calm_kokoro, calm_spans) = mora_audio_fixture(
-            16_000,
             &[("こ", 220, 130.0), ("こ", 220, 152.0), ("ろ", 220, 130.0)],
-            0.5,
-        );
-        let matched = score_pitch_with_mora_alignment(
-            &ref_kokoro,
-            &calm_kokoro,
             &cfg,
-            Some(&ref_spans),
-            Some(&calm_spans),
         )?;
         assert!(matched.accuracy_percent() >= 85.0);
-        let mora_pitch = matched.mora_pitch.expect("mora_pitch");
         assert!((mora_pitch.transition_accuracy_percent - 100.0).abs() < 1e-4);
         assert_eq!(
             mora_pitch.drop_diagnosis,
-            AccentDropDiagnosis::MatchedDrop {
-                mora_index: 2,
-                kana: "ろ".to_string(),
-            }
+            AccentDropDiagnosis::MatchedDrop { mora_index: 2, kana: "ろ".to_string() }
         );
 
-        let (hashi_hl, hl_spans) =
-            mora_audio_fixture(16_000, &[("は", 220, 230.0), ("し", 220, 150.0)], 0.5);
-        let (hashi_lh, lh_spans) =
-            mora_audio_fixture(16_000, &[("は", 220, 150.0), ("し", 220, 230.0)], 0.5);
-        let swapped = score_pitch_with_mora_alignment(
-            &hashi_hl,
-            &hashi_lh,
+        let (swapped, swapped_mora) = eval_aligned_pair(
+            &[("は", 220, 230.0), ("し", 220, 150.0)],
+            &[("は", 220, 150.0), ("し", 220, 230.0)],
             &cfg,
-            Some(&hl_spans),
-            Some(&lh_spans),
         )?;
         assert!(swapped.pitch_error_percent >= 65.0);
-        let swapped_mora = swapped.mora_pitch.expect("swapped mora_pitch");
         assert!((swapped_mora.transition_accuracy_percent - 0.0).abs() < 1e-4);
         Ok(())
     }
@@ -1032,27 +914,12 @@ mod tests {
     fn mora_aligned_pitch_diagnoses_early_late_missed_unexpected_drops_and_unvoiced_sokuon()
     -> Result<()> {
         let cfg = PitchExtractionConfig::default();
+        let lhhl = &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 230.0), ("み", 180, 160.0)];
+        let early = &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 160.0), ("み", 180, 160.0)];
+        let level = &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 230.0), ("み", 180, 230.0)];
 
-        let (ref_lhhl, ref_spans) = mora_audio_fixture(
-            16_000,
-            &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 230.0), ("み", 180, 160.0)],
-            0.5,
-        );
-        let (user_early, early_spans) = mora_audio_fixture(
-            16_000,
-            &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 160.0), ("み", 180, 160.0)],
-            0.5,
-        );
-        let early_eval = score_pitch_with_mora_alignment(
-            &ref_lhhl,
-            &user_early,
-            &cfg,
-            Some(&ref_spans),
-            Some(&early_spans),
-        )?;
-        let early_mora = early_eval.mora_pitch.expect("early");
         assert_eq!(
-            early_mora.drop_diagnosis,
+            eval_aligned_pair(lhhl, early, &cfg)?.1.drop_diagnosis,
             AccentDropDiagnosis::DroppedEarly {
                 user_mora_index: 2,
                 user_kana: "う".to_string(),
@@ -1060,16 +927,8 @@ mod tests {
                 expected_kana: Some("み".to_string()),
             }
         );
-
-        let late_eval = score_pitch_with_mora_alignment(
-            &user_early,
-            &ref_lhhl,
-            &cfg,
-            Some(&early_spans),
-            Some(&ref_spans),
-        )?;
         assert_eq!(
-            late_eval.mora_pitch.expect("late").drop_diagnosis,
+            eval_aligned_pair(early, lhhl, &cfg)?.1.drop_diagnosis,
             AccentDropDiagnosis::DroppedLate {
                 user_mora_index: 3,
                 user_kana: "み".to_string(),
@@ -1077,60 +936,26 @@ mod tests {
                 expected_kana: "う".to_string(),
             }
         );
-
-        let (level_lhhh, level_spans) = mora_audio_fixture(
-            16_000,
-            &[("み", 180, 160.0), ("ず", 180, 230.0), ("う", 180, 230.0), ("み", 180, 230.0)],
-            0.5,
-        );
-        let missed_eval = score_pitch_with_mora_alignment(
-            &ref_lhhl,
-            &level_lhhh,
-            &cfg,
-            Some(&ref_spans),
-            Some(&level_spans),
-        )?;
         assert_eq!(
-            missed_eval.mora_pitch.expect("missed").drop_diagnosis,
+            eval_aligned_pair(lhhl, level, &cfg)?.1.drop_diagnosis,
             AccentDropDiagnosis::MissedDrop {
                 expected_mora_index: 3,
                 expected_kana: "み".to_string(),
             }
         );
-
-        let unexpected_eval = score_pitch_with_mora_alignment(
-            &level_lhhh,
-            &ref_lhhl,
-            &cfg,
-            Some(&level_spans),
-            Some(&ref_spans),
-        )?;
         assert_eq!(
-            unexpected_eval.mora_pitch.expect("unexpected").drop_diagnosis,
+            eval_aligned_pair(level, lhhl, &cfg)?.1.drop_diagnosis,
             AccentDropDiagnosis::UnexpectedDrop {
                 user_mora_index: 3,
                 user_kana: "み".to_string(),
             }
         );
 
-        let (ref_gakkou, gakkou_ref_spans) = mora_audio_fixture(
-            16_000,
+        let (_, gakkou_mora) = eval_aligned_pair(
             &[("が", 180, 155.0), ("っ", 140, 0.0), ("こ", 180, 235.0), ("う", 180, 235.0)],
-            0.5,
-        );
-        let (user_gakkou, gakkou_user_spans) = mora_audio_fixture(
-            16_000,
             &[("が", 190, 130.0), ("っ", 150, 0.0), ("こ", 190, 165.0), ("う", 190, 165.0)],
-            0.5,
-        );
-        let gakkou_eval = score_pitch_with_mora_alignment(
-            &ref_gakkou,
-            &user_gakkou,
             &cfg,
-            Some(&gakkou_ref_spans),
-            Some(&gakkou_user_spans),
         )?;
-        let gakkou_mora = gakkou_eval.mora_pitch.expect("gakkou");
         assert_eq!(gakkou_mora.morae[1].user_transition, PitchTransition::Unvoiced);
         assert_eq!(gakkou_mora.morae[2].user_transition, PitchTransition::Start);
         assert!((gakkou_mora.transition_accuracy_percent - 100.0).abs() < 1e-4);
@@ -1151,20 +976,15 @@ mod tests {
             end_frame: idx * 5 + 4,
             total_frames: 20,
         };
+        let fill = |buf: &mut [Option<f32>], s: usize, e: usize, v: f32| {
+            buf[s..e].fill(Some(v));
+        };
         let kokoro_spans = vec![make_span("こ", 0), make_span("こ", 1), make_span("ろ", 2)];
-        let mut ref_st = vec![None; 36];
-        let mut user_st = vec![None; 36];
-        for k in 0..8 {
-            ref_st[k] = Some(-2.0);
-            user_st[k] = Some(-2.0);
-        }
-        for k in 8..18 {
-            ref_st[k] = Some(2.5);
-            user_st[k] = Some(2.5);
-        }
-        for k in 18..30 {
-            ref_st[k] = Some(-2.0);
-            user_st[k] = Some(-2.0);
+        let (mut ref_st, mut user_st) = (vec![None; 36], vec![None; 36]);
+        for buf in [&mut ref_st, &mut user_st] {
+            fill(buf, 0, 8, -2.0);
+            fill(buf, 8, 18, 2.5);
+            fill(buf, 18, 30, -2.0);
         }
         user_st[0] = Some(14.0);
         user_st[1] = Some(14.2);
@@ -1172,72 +992,38 @@ mod tests {
         let (ref_z, _) = normalize_semitones_zscore(&ref_st, cfg.min_zscore_std_semitones)?;
         let (user_z, _) = normalize_semitones_zscore(&user_st, cfg.min_zscore_std_semitones)?;
         let glitch_eval = evaluate_mora_aligned_pitch(
-            &ref_st,
-            &ref_z,
-            16_000,
-            &kokoro_spans,
-            &user_st,
-            &user_z,
-            16_000,
-            &kokoro_spans,
-            &cfg,
+            &ref_st, &ref_z, 16_000, &kokoro_spans, &user_st, &user_z, 16_000, &kokoro_spans, &cfg,
         )?;
         assert_eq!(
             glitch_eval.drop_diagnosis,
-            AccentDropDiagnosis::MatchedDrop {
-                mora_index: 2,
-                kana: "ろ".to_string(),
-            }
+            AccentDropDiagnosis::MatchedDrop { mora_index: 2, kana: "ろ".to_string() }
         );
         assert!((glitch_eval.transition_accuracy_percent - 100.0).abs() < 1e-4);
 
-        let sentence_kana = ["い", "ほ", "ん", "で", "し", "た", "ね"];
-        let spans: Vec<MoraTimeSpan> = sentence_kana
+        let spans: Vec<MoraTimeSpan> = ["い", "ほ", "ん", "で", "し", "た", "ね"]
             .iter()
             .enumerate()
             .map(|(idx, &k)| make_span(k, idx))
             .collect();
-        let mut ref_sent = vec![None; 72];
-        let mut user_sent = vec![None; 72];
-        let fill = |buf: &mut [Option<f32>], s: usize, e: usize, v: f32| {
-            for slot in &mut buf[s..e] {
-                *slot = Some(v);
-            }
-        };
-        fill(&mut ref_sent, 0, 8, -2.0);
-        fill(&mut user_sent, 0, 8, -2.0);
-        fill(&mut ref_sent, 18, 28, 2.5);
-        fill(&mut user_sent, 18, 28, 2.5);
-        fill(&mut ref_sent, 28, 38, -1.5);
-        fill(&mut user_sent, 28, 38, -1.5);
+        let (mut ref_sent, mut user_sent) = (vec![None; 72], vec![None; 72]);
+        for &(s, e, v) in &[(0, 8, -2.0), (18, 28, 2.5), (28, 38, -1.5), (58, 68, -1.5)] {
+            fill(&mut ref_sent, s, e, v);
+            fill(&mut user_sent, s, e, v);
+        }
         fill(&mut ref_sent, 48, 58, -1.5);
-        fill(&mut ref_sent, 58, 68, -1.5);
-        fill(&mut user_sent, 58, 68, -1.5);
 
         let (ref_sz, _) = normalize_semitones_zscore(&ref_sent, cfg.min_zscore_std_semitones)?;
         let (user_sz, _) = normalize_semitones_zscore(&user_sent, cfg.min_zscore_std_semitones)?;
         let sent_eval = evaluate_mora_aligned_pitch(
-            &ref_sent,
-            &ref_sz,
-            16_000,
-            &spans,
-            &user_sent,
-            &user_sz,
-            16_000,
-            &spans,
-            &cfg,
+            &ref_sent, &ref_sz, 16_000, &spans, &user_sent, &user_sz, 16_000, &spans, &cfg,
         )?;
         assert_eq!(sent_eval.morae[1].user_transition, PitchTransition::Unvoiced);
         assert_eq!(sent_eval.morae[2].user_transition, PitchTransition::Start);
-        assert!(sent_eval.morae[5].transition_matched);
-        assert!(sent_eval.morae[6].transition_matched);
+        assert!(sent_eval.morae[5].transition_matched && sent_eval.morae[6].transition_matched);
         assert!((sent_eval.transition_accuracy_percent - 100.0).abs() < 1e-4);
         assert_eq!(
             sent_eval.drop_diagnosis,
-            AccentDropDiagnosis::MatchedDrop {
-                mora_index: 3,
-                kana: "で".to_string(),
-            }
+            AccentDropDiagnosis::MatchedDrop { mora_index: 3, kana: "で".to_string() }
         );
         Ok(())
     }

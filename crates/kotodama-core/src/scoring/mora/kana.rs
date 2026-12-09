@@ -248,8 +248,8 @@ pub(crate) fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
             if let Some(&(k, _)) = KANA_PHONEME_TABLE.iter().find(|&&(_, p)| p == [na, nb]) {
                 return Some(k);
             }
-            (nb == "i")
-                .then(|| match na {
+            if nb == "i" {
+                match na {
                     "ky" => Some("き"),
                     "gy" => Some("ぎ"),
                     "ny" => Some("に"),
@@ -260,8 +260,10 @@ pub(crate) fn phonemes_to_kana(phonemes: &[&str]) -> Option<&'static str> {
                     "ry" => Some("り"),
                     "fy" => Some("ふぃ"),
                     _ => None,
-                })
-                .flatten()
+                }
+            } else {
+                None
+            }
         }
         _ => None,
     }

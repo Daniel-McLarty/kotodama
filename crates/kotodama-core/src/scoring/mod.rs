@@ -10,3 +10,5 @@ pub mod model_manager;
 pub mod mora;
 /// Pitch accent error scoring and combined practice score aggregation.
 pub mod pitch;
+/// Canonical G2P and pitch-accent verification gate for Anki reference audio clips.
+pub mod verifier;
