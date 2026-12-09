@@ -160,6 +160,45 @@ impl<B: PhonemeCtcBackend> PhonemeCtcMoraScorer<B> {
             EDGE_SILENCE_PAD_MS as f32,
         )))
     }
+
+    fn score_canonical_with_iu_equivalence(
+        &self,
+        request: &MoraScoreRequest,
+        logits: &CtcLogitsMatrix,
+        audio_duration_ms: f32,
+        token_index: &HashMap<&str, usize>,
+    ) -> Result<MoraEvaluation> {
+        let (units, mora_plans) = build_request_phoneme_plan(request, token_index)?;
+        let mut eval_canon = score_ctc_logits_with_plan(
+            logits,
+            token_index,
+            &units,
+            &mora_plans,
+            self.name(),
+            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
+            Some(&request.user_audio),
+        )?;
+
+        if let Some((yuu_units, yuu_plans)) = build_spoken_iu_to_yuu_plan(request, token_index)
+            && let Ok(mut eval_yuu) = score_ctc_logits_with_plan(
+                logits,
+                token_index,
+                &yuu_units,
+                &yuu_plans,
+                self.name(),
+                Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
+                Some(&request.user_audio),
+            )
+            && eval_yuu.mora_accuracy_percent > eval_canon.mora_accuracy_percent
+        {
+            eval_yuu
+                .accepted_allophone_notes
+                .push("Spoken 'いう' realized as 'ゆう' [y u u]".to_string());
+            eval_canon = eval_yuu;
+        }
+
+        Ok(eval_canon)
+    }
 }
 
 impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
@@ -171,17 +210,7 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&request.user_audio)?;
         validate_ctc_matrix(&logits)?;
         let token_index = build_token_index(&logits.vocab);
-        let (units, mora_plans) = build_request_phoneme_plan(request, &token_index)?;
-
-        score_ctc_logits_with_plan(
-            &logits,
-            &token_index,
-            &units,
-            &mora_plans,
-            self.name(),
-            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
-            Some(&request.user_audio),
-        )
+        self.score_canonical_with_iu_equivalence(request, &logits, audio_duration_ms, &token_index)
     }
 
     fn align_morae(
@@ -276,16 +305,11 @@ impl<B: PhonemeCtcBackend> MoraScorer for PhonemeCtcMoraScorer<B> {
         let (logits, audio_duration_ms) = self.infer_padded_ctc_logits(&canonical_request.user_audio)?;
         validate_ctc_matrix(&logits)?;
         let token_index = build_token_index(&logits.vocab);
-        let (units, mora_plans) = build_request_phoneme_plan(canonical_request, &token_index)?;
-
-        let eval_canon = score_ctc_logits_with_plan(
+        let eval_canon = self.score_canonical_with_iu_equivalence(
+            canonical_request,
             &logits,
+            audio_duration_ms,
             &token_index,
-            &units,
-            &mora_plans,
-            self.name(),
-            Some((audio_duration_ms, EDGE_SILENCE_PAD_MS as f32)),
-            Some(&canonical_request.user_audio),
         )?;
 
         let Some(ref_units) = reference_units.filter(|u| !u.is_empty()) else {
@@ -429,9 +453,17 @@ pub fn phoneme_overlap_percent(expected: &[String], recognized: &[String]) -> f3
         return 0.0;
     }
 
+    let mut best = lcs_overlap_percent(&exp, &rec);
+    if let Some(exp_yuu) = replace_iu_with_yuu(&exp) {
+        best = best.max(lcs_overlap_percent(&exp_yuu, &rec));
+    }
+    best
+}
+
+fn lcs_overlap_percent(exp: &[String], rec: &[String]) -> f32 {
     let mut prev = vec![0_usize; rec.len() + 1];
     let mut curr = vec![0_usize; rec.len() + 1];
-    for e_tok in &exp {
+    for e_tok in exp {
         curr[0] = 0;
         for (j, r_tok) in rec.iter().enumerate() {
             curr[j + 1] = if e_tok == r_tok {
@@ -445,6 +477,25 @@ pub fn phoneme_overlap_percent(expected: &[String], recognized: &[String]) -> f3
 
     let lcs = prev[rec.len()];
     ((2.0 * lcs as f32) / (exp.len() + rec.len()) as f32 * 100.0).clamp(0.0, 100.0)
+}
+
+fn replace_iu_with_yuu(phonemes: &[String]) -> Option<Vec<String>> {
+    let mut replaced = Vec::with_capacity(phonemes.len() + 2);
+    let mut changed = false;
+    let mut idx = 0;
+    while idx < phonemes.len() {
+        if idx + 1 < phonemes.len() && phonemes[idx] == "i" && phonemes[idx + 1] == "u" {
+            replaced.push("y".to_string());
+            replaced.push("u".to_string());
+            replaced.push("u".to_string());
+            changed = true;
+            idx += 2;
+        } else {
+            replaced.push(phonemes[idx].clone());
+            idx += 1;
+        }
+    }
+    changed.then_some(replaced)
 }
 
 /// Groups a decoded OpenJTalk CTC phoneme stream into ordered [`DerivedMoraUnit`] entries.
@@ -729,6 +780,47 @@ fn build_derived_phoneme_plan(
         )?);
     }
     Ok((units, plans))
+}
+
+fn build_spoken_iu_to_yuu_plan(
+    request: &MoraScoreRequest,
+    token_index: &HashMap<&str, usize>,
+) -> Option<(Vec<TargetPhonemeUnit>, Vec<MoraPlan>)> {
+    if request.target_mora_units.as_deref().is_some_and(|u| !u.is_empty()) {
+        return None;
+    }
+
+    let morae: Vec<String> = if let Some(canonical) = request
+        .canonical_utterance
+        .as_ref()
+        .filter(|c| !c.morae.is_empty())
+    {
+        canonical.morae.iter().map(|m| m.kana.clone()).collect()
+    } else {
+        segment_kana_into_morae(&request.target_kana_sequence)
+    };
+
+    let mut rewritten = Vec::with_capacity(morae.len());
+    let mut changed = false;
+    let mut idx = 0;
+    while idx < morae.len() {
+        let cur = normalize_to_hiragana(&morae[idx]);
+        let next = morae.get(idx + 1).map(|m| normalize_to_hiragana(m));
+        if cur == "い" && next.as_deref() == Some("う") {
+            rewritten.push("ゆ".to_string());
+            rewritten.push("う".to_string());
+            changed = true;
+            idx += 2;
+        } else {
+            rewritten.push(morae[idx].clone());
+            idx += 1;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    build_target_phoneme_plan(&rewritten, token_index, request.is_sentence).ok()
 }
 
 fn canonical_base_symbol(sym: &str) -> String {
@@ -1110,6 +1202,44 @@ mod tests {
         let kutsu_scorer = mock_scorer(synthesize_ctc_logits(&[("k", 2), ("u", 3), ("ts", 2), ("u", 3)]));
         let kutsu_eval = kutsu_scorer.score_morae_dual_target(&req, Some(&ref_units_nan))?;
         assert!(kutsu_eval.mora_accuracy_percent <= 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ctc_scorer_accepts_spoken_iu_as_yuu_allophone() -> Result<()> {
+        let canonical = g2p::analyze_japanese_text("言う")?;
+        let audio = DecodedAudio {
+            samples: vec![0.0; 8_000],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let req = MoraScoreRequest {
+            target_kana_sequence: canonical.canonical_kana.clone(),
+            is_sentence: false,
+            target_mora_units: None,
+            canonical_utterance: Some(canonical.clone()),
+            user_audio: audio,
+        };
+
+        let yuu_scorer = mock_scorer(synthesize_ctc_logits(&[("y", 2), ("u", 8)]));
+        let eval = yuu_scorer.score_morae(&req)?;
+        assert!(
+            (eval.mora_accuracy_percent - 100.0).abs() < 1e-4,
+            "expected spoken 'yuu' to score 100% for '言う', got {:.1}%",
+            eval.mora_accuracy_percent
+        );
+        assert!(
+            eval.accepted_allophone_notes
+                .iter()
+                .any(|n| n.contains("いう") && n.contains("ゆう"))
+        );
+
+        let expected = canonical_phoneme_sequence(&canonical);
+        let recognized = vec!["y".to_string(), "u".to_string(), "u".to_string()];
+        assert!(
+            (phoneme_overlap_percent(&expected, &recognized) - 100.0).abs() < 1e-4,
+            "expected phoneme_overlap_percent to treat 'i u' and 'y u u' as 100% equivalent"
+        );
         Ok(())
     }
 }

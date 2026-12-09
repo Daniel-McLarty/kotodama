@@ -307,9 +307,7 @@ pub fn filter_auto_excludable_issues(
             {
                 let observed_voiced_morae =
                     observed_pattern.chars().filter(|&c| c == 'H' || c == 'L').count();
-                if canonical_voiced_morae < 3
-                    || (observed_voiced_morae > 0 && observed_voiced_morae < 3)
-                {
+                if canonical_voiced_morae < 3 || observed_voiced_morae < 3 {
                     return false;
                 }
             }
@@ -840,6 +838,24 @@ mod tests {
             "2-mora word should not auto-exclude for pitch mismatch: {soko_failures:?}"
         );
         assert_eq!(soko_report.canonical_pitch_mismatches, 0);
+
+        // 3. Multi-mora word ("世界": 3 canonical voiced morae) with 0 detected voiced morae ('···').
+        let sekai_wav = dir.join("sekai.wav");
+        write_wav(&sekai_wav, &synth_contour_audio(&[0.0, 0.0, 0.0], 300));
+        let sekai_card = test_card(83, "世界", "せかい", "sekai.wav");
+        let sekai_scorer = PhonemeCtcMoraScorer::new(CountingBackend {
+            matrix: make_logits(&[("s", 3), ("e", 4), ("k", 3), ("a", 4), ("i", 4)]),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut sekai_cards = vec![sekai_card];
+        let mut sekai_report = DeckAudioReport::default();
+        let sekai_failures =
+            verify_deck_reference_audio(&mut sekai_cards, &dir, &sekai_scorer, None, &mut sekai_report);
+        assert!(
+            sekai_failures.is_empty(),
+            "0 detected voiced morae should not auto-exclude for pitch mismatch: {sekai_failures:?}"
+        );
+        assert_eq!(sekai_report.canonical_pitch_mismatches, 0);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

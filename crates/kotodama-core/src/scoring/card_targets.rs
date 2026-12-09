@@ -43,9 +43,9 @@ pub fn resolve_canonical_card_target(
             if let Some(sentence) = card
                 .sentence
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Ok(sentence_utterance) = analyze_japanese_text(sentence)
+                .map(clean_anki_field_text)
+                .filter(|s| !s.trim().is_empty())
+                && let Ok(sentence_utterance) = analyze_japanese_text(&sentence)
             {
                 return Ok(Some(sentence_utterance));
             }
@@ -94,18 +94,26 @@ pub fn resolve_canonical_card_target_candidates(
         if let Some(sentence_text) = raw_sentence {
             let without_parens = strip_parenthetical_annotations(&sentence_text);
             let turns = split_dialogue_turns(&without_parens);
-            if turns.len() > 1 {
-                for turn in turns {
-                    if let Ok(turn_utt) = analyze_japanese_text(&turn)
-                        && !turn_utt.morae.is_empty()
-                    {
-                        let key = turn_utt.canonical_target_key();
-                        if !seen_keys.contains(&key) {
-                            seen_keys.push(key);
-                            candidates.push(turn_utt);
-                        }
+            for turn in turns {
+                if let Ok(turn_utt) = analyze_japanese_text(&turn)
+                    && !turn_utt.morae.is_empty()
+                {
+                    let key = turn_utt.canonical_target_key();
+                    if !seen_keys.contains(&key) {
+                        seen_keys.push(key);
+                        candidates.push(turn_utt);
                     }
                 }
+            }
+        }
+
+        if let Ok(Some(word_utt)) = resolve_canonical_card_target(card, PracticeTargetClip::Word)
+            && !word_utt.morae.is_empty()
+        {
+            let key = word_utt.canonical_target_key();
+            if !seen_keys.contains(&key) {
+                seen_keys.push(key);
+                candidates.push(word_utt);
             }
         }
     }
@@ -268,5 +276,35 @@ mod tests {
             resolve_card_mora_target(&no_sentence, PracticeTargetClip::Sentence),
             MoraTargetResolution::DeriveFromReferenceAudio { .. }
         ));
+    }
+
+    #[test]
+    fn resolve_canonical_card_target_candidates_strips_html_dialogue_and_includes_word_fallback()
+    -> Result<()> {
+        let card = sample_card(
+            "はい",
+            "はい",
+            Some("<div>A: 日本人ですか。</div><br>B: はい、そうです。&nbsp;"),
+        );
+        let candidates =
+            resolve_canonical_card_target_candidates(&card, PracticeTargetClip::Sentence)?;
+        let kanas: Vec<&str> = candidates.iter().map(|c| c.canonical_kana.as_str()).collect();
+        assert!(
+            kanas.iter().any(|k| *k == "はい"),
+            "expected base word reading 'はい' in sentence candidates: {kanas:?}"
+        );
+        assert!(
+            kanas.iter().any(|k| k.contains("じんですか")),
+            "expected first dialogue turn in candidates: {kanas:?}"
+        );
+        assert!(
+            kanas.iter().any(|k| k.contains("はいそおです")),
+            "expected second dialogue turn in candidates: {kanas:?}"
+        );
+        assert!(
+            !kanas.iter().any(|k| k.contains("えい") || k.contains("びい")),
+            "speaker prefixes should not remain in candidates: {kanas:?}"
+        );
+        Ok(())
     }
 }
