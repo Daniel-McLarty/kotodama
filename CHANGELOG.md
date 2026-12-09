@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-08
+
+### Added
+- **Pure-Rust Canonical Japanese G2P & Dictionary Pitch (`crates/kotodama-core/src/scoring/g2p.rs`, `models/scoring.rs`)**:
+  - Integrated `jpreprocess` (`naist-jdic` feature) to convert kanji, kana, particles (`は` → `わ`, `へ` → `え`, `を` → `お`), conjugations, and full sentences directly into canonical hiragana morae, OpenJTalk phonemes, devoicing flags, accent phrase boundaries, and per-mora canonical `H`/`L` pitch patterns (`CanonicalUtterance`, `CanonicalMora`, `PitchLevel`).
+- **Canonical Reference Audio Self-Verification & SHA-256 SQLite Cache (`crates/kotodama-core/src/scoring/verifier.rs`, `storage/db/migrations.rs`, `storage/db/mod.rs`)**:
+  - Added `verify_reference_audio_clip` and `verify_deck_reference_audio` to grade Anki word and sentence reference audio against canonical `jpreprocess` mora and Viterbi `H`/`L` pitch targets during deck import and incremental sync (`AudioQualityIssue::CanonicalMoraMismatch` and `AudioQualityIssue::CanonicalPitchMismatch`).
+  - Upgraded SQLite schema to version `4` with `reference_audio_verifications` (keyed by `(audio_sha256, canonical_target_key)`) and `excluded_cards.exclusion_reason`, enabling instant cached re-syncs for unchanged audio while automatically re-verifying changed files and respecting manual user restores (`deleted = 1`).
+  - Exposed failure reasons and canonical mismatch counts across Desktop Setup and Settings exclusion lists (`render_excluded_entries_list`) and refreshed active exclusions after import/sync (`handlers/setup.rs`).
+
+### Changed
+- **Principled CTC LLR-GOP, Duration Ratios & Modular Scorer (`crates/kotodama-core/src/scoring/mora/{mod.rs, kana.rs, ctc.rs}`)**:
+  - Split monolithic `scoring/mora.rs` (`3,471` lines) into focused submodules (`mod.rs`, `kana.rs`, `ctc.rs`) and reduced total `scoring/` size from `6,241` to `6,209` lines (even after adding `g2p.rs` and `verifier.rs`).
+  - Replaced frame-level thresholding with full CTC forward-algorithm log-likelihood ratio Goodness-of-Pronunciation (`LLR-GOP`) including explicit devoiced-vowel CV paths and utterance explanation normalization.
+  - Added self-normalized duration and closure-RMS ratios to accurately separate long vowels and geminate `っ` from short vowels across speaking speeds.
+- **2-State (`H`/`L`) Viterbi Pitch-Accent Decoding (`crates/kotodama-core/src/scoring/pitch.rs`, `crates/kotodama-desktop/src/ui/practice.rs`)**:
+  - Replaced local adjacent transition rules with a 2-state (`H`/`L`) Viterbi decoder over voiced per-mora median pitch (`decode_hl_viterbi` with monotone contrast guard and phrase-boundary re-rise handling), anchored against canonical `jpreprocess` patterns (`evaluate_canonical_pitch_alignment`, `score_pitch_with_canonical_mora_alignment`).
+  - Updated Practice mora pitch feedback chips to display compact canonical and observed `H`/`L` states.
+
+### Removed
+- **Superseded Heuristic Mora & Pitch Rules (`crates/kotodama-core/src/scoring/`)**:
+  - Removed ad-hoc `reference_mora_phonemes` matching, `analyze_reference_morae`, greedy frame-probability rules, and manual adjacent-delta pitch classification.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added

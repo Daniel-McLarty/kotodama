@@ -20,6 +20,7 @@
   - Sentence Audio (`[sound:...]`)
 - Include a live preview of a sample card and a "Play Test Audio" button. Persist deck mappings in local config.
 - **Non-Destructive Card Exclusion:** Allow users to exclude individual cards or auto-exclude all cards with flagged audio quality issues per deck (persisted locally and restorable anytime in Setup or Settings) without modifying the underlying Anki deck.
+- **Canonical Reference Audio Verification:** During deck import and sync, run the canonical G2P (`jpreprocess`) + mora/pitch scorer on each card's reference audio. Automatically flag and non-destructively exclude cards whose reference audio fails canonical mora or pitch verification (caching results by `audio_sha256` so unchanged clips are not re-evaluated).
 
 ### B. Practice Modes & Ergonomics
 1. **Mora Purity Testing:** Isolates individual kana/mora clarity (e.g., distinguishing つ, す, ず).

@@ -1,4 +1,4 @@
-# Kotodama (`v1.2.0`)
+# Kotodama (`v1.3.0`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 
@@ -8,13 +8,14 @@
   - Reads local `collection.anki2` databases safely via isolated temporary copies (never locking Anki) or connects over **AnkiConnect** (`http://127.0.0.1:8765`), persisting the `collection.media` path across restarts.
   - Filters strictly for graduated/learned cards (`queue = 2`) so you only practice words and sentences you already know.
   - Interactive **Field Mapper** for Target Word / Expression, Kana Reading, optional Example Sentence, optional Sentence Kana / Furigana, Word Audio, and optional Sentence Audio, with live card preview and test playback.
-  - **Garbage-In, Garbage-Out (GIGO) Audio Validator** that flags missing files, ultra-short clips (`< 200ms`), and clipped audio, with per-card and one-click bulk non-destructive exclusions.
-- **Mora Purity Testing (Local ONNX Phoneme CTC-GOP)**
-  - Evaluates individual kana/mora clarity (such as distinguishing つ, す, and ず) using a local ONNX Japanese phoneme CTC model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0, ~63 MB) with Viterbi forced alignment, per-mora Goodness-of-Pronunciation (GOP) posteriors, and Japanese allophone/devoicing rules (`[g]`/`[ŋ]` for が-row, devoiced い/う in voiceless contexts and です/ます, assimilated ん, and じ/ぢ + ず/づ equivalence).
-  - Supports both isolated words and full-sentence kana extraction when practicing **Sentence Audio**.
-- **Word & Sentence Shape-Aware Pitch Contour DTW**
+  - **Garbage-In, Garbage-Out (GIGO) & Canonical Audio Verifier** that flags missing files, ultra-short clips (`< 200ms`), and clipped audio, and verifies reference clips against canonical `jpreprocess` readings and `H`/`L` pitch-accent patterns during import/sync (caching results by SHA-256 in SQLite and automatically auto-excluding mismatched cards with visible failure reasons you can override anytime).
+- **Mora Purity Testing (Pure-Rust `jpreprocess` G2P + Local ONNX Phoneme CTC LLR-GOP)**
+  - Uses `jpreprocess` + NAIST-JDIC dictionary analysis to convert raw kanji, kana, particles, and full sentences into canonical morae, OpenJTalk phonemes, and dictionary `H`/`L` pitch targets automatically—even when an Anki card has no sentence furigana field.
+  - Evaluates individual kana/mora clarity (such as distinguishing つ/す/ず and speed-invariant duration/closure ratios for long vowels and geminate `っ`) using a local ONNX Japanese phoneme CTC model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0, ~63 MB) with Viterbi forced alignment, full CTC forward-algorithm log-likelihood ratio GOP (`LLR-GOP`), and Japanese allophone/devoicing rules (`[g]`/`[ŋ]` for が-row, devoiced い/う in voiceless contexts and です/ます, assimilated ん, and じ/ぢ + ず/づ equivalence).
+  - Supports both isolated words and full sentences when practicing **Sentence Audio**.
+- **Word & Sentence Shape-Aware Pitch & 2-State (`H`/`L`) Viterbi Decoding**
   - Extracts fundamental frequency ($F_0$), normalizes speaker range with z-score semitone normalization (floored to prevent monotone noise amplification), and compares contours against native audio using a Sakoe-Chiba banded, slope-weighted Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
-  - When the local Japanese phoneme model is available, projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve to grade per-mora pitch transitions (`↗` / `→` / `↘`) and pinpoint exactly which mora dropped early or late.
+  - Projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve and runs a 2-state (`H`/`L`) Viterbi pass (skipping devoiced/unvoiced morae) against canonical `jpreprocess` accent patterns to show per-mora `H`/`L` states and pinpoint early or late pitch drops.
 - **Combined Shadowing & Ergonomics**
   - Plays the reference clip with a `3 · 2 · 1` countdown, records your take with optional Voice Activity Detection (VAD) auto-stop after trailing silence, and includes pitch-preserving `0.75x` / `1.0x` playback and **Blind / Audio-Only Mode**.
 - **Independent FSRS Scheduling & Adaptive UI**

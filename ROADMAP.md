@@ -96,7 +96,41 @@ Execute one phase at a time. Commit and push logically after each meaningful uni
   - [x] Add a "Local WiFi Sync" section in Desktop Settings (enable/disable toggle, QR code pairing modal, paired devices list, revoke button) plus end-to-end two-device sync integration tests.
   - [x] Acknowledge in the CHANGELOG for this version what mattias did in his two commits which made some bug fixes that were then upstreamed.
 
-- [ ] **Phase 15: Android Companion App & Multi-Device Release (`v2.0.0`)**
+- [x] **Phase 15: Canonical Dictionary G2P, Principled Scoring & Reference Audio Verification (`v1.3.0`)**
+  - **Pure-Rust Japanese G2P & Dictionary Pitch (`jpreprocess` in `kotodama-core`):**
+    - [x] Integrate `jpreprocess` (with bundled/first-run cached dictionary assets) to convert raw Japanese text (kanji, kana, particles, conjugations) into canonical mora readings, OpenJTalk phoneme sequences, and per-mora `H` / `L` dictionary pitch-accent patterns—replacing ad-hoc text/particle heuristics.
+  - **Principled Mora, Timing & Pitch Algorithms (Replacing Heuristic Glue):**
+    - [x] **Duration Ratios for `っ` & Long Vowels:** Compute self-normalized frame duration ratios from CTC forced alignment (`~1.7x–2.2x` regular vowel duration for long vowels; sustained silent/low-RMS closure ratio for geminate `っ`) to catch timing minimal pairs (*obasan* vs. *obaasan*, *kite* vs. *kitte*) independent of speaking speed.
+    - [x] **CTC Log-Likelihood Ratio GOP:** Replace hand-tuned frame-probability rules with the standard CTC forward-algorithm log-likelihood ratio ($\log P(L_{\text{canonical}} \mid X) - \log P(L_{\text{perturbed}} \mid X)$) to score minimal pairs (`つ` vs. `す`, `じ` vs. `ず`, `ん` drop) cleanly.
+    - [x] **2-State (`H` / `L`) Viterbi Pitch-Accent Decoding:** Decode voiced per-mora median semitones (skipping devoiced/unvoiced morae) into `H`/`L` states via a 2-state Viterbi pass and verify whether the downstep (`H → L`) matches the canonical `jpreprocess` accent pattern, decoupled from speaker expressiveness.
+  - **Reference Audio Self-Verification Gate on Import & Sync:**
+    - [x] During Anki deck import and incremental sync, score each card's reference audio against its `jpreprocess` canonical mora and `H`/`L` pitch targets using the exact same scorer used for learner takes.
+    - [x] Automatically flag and non-destructively auto-exclude cards whose reference audio fails canonical verification (e.g., mismatched reading/audio clip, wrong pitch pattern, or noisy/BGM-corrupted audio), surfacing the failure reason in Setup/Settings so the user can inspect or manually override if desired.
+    - [x] Persist verification status in SQLite (`kotodama-core`) so re-syncs don't re-run inference on already verified audio hashes (`audio_sha256`).
+  - **Subtractive Cleanup & Verification:**
+    - [x] Delete superseded text/particle/threshold heuristic code in `scoring/` so the module shrinks in net line count while passing all existing and new minimal-pair, timing, and bad-reference-rejection tests.
+    - [x] Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps`, update `CHANGELOG.md` and `README.md`, bump version to `1.3.0`, tag `v1.3.0`, and push with `--follow-tags`.
+
+- [ ] **Phase 15.5: Extract `kotodama-scoring` (`crates.io`), SBOM & License Compliance (`v1.3.1`)**
+  - **Extract Standalone `crates/kotodama-scoring` Library Crate:**
+    - Split pure Japanese pronunciation, DSP, G2P, and ML scoring (`jpreprocess`, YIN $F_0$, z-score DTW, 2-state `H`/`L` Viterbi pitch scoring, `ort` HuBERT phoneme CTC, CTC-GOP minimal-pair scoring, and `っ`/long-vowel duration ratios) out of `kotodama-core` into `crates/kotodama-scoring` with zero SQLite, Anki, FSRS, or UI dependencies.
+    - Design a clean, ergonomic public API for external `crates.io` consumers:
+      - `ScorerAssets` / `JapaneseScorer` constructors with explicit caller-supplied `cache_dir: &Path`, first-run model/dictionary download helpers (with progress callbacks), and offline local-path constructors.
+      - Direct methods for **Mora-only**, **Pitch-only** (canonical `jpreprocess` `H`/`L` targets with optional reference audio), and **Combined Mora + Pitch** scoring taking plain `&[f32]` PCM buffers and sample rates.
+      - Complete crate-level `README.md`, runnable `rustdoc` examples, and `Cargo.toml` metadata (`MPL-2.0`, description, repository, keywords, categories).
+    - Re-export `kotodama-scoring` types from `kotodama-core` so `kotodama-desktop` and future `kotodama-ffi` remain seamless.
+  - **Transitive Dependency & Asset Audit (`cargo-deny` / `cargo-about`):**
+    - Generate a full SBOM and audit every direct and transitive crate in `Cargo.lock`, plus bundled/downloaded assets (`jpreprocess` / NAIST-JDIC dictionary data, `japanese-hubert-base-phoneme-ctc-v4-ONNX` weights, and bundled SQLite), for `MPL-2.0` compatibility.
+    - Flag and replace or isolate any incompatible, copyleft-incompatible (`GPL`/`AGPL`), or non-commercial (`CC-BY-NC`) dependencies or assets.
+  - **Third-Party Notices, Packaging & In-App Attribution:**
+    - Generate and commit `THIRD_PARTY_NOTICES.md` covering all transitive Rust dependencies, ML weights, and dictionary assets, and bundle `LICENSE` + `THIRD_PARTY_NOTICES.md` into all Windows, macOS, and Linux release packages.
+    - Update the in-app **About / Info** modal and root `README.md` to credit upstream libraries, models, and dictionaries.
+  - **CI License Gate, `crates.io` Dry-Run & Release (`v1.3.1`):**
+    - Add `deny.toml` and `cargo deny check licenses` to `.github/workflows/ci.yml`.
+    - Verify `cargo publish --dry-run -p kotodama-scoring` (confirming package size is well under `crates.io`'s 10 MB limit and zero path/git dependencies exist).
+    - Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps`, update `CHANGELOG.md`, bump workspace versions to `1.3.1`, tag `v1.3.1`, and push with `--follow-tags` (ready for `cargo publish -p kotodama-scoring`).
+
+- [ ] **Phase 16: Android Companion App & Multi-Device Release (`v2.0.0`)**
   - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, FSRS, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
   - Build the Android companion app (`mobile/android`, Kotlin + Jetpack Compose):
     - Native 16 kHz mono mic capture (`AudioRecord` / `Oboe`) and playback.
