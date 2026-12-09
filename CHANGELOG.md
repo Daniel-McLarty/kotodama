@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-09
+
+### Added
+- **Staged Import & Sync Progress Bars (`kotodama-desktop`, `kotodama-core`):** Added `ImportProgress` (`stage_label`, `completed`, `total`) streamed live via `iced::Task::run` to render progress bars and item counters in both the Setup onboarding modal and Settings (`"Sync / Update Deck from Anki"`), alongside a non-blocking `"Verifying audio X / Y"` status pill during background reference verification.
+- **Dual-Target Union Realization (`kotodama-scoring`, `kotodama-core`, `kotodama-desktop`):** Added `ReferenceRealization` (`reference_kana`, `mora_units`, `pitch_levels`) persisted per `audio_sha256` in SQLite schema v5 and used by `MoraScorer::score_morae_dual_target` and union pitch scoring so learners match if their take aligns with **either** `jpreprocess` canonical G2P or the verified native reference clip.
+- **True Factory Reset & Automatic Restart (`kotodama-core`, `kotodama-desktop`):** Added `"Factory Reset & Restart..."` in Settings with a confirmation modal and `"Also delete downloaded ML models & dictionary"` checkbox; gracefully stops background verification and the embedded LAN sync server, wipes SQLite databases (plus WAL/SHM/journal sidecars), settings, deck configs, pairing tokens, and verification caches (and cached models when checked), relaunches the current executable, and exits cleanly.
+
+### Changed
+- **Fast Batched Anki Import & Parallel File Validation (`kotodama-core`):** Wrapped deck import/sync card upserts in a single `rusqlite::Transaction` (`sync_imported_deck_with_audio_cache`), moved `audio_sha256` computation to buffered raw file bytes with metadata fingerprint caching (`audio_file_cache`), parallelized file-level pre-flight validation using `rayon`, and deferred HuBERT ONNX reference verification off the import path to lazy on-load verification plus low-priority background verification.
+- **GIGO-Only Reference Verification Gate (`kotodama-core`):** Restricted automatic card exclusion to genuine garbage-in inputs (missing/corrupt/`< 200ms`/clipped audio, `< 50%` LCS phoneme overlap with canonical kana, degenerate unvoiced contours, or `Word Audio` pitch contour contradictions with `> 60%` error), while preserving valid alternative kanji readings (`なに`/`なん`), flat/calm *Heiban* words, and natural `Sentence Audio` intonation.
+
 ## [1.3.1] - 2026-12-08
 
 ### Added
