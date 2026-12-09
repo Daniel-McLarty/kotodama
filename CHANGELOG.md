@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-09
+
+### Added
+- **Learner Skill Profile & BYOR Corpus Index (`kotodama-core`):** Replaced per-card FSRS scheduling and card-count goals in active practice with a sync-safe `LearnerSkillProfile` (`skill_mastery`, `learner_profile_state`) tracking rolling mastery across Pitch Perception (`Atamadaka`, `Nakadaka`, isolated `Flat (Heiban/Odaka)`, particle `Heiban vs. Odaka`, `っ`/long-vowel contrast), Pitch Production (including standard vs. heavy-initial *Heiban*), Mora Purity & Rhythm (per-kana, phonetic hazards, duration isochrony, loudness-vs-pitch control), and a dynamically scaled **Sentence Length Ceiling** (starting `<= 8` morae). Indexed imported Anki decks as a **BYOR** media corpus (`byor_corpus_index`) for HVPT exemplar variety.
+- **Adaptive Daily Lesson Planner (`kotodama-core`):** Added `learn::generate_daily_lesson` and `learn::generate_placement_check` building deterministic Teach → Perceive → Warmup → Produce → Shadowing lessons separating ungraded teaching/warmup from graded drills, with Kotu-style `1`–`4` pitch-shape perception distractors (collapsing *Heiban* + *Odaka* on isolated words and separating them on particle phrases) and an `>= 85%` perception gate (or Placement Test-Out Check) before Production.
+- **Lesson-First Practice UI, Kotu-Style Perception Bank & Skill Dashboard (`kotodama-desktop`):** Replaced the card-queue Practice lobby with **Today's Adaptive Lesson** featuring `Teaching · Ungraded` / `Warmup · Ungraded` / `Graded` state badges, Kotu-style `1`–`4` pitch-shape choice cards rendered with `pitch_shape_card`, **Automatic A/B Playback** (`Native → 300ms → Your Take`) on failed production takes, **Skill Mastery Bars** and **Daily Lesson Streak** on the Dashboard, and cleaned FSRS/card-count controls out of Settings and About.
+
+### Changed
+- **Documentation & Spec Overhaul:** Updated `README.md`, `SPEC.md`, `AGENTS.md`, and `ROADMAP.md` (including Phase 19's mobile sync spec) to reflect the BYOR corpus architecture, Learner Skill Profile, Teach-Before-Grade Daily Lesson Planner, and removal of FSRS card-queue scheduling.
+
 ## [1.5.1] - 2026-12-09
 
 ### Fixed

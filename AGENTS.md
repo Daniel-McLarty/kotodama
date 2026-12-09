@@ -6,7 +6,7 @@ You are building **Kotodama**, a local-first Japanese pronunciation and pitch-ac
 - **Idiomatic Rust:** Write clean, idiomatic Rust. Avoid `.unwrap()` and `.expect()` in production code.
 - **Strict Crate Boundaries:**
   - `kotodama-scoring`: Pure Rust G2P, DSP, phoneme CTC, phonetic hazard analysis, and pitch-accent scoring library (`crates.io`-ready). Zero dependencies on `rusqlite`, `iced`, `cpal`, `rodio`, `rfd`, or `dirs` (accept explicit `cache_dir: &Path` and `&[f32]` PCM slices). Do not make breaking changes to `kotodama-scoring`'s public API during `PATCH` (`0.0.x`) or `MINOR` (`0.x.0`) releases.
-  - `kotodama-core`: App-level domain logic (Anki ingestion, reference-audio verification, sync-safe SQLite, FSRS scheduling & parameter optimization, CSV/JSON export, LAN sync protocol). Zero dependencies on `iced`, `cpal`, `rodio`, or `rfd`. All SQLite schema changes must use additive, backwards-compatible `ALTER TABLE` / `CREATE TABLE IF NOT EXISTS` migrations so existing user databases upgrade cleanly.
+  - `kotodama-core`: App-level domain logic (Anki BYOR corpus indexing, reference-audio verification, sync-safe SQLite, Learner Skill Profile & Adaptive Daily Lesson Planner, CSV/JSON export, LAN sync protocol). Zero dependencies on `iced`, `cpal`, `rodio`, or `rfd`. All SQLite schema changes must use additive, backwards-compatible `ALTER TABLE` / `CREATE TABLE IF NOT EXISTS` migrations so existing user databases upgrade cleanly.
   - `kotodama-desktop`: Iced desktop UI, `cpal`/`rodio`/`symphonia`/`opus-decoder` hardware audio I/O, and embedded LAN sync HTTP/mDNS host.
   - `kotodama-ffi` (Phase 17+): Thin UniFFI bindings exposing `kotodama-core` to mobile clients (`mobile/android`).
 - **Domain-Scoped Models & File Size:** Group domain structs/enums under `models/` and re-export from `models/mod.rs`. Keep single files under ~800–1,000 lines; delete superseded heuristics rather than layering workarounds.
@@ -83,8 +83,9 @@ kotodama/
     │       ├── lib.rs
     │       ├── models/            # Domain-scoped structs & enums (anki, audio, scoring, storage, sync)
     │       ├── anki/              # Safe SQLite temp-copy / AnkiConnect reader & audio validator
-    │       ├── scoring/           # Reference audio self-verification & FSRS bridge (re-exports kotodama-scoring)
-    │       ├── storage/           # Sync-safe SQLite (UUID events, tombstones, FSRS replay/optimizer) & export
+    │       ├── learn/             # Built-in micro-lessons, mora chart, BYOR example matching & Daily Lesson Planner
+    │       ├── scoring/           # Reference audio self-verification & practice scoring helpers (re-exports kotodama-scoring)
+    │       ├── storage/           # Sync-safe SQLite (UUID events, tombstones, Skill Profile, BYOR corpus) & export
     │       └── sync/              # LAN sync manifest, event deduplication & audio SHA-256 helpers
     ├── kotodama-desktop/          # Iced desktop binary crate
     │   ├── Cargo.toml             # Desktop deps + cargo-packager metadata
@@ -116,6 +117,6 @@ Whenever the user says `Start Phase X`:
 3. **Execution:**
    - Execute strictly Phase X—never bleed into Phase X+1.
    - Commit and push atomically after meaningful units of work using Conventional Commits (`git push origin main`).
-   - Run the full workspace verification gate once all edits are complete, then bump `Cargo.toml`, update `CHANGELOG.md` (and `README.md` if user-facing behavior changed), commit, tag (`git tag -a vX.X.X -m "Release vX.X.X"`), and `git push --follow-tags`.
+   - Run the full workspace verification gate once all edits are complete, then bump `Cargo.toml`, update `CHANGELOG.md` and `README.md`, commit, tag (`git tag -a vX.X.X -m "Release vX.X.X"`), and `git push --follow-tags`.
    - Do **not** sleep/poll waiting for GitHub Actions CI workflows to finish; local workspace checks + `cargo deny` are the completion gate. Stop immediately after pushing `--follow-tags` and summarize what shipped.
 4. **Low-Budget Checkpoint:** If the user says `Checkpoint` or `Pause`, stop starting new work immediately, leave the working tree clean/compilable, and print a concise handoff summary in chat listing completed commits, current state, and the exact next step.

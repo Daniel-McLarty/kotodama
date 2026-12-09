@@ -92,13 +92,6 @@ impl KotodamaApp {
                 self.dashboard_state.snapshot.streak.daily_goal = goal;
                 self.persist_settings();
             }
-            Message::SetDailyGoalCards(cards) => {
-                let goal = DailyGoal::Cards(cards);
-                self.settings.daily_goal = goal;
-                self.streak.daily_goal = goal;
-                self.dashboard_state.snapshot.streak.daily_goal = goal;
-                self.persist_settings();
-            }
             Message::SetDailyGoalMinutes(minutes) => {
                 let goal = DailyGoal::Minutes(minutes);
                 self.settings.daily_goal = goal;
@@ -106,19 +99,6 @@ impl KotodamaApp {
                 self.dashboard_state.snapshot.streak.daily_goal = goal;
                 self.persist_settings();
             }
-            Message::SetScoreThresholds(thresholds) => match thresholds.validate() {
-                Ok(()) => {
-                    self.settings.score_thresholds = thresholds;
-                    self.persist_settings();
-                }
-                Err(err) => {
-                    self.report_error(
-                        "Invalid FSRS Thresholds",
-                        &err,
-                        Some("Ensure Hard < Good < Easy within 0%..=100%.".to_string()),
-                    );
-                }
-            },
             Message::ResetPlacementTestOut => {
                 let db_path = match self.resolve_db_path() {
                     Ok(path) => path,

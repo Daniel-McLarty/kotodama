@@ -100,13 +100,13 @@ fn update_switches_tabs_modes_and_settings() {
     let _ = app.update(Message::ToggleAutoStopVad(false));
     let _ = app.update(Message::ToggleBlindMode(true));
     let _ = app.update(Message::SelectPlaybackSpeed(PlaybackSpeed::Slow));
-    let _ = app.update(Message::SetDailyGoalCards(20));
+    let _ = app.update(Message::SetDailyGoalLessons(2));
 
     assert!(!app.settings.auto_stop_vad);
     assert!(app.settings.blind_mode);
     assert_eq!(app.settings.playback_speed, PlaybackSpeed::Slow);
-    assert_eq!(app.settings.daily_goal, DailyGoal::Cards(20));
-    assert_eq!(app.streak.daily_goal, DailyGoal::Cards(20));
+    assert_eq!(app.settings.daily_goal, DailyGoal::Lessons(2));
+    assert_eq!(app.streak.daily_goal, DailyGoal::Lessons(2));
 }
 
 #[test]
@@ -546,32 +546,6 @@ fn mic_calibration_settings_update_and_persist() -> anyhow::Result<()> {
     assert!((persisted.vad_rms_threshold - 0.15).abs() < 1e-6);
     assert_eq!(persisted.vad_silence_ms, 600);
     assert_eq!(persisted.preferred_input_device, None);
-
-    let _ = fs::remove_dir_all(&dir);
-    Ok(())
-}
-
-#[test]
-fn fsrs_threshold_presets_update_and_validate() -> anyhow::Result<()> {
-    let (dir, settings_path, deck_path) = temp_config_paths("fsrs_thresholds");
-    let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
-
-    let _ = app.update(Message::SetScoreThresholds(ScoreThresholds::strict()));
-    assert_eq!(app.settings.score_thresholds, ScoreThresholds::strict());
-    assert!(app.toasts.is_empty());
-
-    let invalid = ScoreThresholds {
-        hard_min: 80.0,
-        good_min: 70.0,
-        easy_min: 90.0,
-    };
-    let _ = app.update(Message::SetScoreThresholds(invalid));
-    assert_eq!(app.settings.score_thresholds, ScoreThresholds::strict());
-    assert_eq!(app.toasts.len(), 1);
-    assert_eq!(app.toasts[0].severity, ErrorSeverity::Error);
-
-    let persisted = storage::load_settings(&settings_path)?;
-    assert_eq!(persisted.score_thresholds, ScoreThresholds::strict());
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

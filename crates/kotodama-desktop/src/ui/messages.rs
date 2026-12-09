@@ -10,7 +10,7 @@ use kotodama_core::models::{
     FsrsSchedulingOutcome, ImportProgress, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
     PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeFocus, PracticeMode,
     PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview,
-    ReferenceVerificationRecord, ScoreThresholds, ThemePreference,
+    ReferenceVerificationRecord, ThemePreference,
 };
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -94,12 +94,8 @@ pub enum Message {
     SelectPlaybackSpeed(PlaybackSpeed),
     /// Updates the daily lesson goal preset.
     SetDailyGoalLessons(u32),
-    /// Updates the daily card goal preset.
-    SetDailyGoalCards(u32),
     /// Updates the daily practice duration goal preset in minutes.
     SetDailyGoalMinutes(u32),
-    /// Updates the score-to-FSRS rating thresholds.
-    SetScoreThresholds(ScoreThresholds),
     /// Prompts for a folder and exports review history, kana stats, and pitch logs to CSV.
     ExportCsvRequested,
     /// Receives the outcome of exporting database records to CSV files.

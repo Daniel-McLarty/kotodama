@@ -58,7 +58,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Add unit tests covering micro-lesson and mora-chart data completeness, BYOR audio example matching per mora/rule, mora duration-ratio grading, phrase-scoped pitch evaluation, and RMS loudness-spike detection.
     - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.5.0`, update `CHANGELOG.md`, tag `v1.5.0`, and push with `--follow-tags`.
 
-- [ ] **Phase 18: Adaptive Lesson Planner, BYOR Corpus Engine & Dojo Overhaul (`v1.6.0`)**
+- [x] **Phase 18: Adaptive Lesson Planner, BYOR Corpus Engine & Dojo Overhaul (`v1.6.0`)**
   - **Reframe Anki as BYOR Corpus & Replace Card-SRS (`kotodama-core`):**
     - Replace per-card FSRS scheduling and "X cards/day" goals with a sync-safe **Learner Skill Profile** in SQLite tracking rolling mastery across:
       - **Pitch Perception** (`Atamadaka`, `Nakadaka`, `Flat (Heiban/Odaka)` on isolated words, `Heiban vs. Odaka` with particles, and `っ`/long-vowel contrast).
@@ -83,7 +83,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.6.0`, tag `v1.6.0`, and push with `--follow-tags`.
 
 - [ ] **Phase 19: Android Mobile Client via UniFFI (`v2.0.0`)**
-  - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, FSRS, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
+  - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, Learner Skill Profile, BYOR corpus, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
   - Build the Android companion app (`mobile/android`, Kotlin + Jetpack Compose):
     - Native 16 kHz mono mic capture (`AudioRecord` / `Oboe`) and playback.
     - On-device quantized HuBERT phoneme CTC inference (`model_q4.onnx`) and shape-aware pitch scoring via `kotodama-core`.

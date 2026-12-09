@@ -873,17 +873,7 @@ pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
     let colors = theme::tokens(ctx.resolved_theme);
 
     match &ctx.state.phase {
-        PracticePhase::Lobby => render_lobby(
-            ctx.active_mode,
-            ctx.active_focus,
-            ctx.settings,
-            ctx.streak,
-            ctx.deck_info,
-            ctx.phoneme_model_status,
-            ctx.skill_profile,
-            ctx.daily_lesson,
-            colors,
-        ),
+        PracticePhase::Lobby => render_lobby(&ctx, colors),
         PracticePhase::Loading { label } => render_loading(label, colors),
         PracticePhase::ActiveCard => render_active_card(&ctx, colors),
         PracticePhase::SessionComplete { cap_reached } => {
@@ -893,16 +883,17 @@ pub(super) fn view<'a>(ctx: PracticeViewContext<'a>) -> Element<'a, Message> {
 }
 
 fn render_lobby<'a>(
-    active_mode: PracticeMode,
-    active_focus: PracticeFocus,
-    settings: &'a AppSettings,
-    streak: &'a DailyStreak,
-    deck_info: PracticeDeckStatus,
-    phoneme_model_status: &'a PhonemeModelStatus,
-    skill_profile: &'a LearnerSkillProfile,
-    daily_lesson: Option<&'a DailyLessonPlan>,
+    ctx: &PracticeViewContext<'a>,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
+    let active_mode = ctx.active_mode;
+    let active_focus = ctx.active_focus;
+    let settings = ctx.settings;
+    let streak = ctx.streak;
+    let deck_info = ctx.deck_info;
+    let phoneme_model_status = ctx.phoneme_model_status;
+    let skill_profile = ctx.skill_profile;
+    let daily_lesson = ctx.daily_lesson;
     let mode_pills = PracticeMode::ALL.iter().fold(
         row![].spacing(10).align_y(Alignment::Center),
         |acc, &mode| {

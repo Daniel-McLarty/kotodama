@@ -1,6 +1,6 @@
-# Kotodama (`v1.5.1`)
+# Kotodama (`v1.6.0`)
 
-**Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
+**Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It treats your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as a **BYOR (Bring Your Own Recordings)** media corpus, then builds adaptive **Teach → Perceive → Produce** daily lessons tracked by a **Learner Skill Profile** so your Anki intervals are never disturbed.
 
 ## Features
 
@@ -22,14 +22,16 @@
 - **Combined Shadowing & Smart Curriculum**
   - Plays the reference clip with a `3 · 2 · 1` countdown, records your take with optional Voice Activity Detection (VAD) auto-stop after trailing silence, and includes pitch-preserving `0.75x` / `1.0x` playback and **Blind / Audio-Only Mode**.
   - Scans imported cards with zero-inference G2P hazard analysis (`っ` geminates, long vowels, tricky morae, and deck-internal minimal pairs) to introduce unseen cards in progressive difficulty order, auto-promote `<= 2`-mora words to **Sentence Shadowing**, and power **Targeted Focus Challenges** (`Doubled Consonants`, `Long Vowels`, `Minimal Pairs`, `Tricky Morae`, `Weakest Kana`).
-- **Independent FSRS Scheduling & Personalized Optimizer**
-  - Dedicated local SQLite database powered by `fsrs`, mapping scores to `Again`, `Hard`, `Good`, and `Easy` ratings with configurable thresholds, manual `1`–`4` overrides, and an in-app **Optimize FSRS Parameters** trainer (unlocked at `400+` reviews) with one-click reset to defaults.
+- **Adaptive Daily Lesson Planner & BYOR Corpus Engine**
+  - Indexes imported Anki decks as a **BYOR (Bring Your Own Recordings)** media corpus by pitch pattern, mora count, phonetic hazards, particle context, and sentence length—selecting fresh, varied exemplars (HVPT) instead of repeating cards on SRS intervals.
+  - Builds a deterministic ~5–10 minute **Today's Adaptive Lesson** separating **Teaching · Ungraded** / **Warmup · Ungraded** from **Graded** drills: micro-lesson intro + native BYOR clips, Kotu-style `1`–`4` **Ear-First Perception** drills (collapsing *Heiban* + *Odaka* on isolated words and separating them on particle phrases; `>= 85%` or Placement Test-Out unlocks Production), ungraded calibration warmup + blocked production, and **Ceiling-Bounded Sentence Shadowing** (`<= 8` morae initially, scaled dynamically by rolling accuracy).
+  - Automatically plays **A/B Comparison** (`Native → 300ms → Your Take`) on failed graded production takes.
   - Adaptive cross-platform Light & Dark theme (`System`, `Light`, `Dark`) with warm cream/charcoal surfaces and coral/amber/sage accents.
-- **Analytics Dashboard & Exports**
-  - Tracks daily streaks, daily card or minute goals, accuracy-over-time trend charts, per-card pitch error history, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
+- **Learner Skill Profile, Analytics Dashboard & Exports**
+  - Tracks **Daily Lesson Streaks**, **Skill Mastery Bars** (Ear Perception, Pitch Patterns, Mora Rhythm & Hazards, Current Sentence Ceiling), accuracy-over-time trend charts, per-card pitch error history, and top-5 confusion matrices per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
   - Exports review history, kana confusion matrices, and pitch error logs to **CSV** and **JSON**.
 - **Local WiFi Companion Sync (LAN Host)**
-  - Optional embedded HTTP + mDNS (`_kotodama-sync._tcp.local.`) sync host in **Settings → Local WiFi Sync** with single-use QR code pairing, per-device bearer tokens with instant revocation, content-addressed audio serving (`/sync/audio/:sha256`), and idempotent FSRS review log merging.
+  - Optional embedded HTTP + mDNS (`_kotodama-sync._tcp.local.`) sync host in **Settings → Local WiFi Sync** with single-use QR code pairing, per-device bearer tokens with instant revocation, content-addressed audio serving (`/sync/audio/:sha256`), and idempotent review/skill log merging.
 
 ## Download & Install
 
