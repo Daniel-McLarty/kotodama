@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: &str = "5";
+const CURRENT_SCHEMA_VERSION: &str = "6";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -27,8 +27,9 @@ CREATE TABLE IF NOT EXISTS daily_streak (
     cards_practiced_today INTEGER NOT NULL DEFAULT 0,
     minutes_practiced_today INTEGER NOT NULL DEFAULT 0,
     last_practice_date TEXT,
-    daily_goal_kind TEXT NOT NULL DEFAULT 'Cards',
-    daily_goal_value INTEGER NOT NULL DEFAULT 10,
+    daily_goal_kind TEXT NOT NULL DEFAULT 'Lessons',
+    daily_goal_value INTEGER NOT NULL DEFAULT 1,
+    lessons_completed_today INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
@@ -42,7 +43,7 @@ INSERT OR IGNORE INTO daily_streak (
     last_practice_date,
     daily_goal_kind,
     daily_goal_value
-) VALUES (1, 0, 0, 0, 0, 0, NULL, 'Cards', 10);
+) VALUES (1, 0, 0, 0, 0, 0, NULL, 'Lessons', 1);
 
 CREATE TABLE IF NOT EXISTS fsrs_card_states (
     card_id INTEGER PRIMARY KEY,
@@ -188,6 +189,48 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices (token_hash);
+
+CREATE TABLE IF NOT EXISTS skill_mastery (
+    skill_key TEXT PRIMARY KEY,
+    mastery_percent REAL NOT NULL DEFAULT 0.0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    correct_count INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS learner_profile_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    sentence_length_ceiling INTEGER NOT NULL DEFAULT 8,
+    recent_sentence_scores_json TEXT NOT NULL DEFAULT '[]',
+    placement_tested_out INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO learner_profile_state (
+    id,
+    sentence_length_ceiling,
+    recent_sentence_scores_json,
+    placement_tested_out,
+    updated_at_ms
+) VALUES (1, 8, '[]', 0, 0);
+
+CREATE TABLE IF NOT EXISTS byor_corpus_index (
+    deck_name TEXT NOT NULL,
+    card_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    canonical_kana TEXT NOT NULL,
+    pitch_pattern TEXT NOT NULL,
+    mora_count INTEGER NOT NULL,
+    has_particle_context INTEGER NOT NULL DEFAULT 0,
+    is_heavy_initial INTEGER NOT NULL DEFAULT 0,
+    sentence_mora_count INTEGER,
+    hazards_json TEXT NOT NULL DEFAULT '[]',
+    last_practiced_at_ms INTEGER NOT NULL DEFAULT 0,
+    practice_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (deck_name, card_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_byor_corpus_pattern ON byor_corpus_index (deck_name, pitch_pattern);
 "#;
 
 pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
@@ -315,6 +358,12 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         "ALTER TABLE excluded_cards ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
     )?;
 
+    ensure_column_exists(
+        conn,
+        "daily_streak",
+        "lessons_completed_today",
+        "ALTER TABLE daily_streak ADD COLUMN lessons_completed_today INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column_exists(
         conn,
         "daily_streak",
@@ -658,12 +707,16 @@ mod tests {
             assert!(table_columns(&conn, "app_settings")?.contains("value_json"));
             assert!(table_columns(&conn, "paired_devices")?.contains("token_hash"));
             assert!(table_columns(&conn, "paired_devices")?.contains("revoked_at"));
+            assert!(table_columns(&conn, "daily_streak")?.contains("lessons_completed_today"));
+            assert!(table_columns(&conn, "skill_mastery")?.contains("mastery_percent"));
+            assert!(table_columns(&conn, "learner_profile_state")?.contains("sentence_length_ceiling"));
+            assert!(table_columns(&conn, "byor_corpus_index")?.contains("pitch_pattern"));
             let schema_version: String = conn.query_row(
                 "SELECT value FROM sync_meta WHERE key = 'schema_version'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(schema_version, "5");
+            assert_eq!(schema_version, "6");
 
             let linked_count: i64 = conn.query_row(
                 "SELECT COUNT(*)

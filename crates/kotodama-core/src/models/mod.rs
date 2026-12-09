@@ -2,6 +2,7 @@
 
 mod anki;
 mod audio;
+mod curriculum;
 mod learn;
 mod scoring;
 mod storage;
@@ -10,8 +11,9 @@ mod ui;
 
 pub use anki::*;
 pub use audio::*;
-pub use kotodama_scoring::models::*;
+pub use curriculum::*;
 pub use learn::*;
+pub use kotodama_scoring::models::*;
 pub use scoring::*;
 pub use storage::*;
 pub use sync::*;

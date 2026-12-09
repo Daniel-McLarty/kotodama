@@ -6,12 +6,14 @@
 mod examples;
 mod lessons;
 mod mora_chart;
+mod planner;
 
 pub use examples::{find_deck_examples_for_lesson, find_deck_examples_for_mora};
 pub use lessons::{MICRO_LESSONS, all_micro_lessons, find_micro_lesson};
 pub use mora_chart::{
     MORA_CHART, all_mora_entries, find_mora_entry, mora_entries_by_category,
 };
+pub use planner::{build_perception_question, generate_daily_lesson, generate_placement_check};
 
 #[cfg(test)]
 mod tests {
@@ -129,5 +131,170 @@ mod tests {
         let matches = find_deck_examples_for_lesson(&cards, devoicing, 4);
         let matched_ids: Vec<i64> = matches.iter().map(|m| m.card_id).collect();
         assert_eq!(matched_ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn perception_distractors_collapse_flat_on_isolated_words_and_separate_with_particles() {
+        use crate::models::{ByorCorpusEntry, PitchPatternKind, SkillKey};
+
+        let card_isolated = sample_card(1, "桜", "さくら", "sakura.mp3");
+        let entry_isolated = ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 1,
+            word: "桜".to_string(),
+            canonical_kana: "さくら".to_string(),
+            pitch_pattern: PitchPatternKind::Odaka,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        };
+        let q_isolated =
+            build_perception_question(&card_isolated, &entry_isolated, SkillKey::PerceptionFlatIsolated);
+        assert!(!q_isolated.is_particle_phrase);
+        assert_eq!(q_isolated.options.len(), 3);
+        let flat_opt = q_isolated
+            .options
+            .iter()
+            .find(|o| o.label.contains("Flat (Heiban / Odaka)"))
+            .expect("isolated word collapses Heiban and Odaka into Flat");
+        assert!(flat_opt.is_correct);
+
+        let mut card_particle = sample_card(2, "橋", "はし", "hashi.mp3");
+        card_particle.sentence_audio = Some("hashi_ga.mp3".to_string());
+        let entry_particle = ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 2,
+            word: "橋".to_string(),
+            canonical_kana: "はし".to_string(),
+            pitch_pattern: PitchPatternKind::Odaka,
+            mora_count: 2,
+            has_particle_context: true,
+            is_heavy_initial: false,
+            sentence_mora_count: Some(5),
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        };
+        let q_particle = build_perception_question(
+            &card_particle,
+            &entry_particle,
+            SkillKey::PerceptionHeibanVsOdakaParticle,
+        );
+        assert!(q_particle.is_particle_phrase);
+        assert_eq!(q_particle.options.len(), 4);
+        assert!(
+            q_particle
+                .options
+                .iter()
+                .any(|o| o.label.contains("Heiban") && !o.is_correct)
+        );
+        assert!(
+            q_particle
+                .options
+                .iter()
+                .any(|o| o.label.contains("Odaka") && o.is_correct)
+        );
+    }
+
+    #[test]
+    fn daily_lesson_gates_production_until_perception_threshold_or_placement_test_out() {
+        use crate::models::{
+            ByorCorpusEntry, LearnerSkillProfile, LessonBlockKind, LessonGradingState,
+            PitchPatternKind, SkillKey,
+        };
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+        let mut cards = Vec::new();
+        let mut corpus = Vec::new();
+        for id in 1..=16 {
+            let mut card = sample_card(id, "桜", "さくら", &format!("w{id}.mp3"));
+            card.sentence = Some("桜が咲く".to_string());
+            card.sentence_kana = Some("さくらがさく".to_string());
+            card.sentence_audio = Some(format!("s{id}.mp3"));
+            cards.push(card);
+            corpus.push(ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: id,
+                word: "桜".to_string(),
+                canonical_kana: "さくら".to_string(),
+                pitch_pattern: if id % 2 == 0 {
+                    PitchPatternKind::Atamadaka
+                } else {
+                    PitchPatternKind::Heiban
+                },
+                mora_count: 3,
+                has_particle_context: true,
+                is_heavy_initial: false,
+                sentence_mora_count: Some(6),
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            });
+        }
+
+        let mut profile = LearnerSkillProfile::new();
+        let gated_lesson = generate_daily_lesson(today, &profile, &corpus, &cards);
+        assert!(!gated_lesson.perception_unlocked);
+        assert_eq!(gated_lesson.blocks[0].kind, LessonBlockKind::TeachingIntro);
+        assert_eq!(
+            gated_lesson.blocks[0].grading_state,
+            LessonGradingState::UngradedTeaching
+        );
+        assert!(
+            !gated_lesson
+                .blocks
+                .iter()
+                .any(|b| b.kind == LessonBlockKind::BlockedProduction)
+        );
+
+        // Unlock via >= 85% perception mastery.
+        for skill in SkillKey::PERCEPTION_SKILLS {
+            profile.record_skill_attempt(skill, 90.0, true, 100);
+        }
+        let unlocked_lesson = generate_daily_lesson(today, &profile, &corpus, &cards);
+        assert!(unlocked_lesson.perception_unlocked);
+        assert!(
+            unlocked_lesson
+                .blocks
+                .iter()
+                .any(|b| b.kind == LessonBlockKind::UngradedWarmup
+                    && b.grading_state == LessonGradingState::UngradedWarmup)
+        );
+        assert!(
+            unlocked_lesson
+                .blocks
+                .iter()
+                .any(|b| b.kind == LessonBlockKind::BlockedProduction
+                    && b.grading_state == LessonGradingState::Graded)
+        );
+        assert!(
+            unlocked_lesson
+                .blocks
+                .iter()
+                .any(|b| b.kind == LessonBlockKind::SentenceShadowing)
+        );
+    }
+
+    #[test]
+    fn sentence_length_ceiling_scales_up_and_down_with_rolling_accuracy() {
+        use crate::models::LearnerSkillProfile;
+
+        let mut profile = LearnerSkillProfile::new();
+        assert_eq!(profile.sentence_length_ceiling, 8);
+
+        for t in 1..=3 {
+            profile.record_sentence_score(90.0, t);
+        }
+        assert_eq!(profile.sentence_length_ceiling, 10);
+
+        for t in 4..=6 {
+            profile.record_sentence_score(50.0, t);
+        }
+        assert_eq!(profile.sentence_length_ceiling, 8);
     }
 }

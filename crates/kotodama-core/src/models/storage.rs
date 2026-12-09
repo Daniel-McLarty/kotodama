@@ -61,10 +61,12 @@ impl FsrsCardState {
     }
 }
 
-/// Configurable daily practice target measured in cards or minutes.
+/// Configurable daily practice target measured in completed lessons, minutes, or legacy cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DailyGoal {
-    /// Daily target number of reviewed cards.
+    /// Daily target number of completed adaptive Daily Lessons.
+    Lessons(u32),
+    /// Legacy daily target number of reviewed cards.
     Cards(u32),
     /// Daily target active practice duration in minutes.
     Minutes(u32),
@@ -72,7 +74,7 @@ pub enum DailyGoal {
 
 impl Default for DailyGoal {
     fn default() -> Self {
-        Self::Cards(10)
+        Self::Lessons(1)
     }
 }
 
@@ -80,14 +82,22 @@ impl DailyGoal {
     /// Formats the daily goal for display in UI headers and settings.
     pub fn label(self) -> String {
         match self {
+            Self::Lessons(count) => {
+                if count == 1 {
+                    "1 lesson / day".to_string()
+                } else {
+                    format!("{count} lessons / day")
+                }
+            }
             Self::Cards(count) => format!("{count} cards / day"),
             Self::Minutes(minutes) => format!("{minutes} min / day"),
         }
     }
 
-    /// Returns the canonical kind identifier for database storage (`"Cards"` or `"Minutes"`).
+    /// Returns the canonical kind identifier for database storage (`"Lessons"`, `"Cards"`, or `"Minutes"`).
     pub const fn kind_str(self) -> &'static str {
         match self {
+            Self::Lessons(_) => "Lessons",
             Self::Cards(_) => "Cards",
             Self::Minutes(_) => "Minutes",
         }
@@ -96,6 +106,7 @@ impl DailyGoal {
     /// Returns the numeric target value for this daily goal.
     pub const fn target_value(self) -> u32 {
         match self {
+            Self::Lessons(count) => count,
             Self::Cards(count) => count,
             Self::Minutes(minutes) => minutes,
         }
@@ -104,6 +115,7 @@ impl DailyGoal {
     /// Reconstructs a [`DailyGoal`] from persisted database columns.
     pub fn from_parts(kind: &str, value: u32) -> Result<Self> {
         match kind.trim() {
+            "Lessons" => Ok(Self::Lessons(value)),
             "Cards" => Ok(Self::Cards(value)),
             "Minutes" => Ok(Self::Minutes(value)),
             other => bail!("Unknown daily goal kind '{other}'"),
@@ -124,6 +136,9 @@ pub struct DailyStreak {
     pub cards_practiced_today: u32,
     /// Minutes practiced on `last_practice_date`.
     pub minutes_practiced_today: u32,
+    /// Completed adaptive Daily Lessons on `last_practice_date`.
+    #[serde(default)]
+    pub lessons_completed_today: u32,
     /// Calendar date of the most recent practice activity.
     pub last_practice_date: Option<NaiveDate>,
     /// Active daily target used for progress tracking.
@@ -140,10 +155,12 @@ impl DailyStreak {
         let Some(last_date) = self.last_practice_date else {
             let changed = self.current_streak_days != 0
                 || self.cards_practiced_today != 0
-                || self.minutes_practiced_today != 0;
+                || self.minutes_practiced_today != 0
+                || self.lessons_completed_today != 0;
             self.current_streak_days = 0;
             self.cards_practiced_today = 0;
             self.minutes_practiced_today = 0;
+            self.lessons_completed_today = 0;
             return changed;
         };
 
@@ -159,6 +176,10 @@ impl DailyStreak {
         }
         if self.minutes_practiced_today != 0 {
             self.minutes_practiced_today = 0;
+            changed = true;
+        }
+        if self.lessons_completed_today != 0 {
+            self.lessons_completed_today = 0;
             changed = true;
         }
         if elapsed_days > 1 && self.current_streak_days != 0 {
@@ -188,12 +209,46 @@ impl DailyStreak {
                 self.current_streak_days = self.current_streak_days.saturating_add(1);
                 self.cards_practiced_today = cards_completed;
                 self.minutes_practiced_today = minutes_spent;
+                self.lessons_completed_today = 0;
                 self.last_practice_date = Some(date);
             }
             Some(prev_date) if date < prev_date => {}
             _ => {
                 self.current_streak_days = 1;
                 self.cards_practiced_today = cards_completed;
+                self.minutes_practiced_today = minutes_spent;
+                self.lessons_completed_today = 0;
+                self.last_practice_date = Some(date);
+            }
+        }
+
+        if self.current_streak_days > self.longest_streak_days {
+            self.longest_streak_days = self.current_streak_days;
+        }
+    }
+
+    /// Records a completed adaptive Daily Lesson for `date` and updates streak counters.
+    pub fn record_lesson_completed(&mut self, date: NaiveDate, minutes_spent: u32) {
+        self.total_sessions = self.total_sessions.saturating_add(1);
+
+        match self.last_practice_date {
+            Some(prev_date) if date == prev_date => {
+                self.lessons_completed_today = self.lessons_completed_today.saturating_add(1);
+                self.minutes_practiced_today =
+                    self.minutes_practiced_today.saturating_add(minutes_spent);
+            }
+            Some(prev_date) if date.signed_duration_since(prev_date).num_days() == 1 => {
+                self.current_streak_days = self.current_streak_days.saturating_add(1);
+                self.lessons_completed_today = 1;
+                self.cards_practiced_today = 0;
+                self.minutes_practiced_today = minutes_spent;
+                self.last_practice_date = Some(date);
+            }
+            Some(prev_date) if date < prev_date => {}
+            _ => {
+                self.current_streak_days = 1;
+                self.lessons_completed_today = 1;
+                self.cards_practiced_today = 0;
                 self.minutes_practiced_today = minutes_spent;
                 self.last_practice_date = Some(date);
             }
@@ -213,6 +268,7 @@ impl DailyStreak {
     /// when tracking a time-based daily goal, clamped to `0.0..=1.0`.
     pub fn goal_progress_ratio_with_minutes(&self, minutes_practiced_today: u32) -> f32 {
         let (done, target) = match self.daily_goal {
+            DailyGoal::Lessons(goal) => (self.lessons_completed_today, goal),
             DailyGoal::Cards(goal) => (self.cards_practiced_today, goal),
             DailyGoal::Minutes(goal) => (minutes_practiced_today, goal),
         };
@@ -222,7 +278,7 @@ impl DailyStreak {
         (done as f32 / target as f32).clamp(0.0, 1.0)
     }
 
-    /// Formats today's daily goal fraction (e.g. `"4 / 10 cards"` or `"5 / 15 min"`).
+    /// Formats today's daily goal fraction (e.g. `"1 / 1 lessons"` or `"5 / 15 min"`).
     pub fn goal_progress_label(&self) -> String {
         self.goal_progress_label_with_minutes(self.minutes_practiced_today)
     }
@@ -231,6 +287,9 @@ impl DailyStreak {
     /// a time-based daily goal.
     pub fn goal_progress_label_with_minutes(&self, minutes_practiced_today: u32) -> String {
         match self.daily_goal {
+            DailyGoal::Lessons(target) => {
+                format!("{} / {} lessons", self.lessons_completed_today, target)
+            }
             DailyGoal::Cards(target) => {
                 format!("{} / {} cards", self.cards_practiced_today, target)
             }
@@ -243,6 +302,7 @@ impl DailyStreak {
     /// Returns `true` when today's practice meets or exceeds `daily_goal`.
     pub fn is_daily_goal_met(&self) -> bool {
         match self.daily_goal {
+            DailyGoal::Lessons(goal) => self.lessons_completed_today >= goal,
             DailyGoal::Cards(goal) => self.cards_practiced_today >= goal,
             DailyGoal::Minutes(goal) => self.minutes_practiced_today >= goal,
         }
@@ -529,7 +589,10 @@ mod tests {
 
     #[test]
     fn daily_streak_updates_consecutive_same_day_and_gap_resets() {
-        let mut streak = DailyStreak::default();
+        let mut streak = DailyStreak {
+            daily_goal: DailyGoal::Cards(10),
+            ..DailyStreak::default()
+        };
         let day1 = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap_or(NaiveDate::MIN);
         let day2 = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap_or(NaiveDate::MIN);
         let day5 = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap_or(NaiveDate::MIN);

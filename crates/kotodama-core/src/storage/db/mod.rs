@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod byor_corpus;
 mod migrations;
+mod skill_profile;
 mod sync;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1026,6 +1028,7 @@ impl KotodamaDb {
     /// Loads dashboard analytics while reconciling daily goal and streak counters against `today`.
     pub fn load_dashboard_snapshot_for_date(&self, today: NaiveDate) -> Result<DashboardSnapshot> {
         let streak = self.reconcile_daily_streak_for_date(today)?;
+        let skill_profile = self.load_skill_profile()?;
         let reviews = self.list_review_logs(None)?;
         let kana_stats = self.list_all_kana_stats()?;
         let pitch_error_logs = self.list_pitch_error_logs()?;
@@ -1060,6 +1063,7 @@ impl KotodamaDb {
             kana_stats,
             card_pitch_summaries,
             pitch_error_logs,
+            skill_profile,
         })
     }
 
@@ -1210,6 +1214,9 @@ impl KotodamaDb {
             .context("Failed to clear review_logs during progress reset")?;
         tx.execute("DELETE FROM fsrs_card_states", [])
             .context("Failed to clear fsrs_card_states during progress reset")?;
+        tx.execute("DELETE FROM skill_mastery", [])
+            .context("Failed to clear skill_mastery during progress reset")?;
+        skill_profile::save_skill_profile_conn(&tx, &crate::models::LearnerSkillProfile::new())?;
 
         let fresh_streak = DailyStreak {
             daily_goal,
@@ -1441,8 +1448,8 @@ fn summarize_card_pitch_logs(logs: &[PitchErrorLogEntry]) -> Vec<CardPitchSummar
 fn load_daily_streak_conn(conn: &Connection) -> Result<DailyStreak> {
     conn.query_row(
         "SELECT current_streak_days, longest_streak_days, total_sessions,
-                cards_practiced_today, minutes_practiced_today, last_practice_date,
-                daily_goal_kind, daily_goal_value
+                cards_practiced_today, minutes_practiced_today, lessons_completed_today,
+                last_practice_date, daily_goal_kind, daily_goal_value
          FROM daily_streak
          WHERE id = 1",
         [],
@@ -1452,9 +1459,10 @@ fn load_daily_streak_conn(conn: &Connection) -> Result<DailyStreak> {
             let total_sessions = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
             let cards_practiced_today = u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
             let minutes_practiced_today = u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
-            let last_practice_raw: Option<String> = row.get(5)?;
-            let goal_kind: String = row.get(6)?;
-            let goal_value = u32::try_from(row.get::<_, i64>(7)?).unwrap_or(10);
+            let lessons_completed_today = u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+            let last_practice_raw: Option<String> = row.get(6)?;
+            let goal_kind: String = row.get(7)?;
+            let goal_value = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(1);
 
             Ok((
                 current_streak_days,
@@ -1462,6 +1470,7 @@ fn load_daily_streak_conn(conn: &Connection) -> Result<DailyStreak> {
                 total_sessions,
                 cards_practiced_today,
                 minutes_practiced_today,
+                lessons_completed_today,
                 last_practice_raw,
                 goal_kind,
                 goal_value,
@@ -1476,6 +1485,7 @@ fn load_daily_streak_conn(conn: &Connection) -> Result<DailyStreak> {
             total_sessions,
             cards_practiced_today,
             minutes_practiced_today,
+            lessons_completed_today,
             last_practice_raw,
             goal_kind,
             goal_value,
@@ -1491,6 +1501,7 @@ fn load_daily_streak_conn(conn: &Connection) -> Result<DailyStreak> {
                 total_sessions,
                 cards_practiced_today,
                 minutes_practiced_today,
+                lessons_completed_today,
                 last_practice_date,
                 daily_goal,
             })
@@ -1510,10 +1521,11 @@ fn save_daily_streak_conn(conn: &Connection, streak: &DailyStreak) -> Result<()>
              total_sessions = ?3,
              cards_practiced_today = ?4,
              minutes_practiced_today = ?5,
-             last_practice_date = ?6,
-             daily_goal_kind = ?7,
-             daily_goal_value = ?8,
-             updated_at_ms = ?9
+             lessons_completed_today = ?6,
+             last_practice_date = ?7,
+             daily_goal_kind = ?8,
+             daily_goal_value = ?9,
+             updated_at_ms = ?10
          WHERE id = 1",
         params![
             i64::from(streak.current_streak_days),
@@ -1521,6 +1533,7 @@ fn save_daily_streak_conn(conn: &Connection, streak: &DailyStreak) -> Result<()>
             i64::try_from(streak.total_sessions).unwrap_or(i64::MAX),
             i64::from(streak.cards_practiced_today),
             i64::from(streak.minutes_practiced_today),
+            i64::from(streak.lessons_completed_today),
             last_date,
             streak.daily_goal.kind_str(),
             i64::from(streak.daily_goal.target_value()),

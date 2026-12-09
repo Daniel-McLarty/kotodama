@@ -490,6 +490,9 @@ pub struct DashboardSnapshot {
     pub card_pitch_summaries: Vec<CardPitchSummary>,
     /// Detailed per-review pitch error logs ordered newest first.
     pub pitch_error_logs: Vec<PitchErrorLogEntry>,
+    /// Sync-safe Learner Skill Profile tracking rolling mastery and sentence length ceiling.
+    #[serde(default)]
+    pub skill_profile: super::LearnerSkillProfile,
 }
 
 impl DashboardSnapshot {
