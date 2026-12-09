@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{Local, Utc};
@@ -17,7 +18,7 @@ use kotodama_core::models::{
     FsrsCardState, FsrsRating, MicLevelSnapshot, MoraAttempt, MoraTargetResolution,
     PhonemeModelStatus, PitchExtractionConfig, PracticeEvaluationResult, PracticeMode,
     PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview, ReferenceMoraAlignment,
-    ScoreThresholds, VadConfig,
+    ReferenceRealization, ReferenceVerificationRecord, ScoreThresholds, VadConfig,
 };
 use kotodama_core::scoring::card_targets;
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
@@ -25,6 +26,7 @@ use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
 use kotodama_core::scoring::mora::{MoraScorer, PhonemeCtcMoraScorer};
 use kotodama_core::scoring::pitch;
 use kotodama_core::scoring::practice as scoring_practice;
+use kotodama_core::scoring::verifier;
 use kotodama_core::storage::db::KotodamaDb;
 use crate::ui::handlers::resolve_media_dir_for_source;
 use crate::ui::messages::{Message, PreparedPracticeDeck};
@@ -39,6 +41,7 @@ pub(crate) struct PracticeEvaluationInput<'a> {
     pub scored_audio: DecodedAudio,
     pub reference_audio: Option<DecodedAudio>,
     pub reference_path: Option<PathBuf>,
+    pub reference_realization: Option<ReferenceRealization>,
     pub thresholds: &'a ScoreThresholds,
     pub duration_ms: u64,
     pub mora_scorer: Option<&'a dyn MoraScorer>,
@@ -120,9 +123,10 @@ impl KotodamaApp {
                 }
                 self.practice_state.is_decoding_reference = false;
                 match result {
-                    Ok((decoded, contour)) => {
+                    Ok((decoded, contour, verification)) => {
                         self.practice_state.reference_audio = Some(decoded);
                         self.practice_state.reference_contour = contour;
+                        self.practice_state.reference_verification = verification;
                         self.practice_state.reference_audio_error = None;
                     }
                     Err(err_msg) => {
@@ -640,19 +644,31 @@ impl KotodamaApp {
     }
 
     fn launch_reference_decode_task(&mut self) -> Task<Message> {
-        let Some(card) = self.practice_state.current_card() else {
+        let Some(card) = self.practice_state.current_card().cloned() else {
             return Task::none();
         };
         let generation = self.practice_state.card_generation;
         let clip = self.practice_state.target_clip;
-        let path_result = self.resolve_practice_card_audio_path(card, clip);
+        let media_dir = self.resolve_active_media_dir();
+        let db_path = self.resolve_db_path_opt();
+        let scorer = self.phoneme_scorer.clone();
+        let path_result = self.resolve_practice_card_audio_path(&card, clip);
 
         match path_result {
             Ok(audio_path) => {
                 self.practice_state.is_decoding_reference = true;
                 self.practice_state.reference_audio_error = None;
                 Task::perform(
-                    run_blocking(move || decode_reference_with_contour(&audio_path)),
+                    run_blocking(move || {
+                        decode_reference_with_contour_and_verify(
+                            &audio_path,
+                            card,
+                            clip,
+                            media_dir,
+                            db_path,
+                            scorer,
+                        )
+                    }),
                     move |result| Message::PracticeReferenceDecoded { generation, result },
                 )
             }
@@ -787,6 +803,11 @@ impl KotodamaApp {
 
                 let thresholds = self.settings.score_thresholds.clone();
                 let ref_audio = self.practice_state.reference_audio.clone();
+                let ref_realization = self
+                    .practice_state
+                    .reference_verification
+                    .as_ref()
+                    .and_then(|v| v.reference_realization.clone());
                 let ref_path = self
                     .resolve_practice_card_audio_path(&card, self.practice_state.target_clip)
                     .ok();
@@ -825,6 +846,7 @@ impl KotodamaApp {
                             scored_audio,
                             reference_audio: ref_audio,
                             reference_path: ref_path,
+                            reference_realization: ref_realization,
                             thresholds: &thresholds,
                             duration_ms,
                             mora_scorer: scorer_ref,
@@ -1023,9 +1045,18 @@ pub(crate) fn practice_keyboard_event(
     practice::map_key_to_shortcut(&key, physical_key, modifiers).map(Message::PracticeKeyShortcut)
 }
 
-fn decode_reference_with_contour(
+fn decode_reference_with_contour_and_verify(
     audio_path: &Path,
-) -> anyhow::Result<(DecodedAudio, Option<ReferenceContourPreview>)> {
+    mut card: AnkiCard,
+    clip: PracticeTargetClip,
+    media_dir: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
+) -> anyhow::Result<(
+    DecodedAudio,
+    Option<ReferenceContourPreview>,
+    Option<ReferenceVerificationRecord>,
+)> {
     let decoded = playback::decode_audio_file(audio_path)?;
     let contour = dsp::extract_f0_contour(&decoded, &PitchExtractionConfig::default())
         .ok()
@@ -1034,7 +1065,39 @@ fn decode_reference_with_contour(
             semitones,
             median_hz,
         });
-    Ok((decoded, contour))
+
+    let verification = match (media_dir.as_deref(), scorer.as_deref()) {
+        (Some(dir), Some(active_scorer)) => {
+            let mut db = db_path.as_deref().and_then(|p| KotodamaDb::open(p).ok());
+            let record = verifier::verify_card_clip_cached(
+                &mut card,
+                clip,
+                dir,
+                active_scorer,
+                db.as_ref(),
+                Some(&decoded),
+            );
+            if let (Some(rec), Some(conn)) = (record.as_ref(), db.as_mut())
+                && !rec.passed
+            {
+                let reason = rec
+                    .issues
+                    .iter()
+                    .map(|issue| issue.summary())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let _ = conn.apply_canonical_auto_exclusions(
+                    &card.deck_name,
+                    &[(card.card_id, card.display_label(), reason)],
+                    &HashSet::new(),
+                );
+            }
+            record
+        }
+        _ => None,
+    };
+
+    Ok((decoded, contour, verification))
 }
 
 fn load_card_fsrs_context(
@@ -1113,6 +1176,18 @@ pub(crate) fn evaluate_practice_take(
         }
     }
 
+    let reference_units = input
+        .reference_realization
+        .as_ref()
+        .map(|r| r.mora_units.clone())
+        .filter(|units| !units.is_empty())
+        .or_else(|| {
+            ref_alignment
+                .as_ref()
+                .and_then(|a| a.derived_mora_units.clone())
+                .filter(|units| !units.is_empty())
+        });
+
     let mora_evaluation = match input.mode {
         PracticeMode::MoraPurity | PracticeMode::CombinedShadowing => {
             let scorer = input.mora_scorer.ok_or_else(|| {
@@ -1121,14 +1196,19 @@ pub(crate) fn evaluate_practice_take(
                 )
             })?;
             match &resolution {
-                MoraTargetResolution::Ready { kana, is_sentence, canonical } => {
-                    Some(scorer.score_morae(&kotodama_core::models::MoraScoreRequest {
+                MoraTargetResolution::Ready {
+                    kana,
+                    is_sentence,
+                    canonical,
+                } => {
+                    let req = kotodama_core::models::MoraScoreRequest {
                         target_kana_sequence: kana.clone(),
                         is_sentence: *is_sentence,
                         target_mora_units: None,
                         canonical_utterance: canonical.clone(),
                         user_audio: input.scored_audio.clone(),
-                    })?)
+                    };
+                    Some(scorer.score_morae_dual_target(&req, reference_units.as_deref())?)
                 }
                 MoraTargetResolution::DeriveFromReferenceAudio { .. } => {
                     let align = ref_alignment.as_ref().ok_or_else(|| {
@@ -1192,15 +1272,31 @@ pub(crate) fn evaluate_practice_take(
                                     .flatten()
                             }),
                     });
-                let canonical_ref = match &resolution {
+
+                let mut active_ref_spans = ref_align.mora_spans.clone();
+                let mut canonical_ref = match &resolution {
                     MoraTargetResolution::Ready { canonical, .. } => canonical.as_ref(),
                     MoraTargetResolution::DeriveFromReferenceAudio { .. } => None,
                 };
+                if let (Some(u_spans), Some(ref_units)) =
+                    (user_spans.as_ref(), reference_units.as_deref())
+                    && u_spans.len() != active_ref_spans.len()
+                    && u_spans.len() == ref_units.len()
+                    && let Ok(Some(realigned_ref)) = scorer.align_derived_morae(
+                        ref_units,
+                        ref_buf,
+                        input.target_clip == PracticeTargetClip::Sentence,
+                    )
+                {
+                    active_ref_spans = realigned_ref;
+                    canonical_ref = None;
+                }
+
                 Some(pitch::score_pitch_with_canonical_mora_alignment(
                     ref_buf,
                     &input.scored_audio,
                     &pitch_cfg,
-                    Some(&ref_align.mora_spans),
+                    Some(&active_ref_spans),
                     user_spans.as_deref(),
                     canonical_ref,
                 )?)

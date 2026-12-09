@@ -282,6 +282,7 @@ impl KotodamaApp {
         };
 
         let reset_progress_card = self.render_reset_progress_card(colors);
+        let factory_reset_card = self.render_factory_reset_card(colors);
 
         column![
             deck_sync_card,
@@ -292,7 +293,8 @@ impl KotodamaApp {
             ergonomics_card,
             exclusions_card,
             fsrs_card,
-            reset_progress_card
+            reset_progress_card,
+            factory_reset_card
         ]
         .spacing(18)
         .width(Length::Fill)
@@ -466,6 +468,28 @@ impl KotodamaApp {
             .into()
     }
 
+    fn render_factory_reset_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        container(
+            column![
+                text("Factory Reset & Restart")
+                    .size(18)
+                    .color(colors.text_primary),
+                text("Wipe all local SQLite databases, connected deck configurations, pairing tokens, verification caches, and settings, then restart Kotodama cleanly to the first-run setup screen.")
+                    .size(14)
+                    .color(colors.text_muted),
+                button(text("Factory Reset & Restart...").size(14))
+                    .padding([10, 18])
+                    .style(theme::danger_button_style)
+                    .on_press_maybe((!self.is_factory_resetting).then_some(Message::OpenFactoryResetModal)),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style)
+        .into()
+    }
+
     fn render_deck_sync_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
         let mut header = row![
             text("Anki Deck & Incremental Sync")
@@ -585,6 +609,30 @@ impl KotodamaApp {
                         .style(theme::primary_button_style)
                         .on_press(Message::OpenSetupModal),
                 );
+        }
+
+        if let Some(progress) = &self.sync_progress {
+            body = body.push(setup::render_staged_progress_block(progress, colors));
+        }
+
+        if let Some(bg) = &self.bg_verification_progress
+            && bg.total > 0
+        {
+            body = body.push(
+                container(
+                    row![
+                        text(format!(
+                            "Background reference verification: {} / {} cards",
+                            bg.completed, bg.total
+                        ))
+                        .size(12)
+                        .color(colors.text_muted),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .style(theme::badge_style(colors.card_muted, colors.border)),
+            );
         }
 
         if let Some(status) = &self.last_deck_sync_status {

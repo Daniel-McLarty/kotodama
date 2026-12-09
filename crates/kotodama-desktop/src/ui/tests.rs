@@ -820,6 +820,7 @@ fn practice_take_scoring_evaluates_synthetic_audio_across_all_modes() -> anyhow:
             thresholds: &thresholds,
             duration_ms: 500,
             mora_scorer: Some(&scorer),
+            reference_realization: None,
         })?;
         assert_eq!(eval.card_id, 3);
         assert_eq!(eval.mode, mode);
@@ -1183,6 +1184,7 @@ fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_on
         thresholds: &thresholds,
         duration_ms: 500,
         mora_scorer: None,
+        reference_realization: None,
     })?;
     assert!(
         pitch_only
@@ -1203,6 +1205,7 @@ fn phoneme_model_download_lifecycle_handles_progress_cancel_offline_and_pitch_on
             thresholds: &thresholds,
             duration_ms: 500,
             mora_scorer: None,
+            reference_realization: None,
         })
         .is_err()
     );
@@ -1308,6 +1311,7 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
             thresholds: &thresholds,
             duration_ms: 600,
             mora_scorer: Some(&scorer),
+            reference_realization: None,
         })?;
         let mora_eval = eval
             .mora_evaluation
@@ -1334,6 +1338,7 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         thresholds: &thresholds,
         duration_ms: 600,
         mora_scorer: Some(&scorer),
+        reference_realization: None,
     })?;
     let derived_mora_eval = derived_mora
         .mora_evaluation
@@ -1356,6 +1361,7 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         thresholds: &thresholds,
         duration_ms: 600,
         mora_scorer: Some(&scorer),
+        reference_realization: None,
     })?;
     assert!(pitch_only.pitch_analysis.is_some());
 
@@ -1372,6 +1378,7 @@ fn evaluate_practice_take_scores_sentence_kana_when_sentence_clip_selected() -> 
         thresholds: &thresholds,
         duration_ms: 600,
         mora_scorer: Some(&scorer),
+        reference_realization: None,
     });
     assert!(missing_ref.is_err());
 
@@ -1477,6 +1484,7 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
             thresholds: &thresholds,
             duration_ms: 1600,
             mora_scorer: Some(&scorer),
+            reference_realization: None,
         })?;
 
         if mode != PracticeMode::PitchAccent {
@@ -1521,6 +1529,7 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
             thresholds: &thresholds,
             duration_ms: 600,
             mora_scorer: Some(&scorer),
+            reference_realization: None,
         })?;
         let mora_pitch = word_eval
             .pitch_analysis
@@ -1542,6 +1551,7 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
         thresholds: &thresholds,
         duration_ms: 1600,
         mora_scorer: Some(&scorer),
+        reference_realization: None,
     })?;
     let mut app = KotodamaApp::default();
     let _ = app.update(Message::CloseSetupModal);
@@ -1906,5 +1916,215 @@ fn canonical_auto_exclusion_survives_sync_outcome_and_restore_clears_reason() ->
     assert!(app.deck_workspace.excluded_entries_with_reasons_for_deck("Core 2k").is_empty());
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn staged_import_sync_and_background_verification_progress_render_cleanly() {
+    use crate::ui::messages::BackgroundVerificationOutcome;
+    use kotodama_core::models::ImportProgress;
+
+    let mut app = KotodamaApp {
+        show_setup_modal: true,
+        ..KotodamaApp::default()
+    };
+    app.setup_state.is_busy = true;
+    let _ = app.update(Message::DeckImportProgress(ImportProgress {
+        stage_label: "Validating audio files".to_string(),
+        completed: 12,
+        total: 40,
+    }));
+    assert_eq!(
+        app.setup_state
+            .import_progress
+            .as_ref()
+            .map(|p| (p.completed, p.total)),
+        Some((12, 40))
+    );
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+
+    app.show_setup_modal = false;
+    app.active_tab = NavTab::Settings;
+    app.is_syncing_deck = true;
+    let _ = app.update(Message::DeckSyncProgress(ImportProgress {
+        stage_label: "Saving deck to database".to_string(),
+        completed: 1,
+        total: 1,
+    }));
+    assert_eq!(
+        app.sync_progress.as_ref().map(|p| (p.completed, p.total)),
+        Some((1, 1))
+    );
+
+    let _ = app.update(Message::BackgroundVerificationProgress(ImportProgress {
+        stage_label: "Verifying audio".to_string(),
+        completed: 5,
+        total: 20,
+    }));
+    assert_eq!(
+        app.bg_verification_progress
+            .as_ref()
+            .map(|p| (p.completed, p.total)),
+        Some((5, 20))
+    );
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+
+    let _ = app.update(Message::BackgroundVerificationCompleted(Ok(
+        BackgroundVerificationOutcome {
+            deck_name: "Core 2k".to_string(),
+            verified_clips: 20,
+            auto_excluded_cards: 0,
+        },
+    )));
+    assert!(app.bg_verification_progress.is_none());
+}
+
+#[test]
+fn factory_reset_modal_toggles_model_deletion_and_keeps_reset_progress_independent() {
+    let mut app = KotodamaApp {
+        active_tab: NavTab::Settings,
+        ..KotodamaApp::default()
+    };
+
+    let _ = app.update(Message::OpenResetProgressModal);
+    assert!(app.show_reset_progress_modal);
+    assert!(!app.show_factory_reset_modal);
+    let _ = app.update(Message::CloseResetProgressModal);
+    assert!(!app.show_reset_progress_modal);
+
+    let _ = app.update(Message::OpenFactoryResetModal);
+    assert!(app.show_factory_reset_modal);
+    assert!(!app.show_reset_progress_modal);
+    assert!(!app.factory_reset_delete_models);
+
+    let _ = app.update(Message::ToggleFactoryResetDeleteModels(true));
+    assert!(app.factory_reset_delete_models);
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+
+    let _ = app.update(Message::CloseFactoryResetModal);
+    assert!(!app.show_factory_reset_modal);
+    assert!(!app.factory_reset_delete_models);
+}
+
+#[test]
+fn practice_evaluation_dual_target_accepts_reference_alternative_reading() -> anyhow::Result<()> {
+    use kotodama_core::models::{DerivedMoraUnit, PitchLevel, ReferenceRealization};
+
+    struct NanPhonemeCtcBackend;
+    impl PhonemeCtcBackend for NanPhonemeCtcBackend {
+        fn name(&self) -> &'static str {
+            "nan-ctc-backend"
+        }
+
+        fn infer_logits(&self, _mono_16khz: &[f32]) -> anyhow::Result<CtcLogitsMatrix> {
+            let vocab = vec![
+                "PAD".to_string(),
+                "n".to_string(),
+                "a".to_string(),
+                "i".to_string(),
+                "N".to_string(),
+            ];
+            let seq = [0_usize, 1, 1, 2, 2, 0, 4, 4, 0];
+            let mut logits = vec![-6.0_f32; seq.len() * vocab.len()];
+            for (t, &tok) in seq.iter().enumerate() {
+                logits[t * vocab.len() + tok] = 6.0;
+            }
+            CtcLogitsMatrix::new(seq.len(), vocab.len(), logits, vocab, 0)
+        }
+    }
+
+    fn make_hl_audio(duration_ms: usize) -> DecodedAudio {
+        let rate = 16_000_u32;
+        let len = (rate as usize * duration_ms) / 1000;
+        let mut samples = Vec::with_capacity(len);
+        let mut phase = 0.0_f32;
+        for i in 0..len {
+            let freq = if i < len / 2 { 210.0 } else { 150.0 };
+            phase += std::f32::consts::TAU * freq / rate as f32;
+            samples.push(phase.sin() * 0.4);
+        }
+        DecodedAudio {
+            samples,
+            sample_rate: rate,
+            channels: 1,
+        }
+    }
+
+    let scorer = PhonemeCtcMoraScorer::new(NanPhonemeCtcBackend);
+    let card = sample_practice_card(9901, "何", "なに");
+    let thresholds = ScoreThresholds::default();
+    let user_audio = make_hl_audio(500);
+    let ref_audio = make_hl_audio(500);
+
+    let canonical_only = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::CombinedShadowing,
+        target_clip: PracticeTargetClip::Word,
+        scored_audio: user_audio.clone(),
+        reference_audio: Some(ref_audio.clone()),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 500,
+        mora_scorer: Some(&scorer),
+        reference_realization: None,
+    })?;
+
+    let realization = ReferenceRealization {
+        reference_kana: "なん".to_string(),
+        mora_units: vec![
+            DerivedMoraUnit {
+                label: "な".to_string(),
+                phonemes: vec!["n".to_string(), "a".to_string()],
+            },
+            DerivedMoraUnit {
+                label: "ん".to_string(),
+                phonemes: vec!["N".to_string()],
+            },
+        ],
+        pitch_levels: vec![Some(PitchLevel::High), Some(PitchLevel::Low)],
+    };
+
+    let dual_target = evaluate_practice_take(PracticeEvaluationInput {
+        card: &card,
+        mode: PracticeMode::CombinedShadowing,
+        target_clip: PracticeTargetClip::Word,
+        scored_audio: user_audio,
+        reference_audio: Some(ref_audio),
+        reference_path: None,
+        thresholds: &thresholds,
+        duration_ms: 500,
+        mora_scorer: Some(&scorer),
+        reference_realization: Some(realization),
+    })?;
+
+    let canonical_mora = canonical_only
+        .mora_evaluation
+        .as_ref()
+        .expect("mora evaluation expected")
+        .mora_accuracy_percent;
+    let dual_mora = dual_target
+        .mora_evaluation
+        .as_ref()
+        .expect("mora evaluation expected")
+        .mora_accuracy_percent;
+
+    assert!(
+        dual_mora > canonical_mora,
+        "dual-target should score alternative なん reading higher than canonical-only なに ({dual_mora} vs {canonical_mora})",
+    );
+    assert!(dual_mora >= 85.0);
+    assert!(dual_target.breakdown.combined_score_percent >= 85.0);
     Ok(())
 }

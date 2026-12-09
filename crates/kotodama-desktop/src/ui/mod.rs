@@ -92,6 +92,7 @@ impl KotodamaApp {
             && !self.show_setup_modal
             && !self.show_about_modal
             && !self.show_reset_progress_modal
+            && !self.show_factory_reset_modal
             && !self.show_pairing_modal
         {
             subs.push(iced::event::listen_with(practice_keyboard_event));
@@ -199,6 +200,9 @@ impl KotodamaApp {
         if self.show_reset_progress_modal {
             layers.push(opaque(self.render_reset_progress_modal(colors)));
         }
+        if self.show_factory_reset_modal {
+            layers.push(opaque(self.render_factory_reset_modal(colors)));
+        }
         if self.show_pairing_modal {
             layers.push(opaque(self.render_pairing_modal(colors)));
         }
@@ -229,30 +233,47 @@ impl KotodamaApp {
             ThemePreference::Dark => "Theme: Dark".to_string(),
         };
 
-        container(
-            row![
-                column![
-                    text(self.active_tab.label())
-                        .size(22)
-                        .color(colors.text_primary),
-                    text(self.active_tab.subtitle())
-                        .size(13)
-                        .color(colors.text_muted),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                button(text(toggle_label).size(13))
-                    .padding([8, 14])
-                    .style(theme::secondary_button_style)
-                    .on_press(Message::CycleThemePreference),
+        let mut header_row = row![
+            column![
+                text(self.active_tab.label())
+                    .size(22)
+                    .color(colors.text_primary),
+                text(self.active_tab.subtitle())
+                    .size(13)
+                    .color(colors.text_muted),
             ]
-            .spacing(16)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([16, 28])
-        .style(theme::top_bar_style)
-        .into()
+            .spacing(2)
+            .width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        if let Some(bg) = &self.bg_verification_progress
+            && bg.total > 0
+        {
+            header_row = header_row.push(
+                container(
+                    text(format!("Verifying audio {} / {}", bg.completed, bg.total))
+                        .size(12)
+                        .color(colors.text_muted),
+                )
+                .padding([5, 10])
+                .style(theme::badge_style(colors.card_muted, colors.border)),
+            );
+        }
+
+        header_row = header_row.push(
+            button(text(toggle_label).size(13))
+                .padding([8, 14])
+                .style(theme::secondary_button_style)
+                .on_press(Message::CycleThemePreference),
+        );
+
+        container(header_row)
+            .width(Length::Fill)
+            .padding([16, 28])
+            .style(theme::top_bar_style)
+            .into()
     }
 
     fn render_sidebar(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {

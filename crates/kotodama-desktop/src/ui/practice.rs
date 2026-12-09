@@ -21,7 +21,7 @@ use kotodama_core::models::{
     PhonemeModelStatus, PitchLevel, PitchTransition, PlaybackSpeed, PracticeDeckStatus,
     PracticeEvaluationResult, PracticeMicViewState, PracticeMode, PracticeSessionSummary,
     PracticeShortcutAction, PracticeTargetClip, RecordedTake, ReferenceContourPreview,
-    ResolvedTheme, ShadowingCountdownState,
+    ReferenceVerificationRecord, ResolvedTheme, ShadowingCountdownState,
 };
 use kotodama_core::scoring::card_targets::resolve_card_mora_target;
 use kotodama_core::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
@@ -87,6 +87,8 @@ pub struct PracticeState {
     pub reference_audio: Option<DecodedAudio>,
     /// Cached normalized `F0` contour for the active card's selected reference clip.
     pub reference_contour: Option<ReferenceContourPreview>,
+    /// Cached or lazily computed reference verification record containing the native realization.
+    pub reference_verification: Option<ReferenceVerificationRecord>,
     /// Whether reference decoding and `F0` extraction are running in the background.
     pub is_decoding_reference: bool,
     /// Non-fatal reference audio decode error for the active card, if any.
@@ -144,6 +146,7 @@ impl Default for PracticeState {
             take_generation: 0,
             reference_audio: None,
             reference_contour: None,
+            reference_verification: None,
             is_decoding_reference: false,
             reference_audio_error: None,
             is_playing_reference: false,
@@ -228,6 +231,7 @@ impl PracticeState {
         self.countdown_started_at = None;
         self.reference_audio = None;
         self.reference_contour = None;
+        self.reference_verification = None;
         self.is_decoding_reference = false;
         self.reference_audio_error = None;
         self.is_playing_reference = false;

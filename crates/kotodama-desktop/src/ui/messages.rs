@@ -7,10 +7,10 @@ use std::sync::Arc;
 use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, CsvExportReport, DailyStreak, DashboardSnapshot,
     DashboardTimeRange, DecodedAudio, DeckConfig, DeckSyncReport, FsrsCardState, FsrsRating,
-    FsrsSchedulingOutcome, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
+    FsrsSchedulingOutcome, ImportProgress, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
     PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeMode,
-    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview, ScoreThresholds,
-    ThemePreference,
+    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview,
+    ReferenceVerificationRecord, ScoreThresholds, ThemePreference,
 };
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -45,6 +45,17 @@ pub(crate) struct PreparedPracticeDeck {
     pub first_fsrs: Option<FsrsCardState>,
     /// Prospective day intervals `[Again, Hard, Good, Easy]` for the first card.
     pub first_previews: [u32; 4],
+}
+
+/// Summary emitted when low-priority background reference audio verification finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundVerificationOutcome {
+    /// Owning deck name whose clips were verified.
+    pub deck_name: String,
+    /// Number of newly verified clips recorded in SQLite.
+    pub verified_clips: usize,
+    /// Number of newly auto-excluded cards flagged as true GIGO mismatches.
+    pub auto_excluded_cards: usize,
 }
 
 /// Top-level UI messages handled by [`crate::ui::KotodamaApp`].
@@ -153,6 +164,8 @@ pub enum Message {
     AudioPlaybackFinished(Result<(), String>),
     /// Validates and imports all graduated cards for the mapped deck, then saves config.
     ValidateAndSaveDeck,
+    /// Receives staged progress updates during initial deck import and audio validation.
+    DeckImportProgress(ImportProgress),
     /// Receives the validated deck config, learned cards, and SQLite sync report.
     DeckImportCompleted(Result<(DeckConfig, Vec<AnkiCard>, DeckSyncReport), String>),
     /// Opens the Anki deck onboarding / management modal overlay.
@@ -161,8 +174,14 @@ pub enum Message {
     CloseSetupModal,
     /// Triggers an incremental Anki sync for the active deck while preserving FSRS history.
     SyncActiveDeckFromAnki,
+    /// Receives staged progress updates during incremental Anki deck sync.
+    DeckSyncProgress(ImportProgress),
     /// Receives the outcome of an incremental Anki deck sync.
     DeckSyncCompleted(Result<DeckSyncOutcome, String>),
+    /// Receives low-priority background reference verification progress updates.
+    BackgroundVerificationProgress(ImportProgress),
+    /// Receives completion notification from the low-priority background reference verifier.
+    BackgroundVerificationCompleted(Result<BackgroundVerificationOutcome, String>),
     /// Toggles automatic Anki sync checking on application launch.
     ToggleAutoSyncOnLaunch(bool),
     /// Excludes the currently previewed card from Kotodama practice queues.
@@ -203,12 +222,19 @@ pub enum Message {
     PracticeStartShadowFlow,
     /// Decodes (if needed) and plays the active card's reference audio clip.
     PracticePlayReference,
-    /// Receives decoded reference audio and optional precomputed `F0` contour.
+    /// Receives decoded reference audio, optional precomputed `F0` contour, and lazy verification record.
     PracticeReferenceDecoded {
         /// Card generation token preventing stale updates across card switches.
         generation: u64,
-        /// Decoded PCM audio and optional normalized pitch contour.
-        result: Result<(DecodedAudio, Option<ReferenceContourPreview>), String>,
+        /// Decoded PCM audio, optional normalized pitch contour, and cached/lazy verification record.
+        result: Result<
+            (
+                DecodedAudio,
+                Option<ReferenceContourPreview>,
+                Option<ReferenceVerificationRecord>,
+            ),
+            String,
+        >,
     },
     /// Receives completion notification for reference audio playback.
     PracticeReferencePlaybackFinished {
@@ -307,6 +333,16 @@ pub enum Message {
     ConfirmResetProgress,
     /// Receives the completion result of resetting all local pronunciation progress.
     ResetProgressCompleted(Result<DailyStreak, String>),
+    /// Opens the Factory Reset & Restart confirmation modal in Settings.
+    OpenFactoryResetModal,
+    /// Closes the Factory Reset & Restart confirmation modal.
+    CloseFactoryResetModal,
+    /// Toggles whether Factory Reset also deletes downloaded ML models and dictionary caches.
+    ToggleFactoryResetDeleteModels(bool),
+    /// Shuts down active services/DB handles, deletes all Kotodama data, and restarts the app.
+    ConfirmFactoryReset,
+    /// Receives the completion result of wiping Kotodama data before restarting.
+    FactoryResetCompleted(Result<(), String>),
     /// Enables or disables the embedded Desktop Local WiFi Sync HTTP/mDNS server.
     ToggleLanSync(bool),
     /// Receives the started LAN sync server handle or startup failure message.

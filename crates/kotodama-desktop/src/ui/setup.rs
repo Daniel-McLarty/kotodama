@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, pick_list, row, space, text, text_input};
+use iced::widget::{
+    button, column, container, pick_list, progress_bar, row, space, text, text_input,
+};
 use iced::{Alignment, Element, Length};
 
 use kotodama_core::anki::{reader, validator};
 use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, AudioQualityIssue, DeckAudioReport, DeckConfig,
-    DeckSource, DeckWorkspaceConfig, FieldMapping, ResolvedTheme,
+    DeckSource, DeckWorkspaceConfig, FieldMapping, ImportProgress, ResolvedTheme,
 };
 use crate::ui::Message;
 use crate::ui::theme::{self, ThemeTokens};
@@ -90,6 +92,8 @@ pub struct SetupState {
     pub is_busy: bool,
     /// Human-readable status text describing the active background task.
     pub busy_label: Option<String>,
+    /// Live staged progress streamed during deck import and audio validation.
+    pub import_progress: Option<ImportProgress>,
     /// Whether a sample test audio clip is currently playing.
     pub is_playing_audio: bool,
     /// Whether the expandable list of excluded cards is visible in Setup.
@@ -120,6 +124,7 @@ impl Default for SetupState {
             audio_report: None,
             is_busy: false,
             busy_label: None,
+            import_progress: None,
             is_playing_audio: false,
             show_excluded_list: false,
         }
@@ -409,6 +414,39 @@ pub fn view<'a>(
         .spacing(18)
         .width(Length::Fill)
         .into()
+}
+
+/// Renders a staged import/sync progress bar with stage label and `completed / total` counter.
+pub(super) fn render_staged_progress_block<'a>(
+    progress: &ImportProgress,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let counter = if progress.total > 0 {
+        format!("{} / {}", progress.completed, progress.total)
+    } else {
+        "...".to_string()
+    };
+
+    container(
+        column![
+            row![
+                text(progress.stage_label.clone())
+                    .size(13)
+                    .color(colors.text_primary),
+                space().width(Length::Fill),
+                text(counter).size(12).color(colors.coral_text),
+            ]
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=1.0, progress.ratio())
+                .girth(8)
+                .style(theme::progress_bar_style(colors.coral)),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding([10, 14])
+    .style(theme::muted_card_style)
+    .into()
 }
 
 /// Renders an interactive list of excluded cards with individual Restore buttons and exclusion reasons.
@@ -864,71 +902,75 @@ fn render_field_mapper_card<'a>(
         .style(theme::primary_button_style)
         .on_press_maybe(can_validate_and_save.then_some(Message::ValidateAndSaveDeck));
 
-    container(
-        column![
-            text("2. Deck Picker & Note Field Mapping")
-                .size(18)
-                .color(colors.text_primary),
-            text("Map your note fields once per deck. Changes update the sample preview below immediately.")
-                .size(14)
-                .color(colors.text_muted),
-            deck_picker_row,
-            field_picker_row(
-                "Target Word / Expression",
-                required_fields,
-                selected_word,
-                "Select word field...",
-                Message::MapWordField,
-                colors,
-            ),
-            field_picker_row(
-                "Kana Reading",
-                required_fields,
-                selected_kana,
-                "Select kana field...",
-                Message::MapKanaField,
-                colors,
-            ),
-            field_picker_row(
-                "Example Sentence (Optional)",
-                Arc::clone(&optional_fields),
-                selected_sentence,
-                NONE_FIELD_OPTION,
-                Message::MapSentenceField,
-                colors,
-            ),
-            field_picker_row(
-                "Sentence Kana / Furigana (Optional)",
-                Arc::clone(&optional_fields),
-                selected_sentence_kana,
-                NONE_FIELD_OPTION,
-                Message::MapSentenceKanaField,
-                colors,
-            ),
-            field_picker_row(
-                "Word Audio [sound:...]",
-                required_fields,
-                selected_word_audio,
-                "Select word audio field...",
-                Message::MapWordAudioField,
-                colors,
-            ),
-            field_picker_row(
-                "Sentence Audio [sound:...] (Optional)",
-                optional_fields,
-                selected_sentence_audio,
-                NONE_FIELD_OPTION,
-                Message::MapSentenceAudioField,
-                colors,
-            ),
-            save_button,
-        ]
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding(20)
-    .style(theme::card_style)
-    .into()
+    let mut mapper_col = column![
+        text("2. Deck Picker & Note Field Mapping")
+            .size(18)
+            .color(colors.text_primary),
+        text("Map your note fields once per deck. Changes update the sample preview below immediately.")
+            .size(14)
+            .color(colors.text_muted),
+        deck_picker_row,
+        field_picker_row(
+            "Target Word / Expression",
+            required_fields,
+            selected_word,
+            "Select word field...",
+            Message::MapWordField,
+            colors,
+        ),
+        field_picker_row(
+            "Kana Reading",
+            required_fields,
+            selected_kana,
+            "Select kana field...",
+            Message::MapKanaField,
+            colors,
+        ),
+        field_picker_row(
+            "Example Sentence (Optional)",
+            Arc::clone(&optional_fields),
+            selected_sentence,
+            NONE_FIELD_OPTION,
+            Message::MapSentenceField,
+            colors,
+        ),
+        field_picker_row(
+            "Sentence Kana / Furigana (Optional)",
+            Arc::clone(&optional_fields),
+            selected_sentence_kana,
+            NONE_FIELD_OPTION,
+            Message::MapSentenceKanaField,
+            colors,
+        ),
+        field_picker_row(
+            "Word Audio [sound:...]",
+            required_fields,
+            selected_word_audio,
+            "Select word audio field...",
+            Message::MapWordAudioField,
+            colors,
+        ),
+        field_picker_row(
+            "Sentence Audio [sound:...] (Optional)",
+            optional_fields,
+            selected_sentence_audio,
+            NONE_FIELD_OPTION,
+            Message::MapSentenceAudioField,
+            colors,
+        ),
+        save_button,
+    ]
+    .spacing(12);
+
+    if let Some(progress) = &state.import_progress {
+        mapper_col = mapper_col.push(render_staged_progress_block(progress, colors));
+    }
+
+    container(mapper_col)
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style)
+        .into()
 }
 
 fn field_picker_row<'a, F>(

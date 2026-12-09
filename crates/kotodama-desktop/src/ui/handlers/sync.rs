@@ -275,7 +275,7 @@ impl KotodamaApp {
         }
     }
 
-    fn clear_pairing_modal_state(&mut self) {
+    pub(super) fn clear_pairing_modal_state(&mut self) {
         if let Some(handle) = &self.lan_sync_handle {
             handle.invalidate_pairing_token();
         }

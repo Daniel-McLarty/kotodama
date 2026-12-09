@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use kotodama_core::models::ResolvedTheme;
@@ -331,6 +331,77 @@ impl KotodamaApp {
                     .style(theme::text_input_style),
                 ]
                 .spacing(6),
+                row![space().width(Length::Fill), cancel_button, confirm_button]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(16)
+            .width(Length::Fill),
+        )
+        .max_width(560)
+        .width(Length::Fill)
+        .padding(24)
+        .style(theme::modal_dialog_style);
+
+        render_modal_overlay(dialog.into())
+    }
+
+    pub(super) fn render_factory_reset_modal(
+        &self,
+        colors: &'static ThemeTokens,
+    ) -> Element<'_, Message> {
+        let confirm_label = if self.is_factory_resetting {
+            "Resetting & Restarting..."
+        } else {
+            "Confirm Factory Reset & Restart"
+        };
+        let mut confirm_button = button(text(confirm_label).size(14))
+            .padding([10, 18])
+            .style(theme::danger_button_style);
+        if !self.is_factory_resetting {
+            confirm_button = confirm_button.on_press(Message::ConfirmFactoryReset);
+        }
+
+        let mut cancel_button = button(text("Cancel").size(14))
+            .padding([10, 18])
+            .style(theme::secondary_button_style);
+        if !self.is_factory_resetting {
+            cancel_button = cancel_button.on_press(Message::CloseFactoryResetModal);
+        }
+
+        let warning_box = container(
+            column![
+                text("This permanently deletes:").size(14).color(colors.danger),
+                text("• All SQLite databases (FSRS schedules, review logs, kana stats, imported cards)")
+                    .size(13)
+                    .color(colors.text_primary),
+                text("• Reference audio verification caches and file validation caches")
+                    .size(13)
+                    .color(colors.text_primary),
+                text("• All settings, deck configurations, field mappings, and LAN sync pairing tokens")
+                    .size(13)
+                    .color(colors.text_primary),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::muted_card_style);
+
+        let models_checkbox = checkbox(self.factory_reset_delete_models)
+            .label("Also delete downloaded ML models & dictionary")
+            .on_toggle(Message::ToggleFactoryResetDeleteModels);
+
+        let dialog = container(
+            column![
+                text("Factory Reset & Restart Kotodama?")
+                    .size(20)
+                    .color(colors.text_primary),
+                text("All local Kotodama data will be erased and the app will immediately relaunch into fresh first-run setup.")
+                    .size(13)
+                    .color(colors.text_muted),
+                warning_box,
+                models_checkbox,
                 row![space().width(Length::Fill), cancel_button, confirm_button]
                     .spacing(10)
                     .align_y(Alignment::Center),

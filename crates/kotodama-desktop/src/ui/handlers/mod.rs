@@ -10,7 +10,9 @@ pub(super) mod sync;
 use std::path::PathBuf;
 
 use kotodama_core::anki::reader;
-use kotodama_core::models::{AnkiCard, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport};
+use kotodama_core::models::{
+    AnkiCard, CachedAudioFileValidation, DeckAudioReport, DeckConfig, DeckSource, DeckSyncReport,
+};
 use kotodama_core::storage::db::KotodamaDb;
 use crate::ui::setup::NONE_FIELD_OPTION;
 
@@ -37,15 +39,16 @@ pub(super) fn resolve_media_dir_for_source(source: &DeckSource) -> Option<PathBu
     }
 }
 
-pub(super) fn persist_or_fallback_deck_sync(
+pub(super) fn persist_or_fallback_deck_sync_with_cache(
     db_path: Option<&std::path::Path>,
     config: &DeckConfig,
     cards: &mut Vec<AnkiCard>,
     report: DeckAudioReport,
+    audio_cache: &[CachedAudioFileValidation],
 ) -> anyhow::Result<DeckSyncReport> {
     if let Some(path) = db_path {
         let mut db = KotodamaDb::open(path)?;
-        let sync_report = db.sync_imported_deck(config, cards, &report)?;
+        let sync_report = db.sync_imported_deck_with_audio_cache(config, cards, &report, audio_cache)?;
         *cards = db.load_imported_cards(&config.deck_name)?;
         Ok(sync_report)
     } else {

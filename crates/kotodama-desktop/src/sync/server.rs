@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
@@ -112,6 +113,7 @@ pub struct LanSyncServerHandle {
     media_dir: Arc<RwLock<Option<PathBuf>>>,
     events: Arc<Mutex<Vec<LanSyncHostEvent>>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    server_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     mdns: Mutex<Option<MdnsAdvertiser>>,
 }
 
@@ -200,7 +202,7 @@ impl LanSyncServerHandle {
         let router = build_router(state);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             });
@@ -218,6 +220,7 @@ impl LanSyncServerHandle {
             media_dir,
             events,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            server_task: Mutex::new(Some(server_task)),
             mdns: Mutex::new(mdns_guard),
         })
     }
@@ -287,6 +290,19 @@ impl LanSyncServerHandle {
             && let Some(tx) = guard.take()
         {
             let _ = tx.send(());
+        }
+    }
+
+    /// Gracefully stops the embedded HTTP server and waits briefly for active handlers to finish.
+    pub async fn stop_and_wait(&self) {
+        self.stop();
+        let handle = self
+            .server_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(task) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
     }
 }

@@ -3,6 +3,8 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use chrono::Local;
 use iced::Task;
@@ -10,7 +12,7 @@ use iced::Task;
 use kotodama_core::models::{DailyGoal, DashboardSnapshot, NavTab, PhonemeModelStatus};
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
-use kotodama_core::storage::db::KotodamaDb;
+use kotodama_core::storage::{self, FactoryResetPaths, db::KotodamaDb};
 use crate::ui::handlers::open_external_url;
 use crate::ui::messages::Message;
 use crate::ui::practice::PracticePhase;
@@ -181,6 +183,13 @@ impl KotodamaApp {
                 match result {
                     Ok(scorer) => {
                         self.phoneme_scorer = Some(scorer);
+                        if self.deck_workspace.active_deck.is_some()
+                            && !self.loaded_cards.is_empty()
+                        {
+                            return ControlFlow::Break(
+                                self.launch_background_reference_verification(),
+                            );
+                        }
                     }
                     Err(err_msg) => {
                         self.phoneme_scorer = None;
@@ -298,6 +307,103 @@ impl KotodamaApp {
                     }
                 }
             }
+            Message::OpenFactoryResetModal => {
+                self.stop_mic_activity();
+                self.stop_practice_audio_and_countdown();
+                self.factory_reset_delete_models = false;
+                self.show_factory_reset_modal = true;
+            }
+            Message::CloseFactoryResetModal => {
+                if !self.is_factory_resetting {
+                    self.show_factory_reset_modal = false;
+                    self.factory_reset_delete_models = false;
+                }
+            }
+            Message::ToggleFactoryResetDeleteModels(checked) => {
+                if !self.is_factory_resetting {
+                    self.factory_reset_delete_models = checked;
+                }
+            }
+            Message::ConfirmFactoryReset => {
+                if self.is_factory_resetting {
+                    return ControlFlow::Break(Task::none());
+                }
+                self.is_factory_resetting = true;
+                self.stop_mic_activity();
+                self.stop_practice_audio_and_countdown();
+                if let Some(handle) = self.phoneme_download_handle.take() {
+                    handle.cancel();
+                }
+                self.phoneme_scorer = None;
+                self.is_loading_phoneme_session = false;
+                self.cancel_background_verification();
+                self.clear_pairing_modal_state();
+                self.is_starting_lan_sync = false;
+                let lan_sync_handle = self.lan_sync_handle.take();
+                self.lan_sync_status = kotodama_core::models::LanSyncServerStatus::Stopped;
+
+                let paths = FactoryResetPaths {
+                    db_path: self
+                        .db_path
+                        .clone()
+                        .or_else(|| storage::default_database_path().ok()),
+                    settings_path: self
+                        .settings_path
+                        .clone()
+                        .or_else(|| storage::default_settings_path().ok()),
+                    deck_config_path: self
+                        .deck_config_path
+                        .clone()
+                        .or_else(|| storage::default_deck_config_path().ok()),
+                    models_dir: self
+                        .models_dir
+                        .clone()
+                        .or_else(|| storage::default_models_dir().ok()),
+                };
+                let delete_models = self.factory_reset_delete_models;
+                let bg_running = Arc::clone(&self.bg_verification_running);
+
+                return ControlFlow::Break(Task::perform(
+                    async move {
+                        if let Some(handle) = lan_sync_handle {
+                            handle.stop_and_wait().await;
+                        }
+                        for _ in 0..40 {
+                            if !bg_running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        run_blocking(move || {
+                            storage::execute_factory_reset(&paths, delete_models).map(|_| ())
+                        })
+                        .await
+                    },
+                    Message::FactoryResetCompleted,
+                ));
+            }
+            Message::FactoryResetCompleted(result) => match result {
+                Ok(()) => match relaunch_current_executable() {
+                    Ok(()) => return ControlFlow::Break(iced::exit()),
+                    Err(err_msg) => {
+                        self.is_factory_resetting = false;
+                        self.show_factory_reset_modal = false;
+                        self.report_error_message(
+                            "Factory Reset Complete — Restart Manually",
+                            err_msg,
+                            Some("All local data was wiped. Please close and reopen Kotodama.".to_string()),
+                        );
+                    }
+                },
+                Err(err_msg) => {
+                    self.is_factory_resetting = false;
+                    self.report_error_message(
+                        "Factory Reset Failed",
+                        err_msg,
+                        Some("Close any tools inspecting Kotodama files and retry.".to_string()),
+                    );
+                }
+            },
             Message::DismissToast(id) => {
                 self.toasts.retain(|toast| toast.id != id);
             }
@@ -354,4 +460,13 @@ impl KotodamaApp {
             Message::PhonemeModelSessionLoaded,
         )
     }
+}
+
+fn relaunch_current_executable() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("Could not locate Kotodama executable path: {err}"))?;
+    std::process::Command::new(exe)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Could not relaunch Kotodama automatically: {err}"))
 }

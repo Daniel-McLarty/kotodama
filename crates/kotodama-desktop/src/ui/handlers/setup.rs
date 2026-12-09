@@ -4,23 +4,35 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use chrono::Utc;
 use iced::Task;
+use iced::futures::SinkExt;
 
-use kotodama_core::anki::{reader, validator};
 use crate::audio::playback;
-use kotodama_core::models::{AnkiCard, DeckAudioReport, DeckConfig, DeckSyncReport};
+use crate::ui::handlers::{
+    normalize_optional_field, persist_or_fallback_deck_sync_with_cache,
+    resolve_media_dir_for_source,
+};
+use crate::ui::messages::{BackgroundVerificationOutcome, DeckSyncOutcome, Message};
+use crate::ui::state::{KotodamaApp, SAMPLE_PREVIEW_LIMIT, run_blocking};
+use kotodama_core::anki::{reader, validator};
+use kotodama_core::models::{
+    AnkiCard, CachedAudioFileValidation, DeckAudioReport, DeckConfig, DeckSyncReport,
+    ImportProgress,
+};
 use kotodama_core::scoring::model_manager::{self, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
 use kotodama_core::scoring::verifier;
 use kotodama_core::storage::db::KotodamaDb;
-use crate::ui::handlers::{
-    normalize_optional_field, persist_or_fallback_deck_sync, resolve_media_dir_for_source,
-};
-use crate::ui::messages::{DeckSyncOutcome, Message};
-use crate::ui::state::{KotodamaApp, SAMPLE_PREVIEW_LIMIT, run_blocking};
+
+#[derive(Debug, Clone)]
+enum StreamEvent<T> {
+    Progress(ImportProgress),
+    Finished(Result<T, String>),
+}
 
 impl KotodamaApp {
     pub(crate) fn handle_setup_message(
@@ -226,9 +238,13 @@ impl KotodamaApp {
             Message::ValidateAndSaveDeck => {
                 return ControlFlow::Break(self.handle_validate_and_save_deck());
             }
+            Message::DeckImportProgress(progress) => {
+                self.setup_state.import_progress = Some(progress);
+            }
             Message::DeckImportCompleted(result) => {
                 self.setup_state.is_busy = false;
                 self.setup_state.busy_label = None;
+                self.setup_state.import_progress = None;
 
                 match result {
                     Ok((config, cards, sync_report)) => {
@@ -242,6 +258,7 @@ impl KotodamaApp {
                         if !has_issues {
                             self.show_setup_modal = false;
                         }
+                        return ControlFlow::Break(self.launch_background_reference_verification());
                     }
                     Err(err_msg) => {
                         self.report_error_message(
@@ -263,8 +280,12 @@ impl KotodamaApp {
             Message::SyncActiveDeckFromAnki => {
                 return ControlFlow::Break(self.launch_sync_active_deck());
             }
+            Message::DeckSyncProgress(progress) => {
+                self.sync_progress = Some(progress);
+            }
             Message::DeckSyncCompleted(result) => {
                 self.is_syncing_deck = false;
+                self.sync_progress = None;
                 match result {
                     Ok(DeckSyncOutcome {
                         deck_config: mut config,
@@ -283,6 +304,7 @@ impl KotodamaApp {
                             "Audio Quality Warnings Detected During Sync",
                             "Open Manage / Re-import Deck or Excluded Cards below to auto-exclude flagged clips.",
                         );
+                        return ControlFlow::Break(self.launch_background_reference_verification());
                     }
                     Err(err_msg) => {
                         self.report_error_message(
@@ -291,6 +313,32 @@ impl KotodamaApp {
                             Some("Your previously persisted cards and FSRS progress remain intact. Verify Anki is accessible and retry.".to_string()),
                         );
                     }
+                }
+            }
+            Message::BackgroundVerificationProgress(progress) => {
+                self.bg_verification_progress = Some(progress);
+            }
+            Message::BackgroundVerificationCompleted(result) => {
+                self.bg_verification_progress = None;
+                self.bg_verification_cancel = None;
+                if let Ok(outcome) = result
+                    && outcome.auto_excluded_cards > 0
+                {
+                    self.refresh_exclusions_from_db();
+                    if let Some(db_path) = self.resolve_db_path_opt()
+                        && let Ok(db) = KotodamaDb::open(&db_path)
+                        && let Ok(cards) = db.load_imported_cards(&outcome.deck_name)
+                    {
+                        self.loaded_cards = cards;
+                    }
+                    self.report_warning(
+                        "Reference Audio Exclusions Updated",
+                        format!(
+                            "Background check flagged {} card(s) with mismatched or unvoiced reference audio in '{}'.",
+                            outcome.auto_excluded_cards, outcome.deck_name
+                        ),
+                        Some("You can inspect or restore excluded cards in Settings.".to_string()),
+                    );
                 }
             }
             Message::ToggleAutoSyncOnLaunch(enabled) => {
@@ -351,6 +399,21 @@ impl KotodamaApp {
         ControlFlow::Break(Task::none())
     }
 
+    fn refresh_exclusions_from_db(&mut self) {
+        if let Some(db_path) = self.resolve_db_path_opt()
+            && let Ok(db) = KotodamaDb::open(&db_path)
+            && let Ok(meta) = db.load_deck_workspace_metadata()
+        {
+            let deck_names: Vec<String> = meta.excluded_card_ids.keys().cloned().collect();
+            for deck in deck_names {
+                for (id, label, reason) in meta.excluded_entries_with_reasons_for_deck(&deck) {
+                    self.deck_workspace
+                        .exclude_card_with_reason(&deck, id, Some(label), reason);
+                }
+            }
+        }
+    }
+
     fn apply_deck_import_or_sync_outcome(
         &mut self,
         config: DeckConfig,
@@ -364,18 +427,7 @@ impl KotodamaApp {
         let has_issues = audio_report.has_issues();
         let warning_summary = has_issues.then(|| audio_report.summary_line());
 
-        if let Some(db_path) = self.resolve_db_path_opt()
-            && let Ok(db) = KotodamaDb::open(&db_path)
-            && let Ok(meta) = db.load_deck_workspace_metadata()
-        {
-            let deck_names: Vec<String> = meta.excluded_card_ids.keys().cloned().collect();
-            for deck in deck_names {
-                for (id, label, reason) in meta.excluded_entries_with_reasons_for_deck(&deck) {
-                    self.deck_workspace
-                        .exclude_card_with_reason(&deck, id, Some(label), reason);
-                }
-            }
-        }
+        self.refresh_exclusions_from_db();
 
         self.deck_workspace
             .saved_mappings
@@ -539,18 +591,25 @@ impl KotodamaApp {
         };
         source.set_media_dir(media_dir.clone());
 
+        self.cancel_background_verification();
+        let initial_progress = ImportProgress {
+            stage_label: "Reading learned cards from Anki...".to_string(),
+            completed: 0,
+            total: 1,
+        };
         self.setup_state.is_busy = true;
-        self.setup_state.busy_label = Some(format!(
-            "Importing learned cards and verifying audio for {deck_name}..."
-        ));
+        self.setup_state.busy_label = Some(format!("Importing learned cards for {deck_name}..."));
+        self.setup_state.import_progress = Some(initial_progress);
         let db_path = self.resolve_db_path_opt();
-        let scorer = self.phoneme_scorer.clone();
-        let ready_cache_dir = self
-            .resolve_phoneme_cache_dir()
-            .filter(|dir| model_manager::inspect_cached_model(dir).is_ready());
 
-        Task::perform(
-            run_blocking(move || {
+        let stream = iced::stream::channel(32, async move |mut tx| {
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<ImportProgress>();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = prog_tx.send(ImportProgress {
+                    stage_label: "Reading learned cards from Anki...".to_string(),
+                    completed: 0,
+                    total: 1,
+                });
                 let mut cards = reader::import_learned_cards(&source, &deck_name, &mapping)?;
                 let mut config = DeckConfig {
                     deck_name,
@@ -559,18 +618,33 @@ impl KotodamaApp {
                     last_synced_at: Some(Utc::now()),
                     flagged_audio_count: 0,
                 };
-                let sync_report = validate_verify_and_sync_deck(
+                let sync_report = fast_validate_and_sync_deck(
                     db_path.as_deref(),
                     &mut config,
                     &mut cards,
                     Some(media_dir.as_path()),
-                    scorer,
-                    ready_cache_dir,
+                    |progress| {
+                        let _ = prog_tx.send(progress);
+                    },
                 )?;
-                Ok((config, cards, sync_report))
-            }),
-            Message::DeckImportCompleted,
-        )
+                Ok::<_, anyhow::Error>((config, cards, sync_report))
+            });
+
+            while let Some(progress) = prog_rx.recv().await {
+                let _ = tx.send(StreamEvent::Progress(progress)).await;
+            }
+            let outcome = match worker.await {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(err) => Err(format!("Deck import task stopped unexpectedly: {err}")),
+            };
+            let _ = tx.send(StreamEvent::Finished(outcome)).await;
+        });
+
+        Task::run(stream, |event| match event {
+            StreamEvent::Progress(progress) => Message::DeckImportProgress(progress),
+            StreamEvent::Finished(result) => Message::DeckImportCompleted(result),
+        })
     }
 
     pub(crate) fn launch_sync_active_deck(&mut self) -> Task<Message> {
@@ -586,16 +660,25 @@ impl KotodamaApp {
             return Task::none();
         };
 
+        self.cancel_background_verification();
         let db_path = self.resolve_db_path_opt();
         let fallback_media_dir = self.setup_state.effective_media_dir();
-        let scorer = self.phoneme_scorer.clone();
-        let ready_cache_dir = self
-            .resolve_phoneme_cache_dir()
-            .filter(|dir| model_manager::inspect_cached_model(dir).is_ready());
 
         self.is_syncing_deck = true;
-        Task::perform(
-            run_blocking(move || {
+        self.sync_progress = Some(ImportProgress {
+            stage_label: "Reading learned cards from Anki...".to_string(),
+            completed: 0,
+            total: 1,
+        });
+
+        let stream = iced::stream::channel(32, async move |mut tx| {
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<ImportProgress>();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = prog_tx.send(ImportProgress {
+                    stage_label: "Reading learned cards from Anki...".to_string(),
+                    completed: 0,
+                    total: 1,
+                });
                 let mut cards = reader::import_learned_cards(
                     &active.source,
                     &active.deck_name,
@@ -618,94 +701,241 @@ impl KotodamaApp {
                     last_synced_at: Some(Utc::now()),
                     flagged_audio_count: 0,
                 };
-                let sync_report = validate_verify_and_sync_deck(
+                let sync_report = fast_validate_and_sync_deck(
                     db_path.as_deref(),
                     &mut updated_config,
                     &mut cards,
                     discovered_media.as_deref(),
-                    scorer,
-                    ready_cache_dir,
+                    |progress| {
+                        let _ = prog_tx.send(progress);
+                    },
                 )?;
 
-                Ok(DeckSyncOutcome {
+                Ok::<_, anyhow::Error>(DeckSyncOutcome {
                     deck_config: updated_config,
                     cards,
                     sync_report,
                     discovered_media,
                 })
-            }),
-            Message::DeckSyncCompleted,
-        )
+            });
+
+            while let Some(progress) = prog_rx.recv().await {
+                let _ = tx.send(StreamEvent::Progress(progress)).await;
+            }
+            let outcome = match worker.await {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(err) => Err(format!("Deck sync task stopped unexpectedly: {err}")),
+            };
+            let _ = tx.send(StreamEvent::Finished(outcome)).await;
+        });
+
+        Task::run(stream, |event| match event {
+            StreamEvent::Progress(progress) => Message::DeckSyncProgress(progress),
+            StreamEvent::Finished(result) => Message::DeckSyncCompleted(result),
+        })
+    }
+
+    pub(crate) fn cancel_background_verification(&mut self) {
+        if let Some(cancel) = self.bg_verification_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.bg_verification_progress = None;
+    }
+
+    pub(crate) fn launch_background_reference_verification(&mut self) -> Task<Message> {
+        let Some(active) = self.deck_workspace.active_deck.as_ref() else {
+            return Task::none();
+        };
+        let deck_name = active.deck_name.clone();
+        if self.loaded_cards.is_empty() || self.is_factory_resetting {
+            return Task::none();
+        }
+        let Some(media_dir) = self.resolve_active_media_dir().filter(|d| d.is_dir()) else {
+            return Task::none();
+        };
+        let Some(db_path) = self.resolve_db_path_opt() else {
+            return Task::none();
+        };
+        let scorer = self.phoneme_scorer.clone();
+        let ready_cache_dir = self
+            .resolve_phoneme_cache_dir()
+            .filter(|dir| model_manager::inspect_cached_model(dir).is_ready());
+        if scorer.is_none() && ready_cache_dir.is_none() {
+            return Task::none();
+        }
+
+        self.cancel_background_verification();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let running_flag = Arc::clone(&self.bg_verification_running);
+        self.bg_verification_cancel = Some(cancel);
+
+        let mut cards = self.loaded_cards.clone();
+
+        let stream = iced::stream::channel(32, async move |mut tx| {
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<ImportProgress>();
+            let worker = tokio::task::spawn_blocking(move || {
+                struct RunningGuard(Arc<AtomicBool>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+
+                running_flag.store(true, Ordering::Release);
+                let _guard = RunningGuard(running_flag);
+
+                let active_scorer = match scorer {
+                    Some(s) => s,
+                    None => {
+                        let cache_dir = ready_cache_dir
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("Phoneme model cache missing"))?;
+                        Arc::new(PhonemeCtcMoraScorer::new(
+                            OrtPhonemeCtcBackend::load_from_dir(cache_dir)?,
+                        ))
+                    }
+                };
+
+                let mut db = KotodamaDb::open(&db_path)?;
+                let existing_by_id: HashMap<i64, AnkiCard> = db
+                    .load_imported_cards(&deck_name)?
+                    .into_iter()
+                    .map(|c| (c.card_id, c))
+                    .collect();
+                let force_recheck_card_ids: HashSet<i64> = cards
+                    .iter()
+                    .filter_map(|card| {
+                        let prev = existing_by_id.get(&card.card_id)?;
+                        let changed = prev.word != card.word
+                            || prev.kana != card.kana
+                            || prev.sentence != card.sentence
+                            || prev.sentence_kana != card.sentence_kana
+                            || prev.word_audio != card.word_audio
+                            || prev.sentence_audio != card.sentence_audio
+                            || prev.word_audio_sha256 != card.word_audio_sha256
+                            || prev.sentence_audio_sha256 != card.sentence_audio_sha256;
+                        changed.then_some(card.card_id)
+                    })
+                    .collect();
+
+                let mut report = DeckAudioReport {
+                    total_cards: cards.len(),
+                    ..DeckAudioReport::default()
+                };
+                let failures = verifier::verify_deck_reference_audio_with_progress(
+                    &mut cards,
+                    &media_dir,
+                    active_scorer.as_ref(),
+                    Some(&db),
+                    &mut report,
+                    Some(cancel_worker.as_ref()),
+                    |completed, total| {
+                        if completed == total || completed == 0 || completed.is_multiple_of(4) {
+                            let _ = prog_tx.send(ImportProgress {
+                                stage_label: "Verifying reference audio...".to_string(),
+                                completed,
+                                total,
+                            });
+                        }
+                        std::thread::yield_now();
+                    },
+                );
+
+                let auto_excluded_cards = if !failures.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                    db.apply_canonical_auto_exclusions(
+                        &deck_name,
+                        &failures,
+                        &force_recheck_card_ids,
+                    )?
+                } else {
+                    0
+                };
+
+                Ok::<_, anyhow::Error>(BackgroundVerificationOutcome {
+                    deck_name,
+                    verified_clips: report.verified_clips,
+                    auto_excluded_cards,
+                })
+            });
+
+            while let Some(progress) = prog_rx.recv().await {
+                let _ = tx.send(StreamEvent::Progress(progress)).await;
+            }
+            let outcome = match worker.await {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(err) => Err(format!("Background verification stopped unexpectedly: {err}")),
+            };
+            let _ = tx.send(StreamEvent::Finished(outcome)).await;
+        });
+
+        Task::run(stream, |event| match event {
+            StreamEvent::Progress(progress) => Message::BackgroundVerificationProgress(progress),
+            StreamEvent::Finished(result) => Message::BackgroundVerificationCompleted(result),
+        })
     }
 }
 
-fn validate_verify_and_sync_deck(
+fn fast_validate_and_sync_deck(
     db_path: Option<&Path>,
     config: &mut DeckConfig,
     cards: &mut Vec<AnkiCard>,
     media_dir: Option<&Path>,
-    scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
-    ready_cache_dir: Option<PathBuf>,
+    on_progress: impl Fn(ImportProgress) + Sync,
 ) -> Result<DeckSyncReport> {
-    let mut db = db_path.and_then(|path| KotodamaDb::open(path).ok());
-    let existing_by_id: HashMap<i64, AnkiCard> = db
+    let db = db_path.and_then(|path| KotodamaDb::open(path).ok());
+    let existing_audio_cache: HashMap<String, CachedAudioFileValidation> = db
         .as_ref()
-        .and_then(|conn| conn.load_imported_cards(&config.deck_name).ok())
-        .map(|list| list.into_iter().map(|c| (c.card_id, c)).collect())
+        .and_then(|conn| conn.load_audio_file_cache().ok())
         .unwrap_or_default();
 
-    let mut report = match media_dir {
-        Some(dir) => validator::validate_deck_cards(cards, dir),
-        None => DeckAudioReport {
-            total_cards: cards.len(),
-            ..DeckAudioReport::default()
-        },
-    };
-
-    let force_recheck_card_ids: HashSet<i64> = cards
-        .iter()
-        .filter_map(|card| {
-            let prev = existing_by_id.get(&card.card_id)?;
-            let changed = prev.word != card.word
-                || prev.kana != card.kana
-                || prev.sentence != card.sentence
-                || prev.sentence_kana != card.sentence_kana
-                || prev.word_audio != card.word_audio
-                || prev.sentence_audio != card.sentence_audio
-                || prev.word_audio_sha256 != card.word_audio_sha256
-                || prev.sentence_audio_sha256 != card.sentence_audio_sha256;
-            changed.then_some(card.card_id)
-        })
-        .collect();
-
-    if let Some(dir) = media_dir {
-        let active_scorer = scorer.or_else(|| {
-            ready_cache_dir
-                .as_deref()
-                .and_then(|cache_dir| OrtPhonemeCtcBackend::load_from_dir(cache_dir).ok())
-                .map(|backend| Arc::new(PhonemeCtcMoraScorer::new(backend)))
-        });
-        if let Some(active_scorer) = active_scorer {
-            let failures = verifier::verify_deck_reference_audio(
+    let (report, new_audio_cache) = match media_dir {
+        Some(dir) => {
+            let (report, new_entries, _hits) = validator::validate_deck_cards_with_cache_and_progress(
                 cards,
                 dir,
-                active_scorer.as_ref(),
-                db.as_ref(),
-                &mut report,
+                &existing_audio_cache,
+                |completed, total| {
+                    on_progress(ImportProgress {
+                        stage_label: "Validating audio files...".to_string(),
+                        completed,
+                        total,
+                    });
+                },
             );
-            if !failures.is_empty()
-                && let Some(ref mut conn) = db
-            {
-                report.auto_excluded_cards = conn.apply_canonical_auto_exclusions(
-                    &config.deck_name,
-                    &failures,
-                    &force_recheck_card_ids,
-                )?;
-            }
+            (report, new_entries)
         }
-    }
+        None => (
+            DeckAudioReport {
+                total_cards: cards.len(),
+                ..DeckAudioReport::default()
+            },
+            Vec::new(),
+        ),
+    };
 
+    on_progress(ImportProgress {
+        stage_label: "Saving deck to SQLite...".to_string(),
+        completed: 0,
+        total: 1,
+    });
     config.flagged_audio_count = report.flagged_cards;
     config.validate()?;
-    persist_or_fallback_deck_sync(db_path, config, cards, report)
+    drop(db);
+
+    let sync_report = persist_or_fallback_deck_sync_with_cache(
+        db_path,
+        config,
+        cards,
+        report,
+        &new_audio_cache,
+    )?;
+    on_progress(ImportProgress {
+        stage_label: "Saving deck to SQLite...".to_string(),
+        completed: 1,
+        total: 1,
+    });
+    Ok(sync_report)
 }

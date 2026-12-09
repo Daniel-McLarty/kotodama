@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Error;
 use chrono::{DateTime, Local, NaiveDate, Utc};
@@ -11,8 +12,8 @@ use crate::audio::capture::{self, MicMonitorHandle, RecordingSession};
 use crate::sync::LanSyncServerHandle;
 use kotodama_core::models::{
     AnkiCard, AppErrorToast, AppSettings, DailyStreak, DeckConfig, DeckWorkspaceConfig,
-    InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, NavTab, PairedDevice, PairingQrPayload,
-    PhonemeModelStatus, PracticeMode, RecordedTake,
+    ImportProgress, InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, NavTab, PairedDevice,
+    PairingQrPayload, PhonemeModelStatus, PracticeMode, RecordedTake,
 };
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -40,7 +41,14 @@ pub struct KotodamaApp {
     pub(super) reset_confirm_input: String,
     pub(super) is_resetting_progress: bool,
     pub(super) last_reset_status: Option<String>,
+    pub(super) show_factory_reset_modal: bool,
+    pub(super) factory_reset_delete_models: bool,
+    pub(super) is_factory_resetting: bool,
     pub(super) is_syncing_deck: bool,
+    pub(super) sync_progress: Option<ImportProgress>,
+    pub(super) bg_verification_progress: Option<ImportProgress>,
+    pub(super) bg_verification_cancel: Option<Arc<AtomicBool>>,
+    pub(super) bg_verification_running: Arc<AtomicBool>,
     pub(super) last_deck_sync_status: Option<String>,
     pub(super) last_checked_local_date: NaiveDate,
     pub(super) deck_workspace: DeckWorkspaceConfig,
@@ -99,7 +107,14 @@ impl Default for KotodamaApp {
             reset_confirm_input: String::new(),
             is_resetting_progress: false,
             last_reset_status: None,
+            show_factory_reset_modal: false,
+            factory_reset_delete_models: false,
+            is_factory_resetting: false,
             is_syncing_deck: false,
+            sync_progress: None,
+            bg_verification_progress: None,
+            bg_verification_cancel: None,
+            bg_verification_running: Arc::new(AtomicBool::new(false)),
             last_deck_sync_status: None,
             last_checked_local_date: Local::now().date_naive(),
             deck_workspace: DeckWorkspaceConfig::default(),
