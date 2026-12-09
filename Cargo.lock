@@ -2825,7 +2825,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kotodama-core"
-version = "1.4.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2847,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-desktop"
-version = "1.4.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-scoring"
-version = "1.4.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "chrono",

@@ -6,7 +6,8 @@ Pure-Rust Japanese pronunciation, G2P, pitch-accent DTW/Viterbi, and HuBERT phon
 
 - **Canonical Japanese G2P & Pitch Targets (`g2p`):** Powered by `jpreprocess` with the bundled NAIST-JDIC dictionary compiled directly into the crate (no separate dictionary download required). Resolves kanji readings, particle pronunciations (`は`→`わ`, `へ`→`え`, `を`→`お`), long vowels, geminates (`っ`), and canonical Tokyo `H`/`L` pitch patterns.
 - **Mora Articulation Scoring (`mora`):** Forced CTC alignment and LLR-GOP scoring over OpenJTalk phonemes via ONNX Runtime (`ort`), honoring Japanese allophones (`[g]`/`[ŋ]`), high-vowel devoicing, assimilated moraic nasals (`ん`), `っ` closure timing, and long-vowel duration ratios.
-- **Pitch-Accent Evaluation (`pitch`, `dsp`):** YIN `F0` extraction, octave-spike rejection, semitone/z-score normalization, Sakoe-Chiba DTW contour alignment, and 2-state `H`/`L` Viterbi mora pitch decoding—with or without reference audio.
+- **Pitch-Accent Evaluation (`pitch`, `dsp`):** YIN `F0` extraction, octave-spike rejection, semitone/z-score normalization, Sakoe-Chiba DTW contour alignment, and phrase-scoped (*bunsetsu*) 2-state `H`/`L` Viterbi mora pitch decoding—with or without reference audio.
+- **Rhythm Timing, Loudness & Hazard Coaching (`coaching`, `hazards`):** Relative mora duration-ratio grading (flagging rushed *chōon* `< 1.5x` and clipped `っ` geminates), RMS loudness-spike detection on high morae, plain-language pattern coaching cues, and deterministic phonetic hazard classification.
 - **Explicit Asset Management (`ScorerAssets`):** Caller-supplied cache directories (`&Path`) with first-run model download helpers (`ScorerAssets::download_default`) and offline loading (`ScorerAssets::from_local_dir`). Zero SQLite, Anki, FSRS, UI, or `dirs` dependencies.
 
 ## Quick Start

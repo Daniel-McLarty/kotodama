@@ -1,4 +1,4 @@
-# Kotodama (`v1.3.2`)
+# Kotodama (`v1.5.1`)
 
 **Kotodama** is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—as ground-truth audio and text, then schedules speaking drills in an independent **FSRS** database so your reading and recognition Anki intervals are never disturbed.
 
@@ -13,9 +13,12 @@
   - Uses `jpreprocess` + NAIST-JDIC dictionary analysis to convert raw kanji, kana, particles, and full sentences into canonical morae, OpenJTalk phonemes, and dictionary `H`/`L` pitch targets automatically—even when an Anki card has no sentence furigana field.
   - Evaluates individual kana/mora clarity (such as distinguishing つ/す/ず and speed-invariant duration/closure ratios for long vowels and geminate `っ`) using a local ONNX Japanese phoneme CTC model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`, Apache-2.0, ~63 MB) with Viterbi forced alignment, full CTC forward-algorithm log-likelihood ratio GOP (`LLR-GOP`), and Japanese allophone/devoicing rules (`[g]`/`[ŋ]` for が-row, devoiced い/う in voiceless contexts and です/ます, assimilated ん, and じ/ぢ + ず/づ equivalence).
   - Supports both isolated words and full sentences when practicing **Sentence Audio**.
-- **Word & Sentence Shape-Aware Pitch & 2-State (`H`/`L`) Viterbi Decoding**
+- **Word & Sentence Shape-Aware Pitch, Phrase-Scoped *Bunsetsu* Decoding & Rhythm Coaching**
   - Extracts fundamental frequency ($F_0$), normalizes speaker range with z-score semitone normalization (floored to prevent monotone noise amplification), and compares contours against native audio using a Sakoe-Chiba banded, slope-weighted Dynamic Time Warping (DTW) overlaid on an Iced `Canvas` graph.
-  - Projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve and runs a 2-state (`H`/`L`) Viterbi pass (skipping devoiced/unvoiced morae) against canonical `jpreprocess` accent patterns to show per-mora `H`/`L` states and pinpoint early or late pitch drops.
+  - Projects HuBERT CTC forced-alignment mora spans onto the $F_0$ curve and runs a phrase-scoped (*bunsetsu*) 2-state (`H`/`L`) Viterbi pass so natural sentence downdrift does not penalize later phrases, while detecting rushed long vowels (*chōon* `< 1.5x` average mora duration), clipped geminates (`っ`), and RMS loudness spikes on high morae (*"Keep volume steady—change pitch, not loudness"*).
+- **Learn View: Built-In Phonetics Micro-Lessons & Interactive Mora Chart**
+  - Dedicated **Learn** sidebar view housing 6 zero-dependency phonetics micro-lessons (*Mora Timing vs. English Stress*, *The Four Pitch Patterns*, *Particle Attachment*, *Vowel Devoicing*, *Long Vowels, Geminates & `ん`*, and *Verb & i-Adjective Conjugation Pitch Shifts*) with reusable **Kana Pitch-Shape** diagrams.
+  - Interactive 106-entry **Mora Pronunciation Chart** (Gojūon, Dakuten/Handakuten, Yōon, and Special Morae `っ`/`ん`/`ー`) showing IPA, articulation mechanics, English-speaker traps, native allophones/variations (`ふ` `[ɸɯ]`, `ら`-row `[ɾ]`, word-medial `が` `[ŋ]`/`[g]`), and playable audio examples pulled directly from your imported Anki deck.
 - **Combined Shadowing & Smart Curriculum**
   - Plays the reference clip with a `3 · 2 · 1` countdown, records your take with optional Voice Activity Detection (VAD) auto-stop after trailing silence, and includes pitch-preserving `0.75x` / `1.0x` playback and **Blind / Audio-Only Mode**.
   - Scans imported cards with zero-inference G2P hazard analysis (`っ` geminates, long vowels, tricky morae, and deck-internal minimal pairs) to introduce unseen cards in progressive difficulty order, auto-promote `<= 2`-mora words to **Sentence Shadowing**, and power **Targeted Focus Challenges** (`Doubled Consonants`, `Long Vowels`, `Minimal Pairs`, `Tricky Morae`, `Weakest Kana`).

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-09
+
+### Fixed
+- **CI & Release `--locked` Build Failures:** Regenerated and committed `Cargo.lock` matching workspace version `1.5.1` so `--locked` CI checks and cross-platform Release workflows (Linux `.deb`/`.rpm`/`.AppImage`, Arch `.pkg.tar.zst`, Windows `.msi`/`.exe`/`.zip`, macOS `.dmg`) build cleanly.
+- **Documentation & Packaging Version Sync:** Updated [README.md](README.md), [crates/kotodama-scoring/README.md](crates/kotodama-scoring/README.md), and [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) / [packaging/arch/.SRCINFO](packaging/arch/.SRCINFO) to `1.5.1` and documented the Phase 17 Learn view, interactive Mora Chart, and rhythm/phrase/loudness coaching features.
+
 ## [1.5.0] - 2026-12-09
 
 ### Added
