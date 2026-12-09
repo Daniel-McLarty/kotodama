@@ -177,6 +177,27 @@ pub fn download_model_from_base_url(
     cache_dir: &Path,
     handle: Option<&ModelDownloadHandle>,
 ) -> std::result::Result<PhonemeModelStatus, ModelDownloadFailure> {
+    download_model_with_callback(base_url, cache_dir, handle, None)
+}
+
+pub(crate) fn download_default_with_callback(
+    cache_dir: &Path,
+    mut on_progress: impl FnMut(PhonemeModelDownloadProgress),
+) -> std::result::Result<PhonemeModelStatus, ModelDownloadFailure> {
+    download_model_with_callback(
+        DEFAULT_PHONEME_MODEL_BASE_URL,
+        cache_dir,
+        None,
+        Some(&mut on_progress),
+    )
+}
+
+fn download_model_with_callback(
+    base_url: &str,
+    cache_dir: &Path,
+    handle: Option<&ModelDownloadHandle>,
+    mut on_progress: Option<&mut dyn FnMut(PhonemeModelDownloadProgress)>,
+) -> std::result::Result<PhonemeModelStatus, ModelDownloadFailure> {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     if trimmed_base.is_empty() {
         return Err(ModelDownloadFailure {
@@ -197,6 +218,22 @@ pub fn download_model_from_base_url(
     let mut cumulative_downloaded = 0_u64;
     let mut expected_total_bytes = 0_u64;
     let mut all_have_lengths = true;
+    let mut snapshot = PhonemeModelDownloadProgress {
+        total_files: REMOTE_MODEL_FILES.len(),
+        ..PhonemeModelDownloadProgress::default()
+    };
+
+    let emit_progress = |current: &PhonemeModelDownloadProgress,
+                         handle: Option<&ModelDownloadHandle>,
+                         callback: &mut Option<&mut dyn FnMut(PhonemeModelDownloadProgress)>| {
+        if let Some(progress_handle) = handle {
+            let next = current.clone();
+            progress_handle.update(|p| *p = next);
+        }
+        if let Some(cb) = callback.as_deref_mut() {
+            cb(current.clone());
+        }
+    };
 
     for (file_idx, (remote_rel_path, local_filename)) in REMOTE_MODEL_FILES.iter().enumerate() {
         if handle.is_some_and(ModelDownloadHandle::is_cancelled) {
@@ -211,14 +248,10 @@ pub fn download_model_from_base_url(
         let dest_path = cache_dir.join(local_filename);
         let part_path = cache_dir.join(format!("{local_filename}.part"));
 
-        if let Some(progress_handle) = handle {
-            let current_name = (*local_filename).to_string();
-            progress_handle.update(|p| {
-                p.current_file = current_name;
-                p.completed_files = file_idx;
-                p.total_files = REMOTE_MODEL_FILES.len();
-            });
-        }
+        snapshot.current_file = (*local_filename).to_string();
+        snapshot.completed_files = file_idx;
+        snapshot.total_files = REMOTE_MODEL_FILES.len();
+        emit_progress(&snapshot, handle, &mut on_progress);
 
         let response = agent.get(&url).call().map_err(|err| {
             cleanup_part_files(cache_dir);
@@ -240,16 +273,12 @@ pub fn download_model_from_base_url(
             }
         }
 
-        if let Some(progress_handle) = handle {
-            let total_opt = if all_have_lengths && expected_total_bytes > 0 {
-                Some(expected_total_bytes)
-            } else {
-                content_length.map(|len| cumulative_downloaded.saturating_add(len))
-            };
-            progress_handle.update(|p| {
-                p.total_bytes = total_opt;
-            });
-        }
+        snapshot.total_bytes = if all_have_lengths && expected_total_bytes > 0 {
+            Some(expected_total_bytes)
+        } else {
+            content_length.map(|len| cumulative_downloaded.saturating_add(len))
+        };
+        emit_progress(&snapshot, handle, &mut on_progress);
 
         let mut reader = response.into_body().into_reader();
         let mut part_file = File::create(&part_path).map_err(|err| {
@@ -309,11 +338,8 @@ pub fn download_model_from_base_url(
             file_bytes = file_bytes.saturating_add(chunk_u64);
             cumulative_downloaded = cumulative_downloaded.saturating_add(chunk_u64);
 
-            if let Some(progress_handle) = handle {
-                progress_handle.update(|p| {
-                    p.bytes_downloaded = cumulative_downloaded;
-                });
-            }
+            snapshot.bytes_downloaded = cumulative_downloaded;
+            emit_progress(&snapshot, handle, &mut on_progress);
         }
 
         part_file.flush().map_err(|err| {
@@ -359,11 +385,8 @@ pub fn download_model_from_base_url(
             }
         })?;
 
-        if let Some(progress_handle) = handle {
-            progress_handle.update(|p| {
-                p.completed_files = file_idx + 1;
-            });
-        }
+        snapshot.completed_files = file_idx + 1;
+        emit_progress(&snapshot, handle, &mut on_progress);
     }
 
     let status = inspect_cached_model(cache_dir);
