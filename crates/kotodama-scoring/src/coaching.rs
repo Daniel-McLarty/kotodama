@@ -187,7 +187,7 @@ pub fn evaluate_mora_rhythm(
                     duration_ms: combined_ms,
                     ratio_to_average: ratio,
                     message: format!(
-                        "Long vowel \"{label}\" was rushed ({ratio:.2}x avg mora; hold >= 1.5x)."
+                        "Hold the long vowel \"{label}\" a bit longer (measured {ratio:.1}x a normal beat; aim for at least 1.5x)."
                     ),
                 });
             }
@@ -201,7 +201,7 @@ pub fn evaluate_mora_rhythm(
                     duration_ms: durations_ms[idx],
                     ratio_to_average: ratio,
                     message: format!(
-                        "Geminate \"{}\" was clipped ({ratio:.2}x avg mora; hold a full silent beat).",
+                        "Pause for a full silent beat on \"{}\" (measured {ratio:.1}x a normal beat).",
                         span.kana
                     ),
                 });
@@ -301,21 +301,20 @@ pub fn generate_pattern_coaching_cues(
 
     if canonical.accent_phrase_count > 1 {
         cues.push(format!(
-            "Multi-phrase sentence ({} accent phrases): reset pitch cleanly at each phrase boundary while letting overall pitch drift down naturally.",
+            "This sentence has {} pitch phrases — start each new phrase cleanly and let your pitch relax slightly toward the end.",
             canonical.accent_phrase_count
         ));
     } else if !canonical.morae.is_empty() {
         let drop_pos = canonical.downstep_mora_indices.first().copied();
         let n = canonical.morae.len();
         let pattern_cue = match drop_pos {
-            None => "Heiban [0]: start Low on mora 1, rise on mora 2, and stay High through the end (and any particle).".to_string(),
-            Some(0) => "Atamadaka [1]: start High on mora 1 and drop immediately onto mora 2.".to_string(),
+            None => "Flat pattern (Heiban): start low on beat 1, step up on beat 2, and stay high to the end.".to_string(),
+            Some(0) => "Head-high pattern (Atamadaka): start high on beat 1, then drop right onto beat 2.".to_string(),
             Some(idx) if idx + 1 == n => format!(
-                "Odaka [{n}]: rise on mora 2, stay High through mora {n}, and drop onto a following particle."
+                "Tail-high pattern (Odaka): step up on beat 2, stay high through beat {n}, and drop onto the next particle."
             ),
             Some(idx) => format!(
-                "Nakadaka [{}]: rise on mora 2 and drop cleanly after mora {}.",
-                idx + 1,
+                "Mid-drop pattern (Nakadaka): step up on beat 2 and drop right after beat {}.",
                 idx + 1
             ),
         };
@@ -323,7 +322,7 @@ pub fn generate_pattern_coaching_cues(
     }
 
     if canonical.morae.iter().any(|m| m.is_devoiced_canonical) {
-        cues.push("Vowel devoicing: keep whispered い/う morae light without dropping their timing beat.".to_string());
+        cues.push("Whispered vowel: keep devoiced い/う light without skipping its beat.".to_string());
     }
 
     if let Some(pitch) = mora_pitch
