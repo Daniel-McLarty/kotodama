@@ -5,16 +5,17 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <name>Kotodama</name>
-  <summary>Local-first Japanese pronunciation and pitch-accent trainer powered by Anki and FSRS</summary>
+  <summary>Local-first Japanese pronunciation and pitch-accent trainer built around your Anki decks</summary>
   <description>
     <p>
-      Kotodama is a local-first, gamified Japanese pronunciation and pitch-accent trainer written in Rust with Iced.
-      It imports graduated cards from your existing Anki decks as ground-truth audio and text, then schedules speaking
-      drills using an independent FSRS database without disturbing your Anki reading intervals.
+      Kotodama is a local-first Japanese pronunciation and pitch-accent trainer written in Rust with Iced.
+      It uses native recordings from your existing Anki decks—strictly from cards you have already learned—and builds
+      adaptive daily lessons guiding you through Pitch Listening, Word Pronunciation, and Sentence Shadowing without
+      disturbing your Anki study schedule.
     </p>
     <p>
-      Practice individual mora purity using local ONNX Japanese phoneme CTC-GOP scoring, compare your normalized
-      pitch contour against native audio with Dynamic Time Warping, or combine both in timed shadowing drills.
+      Learn Tokyo pitch shapes by ear first, inspect live pitch contours and per-mora clarity with local ONNX speech
+      analysis, compare your take back-to-back with native audio, and review the built-in phonetics guides and mora chart.
     </p>
   </description>
   <developer id="io.github.daniel_mclarty">
@@ -28,6 +29,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.7.0" date="2026-12-09">
+      <description>
+        <p>Replaces the legacy card-queue UI with a strict LessonStep practice flow, visible 3-stage Learning Path (Pitch Listening, Word Pronunciation, Sentence Shadowing), rich Lesson Guides with pitch diagrams over kana, contrasting 3-4 mora listening quizzes, on-demand Focused Practice, a dedicated Lesson Complete summary, and plain-English copy throughout.</p>
+      </description>
+    </release>
     <release version="1.3.2" date="2026-12-09">
       <description>
         <p>Fast batched Anki imports, staged UI progress bars, GIGO-only dual-target verification and grading, and a true Factory Reset with automatic restart.</p>
