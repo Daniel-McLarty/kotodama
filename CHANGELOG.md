@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
+### Added
+- **Strict `LessonStep` Practice State Machine (`kotodama-desktop`):** Replaced the monolithic `ui/practice.rs` screen with modular views under `ui/practice/` (`lobby.rs`, `lesson.rs`, `speaking.rs`, `contour.rs`, `complete.rs`, `state.rs`) driven by `PracticePhase` and `LessonStep` (`Teaching`, `ListeningQuiz`, `SpeakingWarmup`, `SpeakingDrill`, `LessonComplete`). Microphone capture, auto-stop timers, 3-2-1 countdowns, and `R` / `T` shortcuts are unreachable outside speaking steps.
+- **Teaching Guides with Pitch Diagrams (`kotodama-core`, `kotodama-desktop`):** Added `TeachingPromptInfo` with pattern labels, pitch diagrams drawn directly over kana, plain-English listening tips, and a default preference for clear 3–4 mora words.
+- **Contrasting Listening Quizzes (`kotodama-core`, `kotodama-desktop`):** Updated `generate_daily_lesson` to interleave contrasting pitch patterns (*Atamadaka*, *Nakadaka*, *Flat*) across 3–4 mora words rather than repeating the same answer consecutively.
+- **3-Stage Learning Path, Focused Practice & Lesson Complete (`kotodama-core`, `kotodama-desktop`):** Added a 3-stage Learning Path bar (**1. Pitch Listening** -> **2. Word Pronunciation** -> **3. Sentence Shadowing**) on Practice and Dashboard, an on-demand Focused Practice launcher (*Pitch Listening*, *Mora Rhythm*, *Sentence Shadowing*, *Weakest Kana*), and a dedicated `LessonComplete` summary view with pattern accuracy breakdown and zero FSRS fallback.
+
+### Changed
+- **Plain-English Copy Rewrite (`kotodama-scoring`, `kotodama-core`, `kotodama-desktop`, `README.md`, Packaging):** Rewrote coaching cues in `kotodama-scoring/src/coaching.rs`, UI labels, empty states, toasts, `README.md`, `.desktop`/AppStream metadata, and Arch packaging descriptions in calm, plain English with proper singular/plural grammar (`1 day`, `1 lesson`) while preserving `kotodama-scoring`'s public API and SQLite backwards compatibility.
+- **Speaking Drill Analytics Without FSRS Mutation (`kotodama-core`):** Added `KotodamaDb::record_speaking_drill_analytics` to log mora attempts and review analytics for speaking drills without modifying legacy FSRS card-queue state.
+
+### Removed
+- **Legacy Card-Queue & FSRS UI (`kotodama-desktop`):** Removed the legacy card-queue practice mode switcher, `All Due` / `Extra Study` queues, `1–4` FSRS manual rating buttons, `"All Due Cards Caught Up"` fallback screen, and `Per-Card Pitch Accent Error History` dashboard card from the active UI.
+
 ## [1.6.0] - 2026-12-09
 
 ### Added

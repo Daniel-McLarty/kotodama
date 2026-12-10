@@ -35,7 +35,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Run optimization asynchronously, persist custom FSRS weights in SQLite/config, apply them to scheduling/replay, and provide a **"Reset to Default Weights"** option.
   - **Tests & Release (`v1.4.0`):**
     - Add unit tests covering HTML/dialogue sanitization + word-reading verification fallback, `いう`/`ゆう` equivalence, `< 3` detected voiced-mora pitch guard, hazard classification, difficulty-ramp ordering, short-word auto-promotion to Sentence Shadowing, targeted challenge filtering, and FSRS weight optimization persistence/reset.
-    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.4.0`, update `CHANGELOG.md` and `README.md`, tag `v1.4.0`, and push with `--follow-tags`.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.7.0`, tag `v1.7.0`, and push with `--follow-tags`.TDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.4.0`, update `CHANGELOG.md` and `README.md`, tag `v1.4.0`, and push with `--follow-tags`.
 
 - [x] **Phase 17: Phonetics Reference Library, Rhythm/Phrase Grading & Learn View (`v1.5.0`)**
   - **Built-In Micro-Lessons & Mora Reference Content (`kotodama-core`):**
@@ -56,7 +56,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Build the reusable Iced **Kana Pitch-Shape Widget** (drawing high/low overlines and drop bars directly above kana) for use in both the Learn guides and Phase 18's Perception drills.
   - **Tests & Release (`v1.5.0`):**
     - Add unit tests covering micro-lesson and mora-chart data completeness, BYOR audio example matching per mora/rule, mora duration-ratio grading, phrase-scoped pitch evaluation, and RMS loudness-spike detection.
-    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.5.0`, update `CHANGELOG.md`, tag `v1.5.0`, and push with `--follow-tags`.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.7.0`, tag `v1.7.0`, and push with `--follow-tags`.TDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.5.0`, update `CHANGELOG.md`, tag `v1.5.0`, and push with `--follow-tags`.
 
 - [x] **Phase 18: Adaptive Lesson Planner, BYOR Corpus Engine & Dojo Overhaul (`v1.6.0`)**
   - **Reframe Anki as BYOR Corpus & Replace Card-SRS (`kotodama-core`):**
@@ -80,9 +80,9 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Rewrite `README.md`, `SPEC.md`, `AGENTS.md`, and `CHANGELOG.md` to reflect the BYOR corpus architecture, Learner Skill Profile, Teach-Before-Grade Daily Lesson Planner, and removal of FSRS card-queue scheduling (updating Phase 19's mobile sync spec accordingly).
   - **Tests & Release (`v1.6.0`):**
     - Add unit tests covering Skill Profile persistence/updates, perception-gated progression, isolated-word vs. particle-phrase multiple-choice distractor rules, adaptive Daily Lesson generation, sentence-length ceiling scaling, and BYOR exemplar variety.
-    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.6.0`, tag `v1.6.0`, and push with `--follow-tags`.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.7.0`, tag `v1.7.0`, and push with `--follow-tags`.TDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.6.0`, tag `v1.6.0`, and push with `--follow-tags`.
 
-- [ ] **Phase 19: Studs-Out Teaching, State-Machine & UX Renovation (`v1.7.0`)**
+- [x] **Phase 19: Studs-Out Teaching, State-Machine & UX Renovation (`v1.7.0`)**
   - **Delete Legacy Card-SRS UI & Rewrite Practice as a Strict State Machine (`kotodama-desktop` & `kotodama-core`):**
     - Completely delete the legacy FSRS card-queue panel (`Mora Purity | Pitch Accent | Combined Shadowing` mode switcher, `All Due`, `Extra Study (All Active Cards)`, `1–4` FSRS rating overrides), the `"All Due Cards Caught Up"` screen, and `Per-Card Pitch Accent Error History` from the UI and active state (keeping SQLite migrations backwards-compatible).
     - Refactor active Practice into a strict Rust `enum LessonStep` (`Teaching`, `ListeningQuiz`, `SpeakingWarmup`, `SpeakingDrill`, `LessonComplete`) so mic capture, VAD timers, and `R` recording shortcuts are compile-time impossible outside Speaking steps.
@@ -95,7 +95,7 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Rewrite `README.md`, `assets/kotodama.desktop`, `assets/io.github.daniel_mclarty.kotodama.metainfo.xml`, and every user-facing UI string, toast, and coaching cue following the new `AGENTS.md` Copy Rules (zero `"BYOR"`, `"HVPT"`, `"Ear-First Gate"`, `"Teaching Intro"`, `"Perception Drill"`, `"Ceiling-Bounded"`, `"FSRS"`, or `"VAD speech threshold"` jargon; proper singular/plural grammar everywhere).
   - **Tests & Release (`v1.7.0`):**
     - Add unit tests verifying: (1) Teaching steps include pattern name, pitch shape, and 3–4 mora defaults, (2) Listening blocks contain mixed contrasting patterns, (3) mic/VAD cannot trigger outside Speaking steps, and (4) finishing a lesson enters `LessonComplete` with zero FSRS fallback.
-    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUS
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.7.0`, tag `v1.7.0`, and push with `--follow-tags`.
 
 - [ ] **Phase 20: Android Mobile Client via UniFFI (`v2.0.0`)**
   - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, Learner Skill Profile, BYOR corpus, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
