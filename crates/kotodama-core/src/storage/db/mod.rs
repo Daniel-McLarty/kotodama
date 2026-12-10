@@ -1199,6 +1199,33 @@ impl KotodamaDb {
         Ok((review_id, streak))
     }
 
+    /// Persists a graded speaking drill attempt and per-mora clarity data for Dashboard analytics
+    /// without altering FSRS state or incrementing lesson-completion streaks.
+    pub fn record_speaking_drill_analytics(
+        &mut self,
+        review: &ReviewLogEntry,
+        attempts: &[MoraAttempt],
+    ) -> Result<i64> {
+        let local_device_id = self.device_id()?;
+        let tx = self
+            .conn
+            .transaction()
+            .context("Failed to start SQLite transaction for speaking analytics")?;
+
+        let (review_id, review_event_id) = insert_review_log_conn(&tx, review, &local_device_id)?;
+        record_mora_attempts_tx(
+            &tx,
+            Some(review_id),
+            Some(review_event_id.as_str()),
+            attempts,
+            &local_device_id,
+        )?;
+
+        tx.commit()
+            .context("Failed to commit speaking analytics SQLite transaction")?;
+        Ok(review_id)
+    }
+
     /// Resets all pronunciation streaks, FSRS schedules, review history, and kana stats while preserving connected decks and exclusions.
     pub fn reset_all_progress(&mut self, daily_goal: DailyGoal) -> Result<DailyStreak> {
         let tx = self

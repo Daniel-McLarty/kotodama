@@ -68,25 +68,115 @@ impl PitchPatternKind {
     /// Human-readable label for UI badges and lesson headers.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Heiban => "Heiban [0]",
-            Self::Atamadaka => "Atamadaka [1]",
-            Self::Nakadaka => "Nakadaka [2..n-1]",
-            Self::Odaka => "Odaka [n]",
+            Self::Heiban => "Heiban (Flat)",
+            Self::Atamadaka => "Atamadaka (Head-High)",
+            Self::Nakadaka => "Nakadaka (Mid-Drop)",
+            Self::Odaka => "Odaka (Tail-High)",
             Self::MultiPhrase => "Multi-Phrase",
         }
     }
 
-    /// Perception-drill display label, collapsing Heiban and Odaka on isolated citation words.
+    /// Listening quiz choice label, collapsing Heiban and Odaka on isolated citation words.
     pub const fn perception_label(self, is_particle_phrase: bool) -> &'static str {
         match self {
-            Self::Atamadaka => "Atamadaka [1] · Head-High (H→L)",
-            Self::Nakadaka => "Nakadaka · Mid-Drop (L→H→L)",
+            Self::Atamadaka => "Atamadaka · Drops after mora 1 (H→L)",
+            Self::Nakadaka => "Nakadaka · Drops mid-word (L→H→L)",
             Self::Heiban | Self::Odaka if !is_particle_phrase => {
-                "Flat (Heiban / Odaka) · No Word Drop (L→H)"
+                "Flat (Heiban / Odaka) · No drop in word (L→H)"
             }
-            Self::Heiban => "Heiban [0] · Stays High on Particle (L→H→H)",
-            Self::Odaka => "Odaka [n] · Drops on Particle (L→H→L)",
+            Self::Heiban => "Heiban · Stays high on particle (L→H→H)",
+            Self::Odaka => "Odaka · Drops onto particle (L→H→L)",
             Self::MultiPhrase => "Multi-Phrase",
+        }
+    }
+}
+
+/// Three progressive stages on Kotodama's learner path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LearningStage {
+    /// Stage 1: learn to hear Tokyo pitch shapes before speaking drills.
+    PitchListening,
+    /// Stage 2: practice word pitch patterns and mora rhythm hazards.
+    WordPronunciation,
+    /// Stage 3: shadow natural sentences scaled to comfortable length.
+    SentenceShadowing,
+}
+
+impl LearningStage {
+    /// Ordered list of all three stages on the Learning Path.
+    pub const ALL: [Self; 3] = [
+        Self::PitchListening,
+        Self::WordPronunciation,
+        Self::SentenceShadowing,
+    ];
+
+    /// One-based stage number (`1`, `2`, or `3`).
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::PitchListening => 1,
+            Self::WordPronunciation => 2,
+            Self::SentenceShadowing => 3,
+        }
+    }
+
+    /// Plain-English stage title for the Learning Path bar.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::PitchListening => "Pitch Listening",
+            Self::WordPronunciation => "Word Pronunciation",
+            Self::SentenceShadowing => "Sentence Shadowing",
+        }
+    }
+
+    /// Short plain-English description of what this stage focuses on.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::PitchListening => "Train your ear to tell pitch patterns apart",
+            Self::WordPronunciation => "Speak blocked words by pattern and rhythm",
+            Self::SentenceShadowing => "Shadow natural sentences at your pace",
+        }
+    }
+}
+
+/// On-demand focused drill categories outside the main daily lesson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FocusedPracticeKind {
+    /// Contrasting pitch-shape listening practice with recordings from your deck.
+    PitchListening,
+    /// Rhythm drills targeting doubled consonants (`っ`), long vowels, and tricky morae.
+    MoraRhythm,
+    /// Sentence shadowing matched to your comfortable sentence length.
+    SentenceShadowing,
+    /// Targeted speaking drills on the kana you miss most often.
+    WeakestKana,
+}
+
+impl FocusedPracticeKind {
+    /// Ordered list of all on-demand focused practice drills.
+    pub const ALL: [Self; 4] = [
+        Self::PitchListening,
+        Self::MoraRhythm,
+        Self::SentenceShadowing,
+        Self::WeakestKana,
+    ];
+
+    /// Plain-English button label for the Practice Lobby.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PitchListening => "Pitch Listening",
+            Self::MoraRhythm => "Mora Rhythm",
+            Self::SentenceShadowing => "Sentence Shadowing",
+            Self::WeakestKana => "Weakest Kana",
+        }
+    }
+
+    /// Short plain-English description for the Focused Practice card.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::PitchListening => "Contrast pitch patterns by ear",
+            Self::MoraRhythm => "Drill っ, long vowels, and tricky beats",
+            Self::SentenceShadowing => "Shadow sentences at your length",
+            Self::WeakestKana => "Target your lowest-scoring sounds",
         }
     }
 }
@@ -106,9 +196,9 @@ impl SkillCategory {
     /// Human-readable category label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Perception => "Ear Perception",
+            Self::Perception => "Pitch Listening",
             Self::PitchProduction => "Pitch Patterns",
-            Self::MoraRhythm => "Mora Rhythm & Hazards",
+            Self::MoraRhythm => "Mora Rhythm",
         }
     }
 }
@@ -260,23 +350,23 @@ impl SkillKey {
     /// Human-readable label for UI display and lesson headers.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::PerceptionAtamadaka => "Atamadaka Ear Recognition",
-            Self::PerceptionNakadaka => "Nakadaka Ear Recognition",
-            Self::PerceptionFlatIsolated => "Flat (Heiban/Odaka) Ear Recognition",
-            Self::PerceptionHeibanVsOdakaParticle => "Heiban vs. Odaka (Particles)",
-            Self::PerceptionDurationContrast => "っ & Long-Vowel Contrast",
-            Self::ProductionHeiban => "Heiban [0] Production",
-            Self::ProductionHeavyInitialHeiban => "Heavy-Initial Heiban Production",
-            Self::ProductionAtamadaka => "Atamadaka [1] Production",
-            Self::ProductionNakadaka => "Nakadaka [2..n-1] Production",
-            Self::ProductionOdaka => "Odaka [n] Production",
+            Self::PerceptionAtamadaka => "Atamadaka Listening",
+            Self::PerceptionNakadaka => "Nakadaka Listening",
+            Self::PerceptionFlatIsolated => "Flat Pattern Listening",
+            Self::PerceptionHeibanVsOdakaParticle => "Heiban vs. Odaka with Particles",
+            Self::PerceptionDurationContrast => "Doubled Consonants & Long Vowels",
+            Self::ProductionHeiban => "Heiban (Flat) Speaking",
+            Self::ProductionHeavyInitialHeiban => "Heavy-Start Heiban Speaking",
+            Self::ProductionAtamadaka => "Atamadaka Speaking",
+            Self::ProductionNakadaka => "Nakadaka Speaking",
+            Self::ProductionOdaka => "Odaka Speaking",
             Self::RhythmHazard(PronunciationHazard::Sokuon) => "Doubled Consonants (っ)",
-            Self::RhythmHazard(PronunciationHazard::LongVowel) => "Long Vowels (ー)",
+            Self::RhythmHazard(PronunciationHazard::LongVowel) => "Long Vowels",
             Self::RhythmHazard(PronunciationHazard::MultiMoraPitch) => "Multi-Mora Pitch",
             Self::RhythmHazard(PronunciationHazard::TrickyMora) => "Tricky Morae",
             Self::RhythmHazard(PronunciationHazard::MinimalPair) => "Minimal Pairs",
-            Self::RhythmDurationAccuracy => "Mora Duration Isochrony",
-            Self::RhythmLoudnessVsPitchControl => "Pitch Without Loudness Spikes",
+            Self::RhythmDurationAccuracy => "Mora Timing",
+            Self::RhythmLoudnessVsPitchControl => "Steady Volume on High Pitch",
         }
     }
 
@@ -417,6 +507,36 @@ impl LearnerSkillProfile {
     pub fn is_production_unlocked(&self) -> bool {
         self.placement_tested_out
             || self.category_mastery(SkillCategory::Perception) >= Self::PERCEPTION_UNLOCK_THRESHOLD
+    }
+
+    /// Returns the learner's current stage on the 3-stage Learning Path.
+    pub fn current_learning_stage(&self) -> LearningStage {
+        if !self.is_production_unlocked() {
+            LearningStage::PitchListening
+        } else if self.category_mastery(SkillCategory::PitchProduction) < 75.0
+            && self.category_mastery(SkillCategory::MoraRhythm) < 75.0
+        {
+            LearningStage::WordPronunciation
+        } else {
+            LearningStage::SentenceShadowing
+        }
+    }
+
+    /// Plain-English guidance describing what unlocks the next stage on the Learning Path.
+    pub fn next_stage_unlock_hint(&self) -> String {
+        let listening = self.category_mastery(SkillCategory::Perception);
+        match self.current_learning_stage() {
+            LearningStage::PitchListening => format!(
+                "Listening accuracy is {listening:.0}%. Reach 85% (or pass the Placement Check) to unlock Word Pronunciation."
+            ),
+            LearningStage::WordPronunciation => {
+                "Word Pronunciation is unlocked. Keep building word accuracy toward 75% to make Sentence Shadowing your main focus.".to_string()
+            }
+            LearningStage::SentenceShadowing => format!(
+                "All stages unlocked! Sentences adapt automatically up to {} morae.",
+                self.sentence_length_ceiling
+            ),
+        }
     }
 
     /// Records a graded attempt for `skill` and updates its rolling mastery.
@@ -594,11 +714,26 @@ impl LessonGradingState {
     /// Short badge label rendered in the Practice header.
     pub const fn badge(self) -> &'static str {
         match self {
-            Self::UngradedTeaching => "Teaching · Ungraded",
+            Self::UngradedTeaching => "Lesson Guide · Ungraded",
             Self::UngradedWarmup => "Warmup · Ungraded",
             Self::Graded => "Graded",
         }
     }
+}
+
+/// Structured pitch-diagram and listening-tip metadata attached to Teaching items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeachingPromptInfo {
+    /// Classified pitch-accent pattern for this example.
+    pub pattern: PitchPatternKind,
+    /// Plain-English pattern label (for example, `"Atamadaka · Drops after mora 1"`).
+    pub pattern_label: String,
+    /// Plain-English listening tip explaining what to listen for in the recording.
+    pub listening_tip: String,
+    /// Mora pitch cells `(kana, is_high, drop_after)` rendered directly over the kana.
+    pub mora_specs: Vec<(String, bool, bool)>,
+    /// Canonical kana reading shown beneath the pitch diagram.
+    pub canonical_kana: String,
 }
 
 /// Single choice in a Kotu-style `1`–`4` pitch-shape perception drill.
@@ -646,6 +781,9 @@ pub struct LessonItem {
     pub target_skill: SkillKey,
     /// Optional perception question (populated for `PerceptionDrill` blocks).
     pub perception: Option<PerceptionQuestion>,
+    /// Optional teaching breakdown (populated for `TeachingIntro` blocks).
+    #[serde(default)]
+    pub teaching: Option<TeachingPromptInfo>,
 }
 
 /// Ordered block inside a [`DailyLessonPlan`].

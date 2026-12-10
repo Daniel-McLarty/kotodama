@@ -6,13 +6,15 @@ use chrono::NaiveDate;
 use kotodama_scoring::mora::segment_kana_into_morae;
 
 use crate::models::{
-    AnkiCard, ByorCorpusEntry, DailyLessonPlan, LearnerSkillProfile, LessonBlock,
-    LessonBlockKind, LessonGradingState, LessonItem, PerceptionOption, PerceptionQuestion,
-    PitchPatternKind, PracticeTargetClip, PronunciationHazard, SkillKey,
+    AnkiCard, ByorCorpusEntry, DailyLessonPlan, FocusedPracticeKind, LearnerSkillProfile,
+    LessonBlock, LessonBlockKind, LessonGradingState, LessonItem, PerceptionOption,
+    PerceptionQuestion, PitchLevel, PitchPatternKind, PracticeTargetClip, PronunciationHazard,
+    SkillKey, TeachingPromptInfo,
 };
+use crate::scoring::card_targets::resolve_canonical_card_target;
 
 /// Generates a deterministic ~5–10 minute adaptive daily lesson from the learner's
-/// [`LearnerSkillProfile`] and indexed BYOR [`ByorCorpusEntry`] corpus.
+/// [`LearnerSkillProfile`] and indexed deck corpus.
 pub fn generate_daily_lesson(
     date: NaiveDate,
     profile: &LearnerSkillProfile,
@@ -20,6 +22,7 @@ pub fn generate_daily_lesson(
     cards: &[AnkiCard],
 ) -> DailyLessonPlan {
     let card_map: HashMap<i64, &AnkiCard> = cards.iter().map(|c| (c.card_id, c)).collect();
+    let entry_map: HashMap<i64, &ByorCorpusEntry> = corpus.iter().map(|e| (e.card_id, e)).collect();
     let perception_unlocked = profile.is_production_unlocked();
     let focus_skill = if perception_unlocked {
         profile.weakest_production_skill()
@@ -30,40 +33,43 @@ pub fn generate_daily_lesson(
     let mut used_card_ids: HashSet<i64> = HashSet::new();
     let mut blocks = Vec::new();
 
-    // 1. Teaching Intro Block (Ungraded)
-    let intro_cards = select_exemplars_for_skill(
-        focus_skill,
-        corpus,
-        &card_map,
-        &used_card_ids,
-        3,
-        true,
-    );
-    for item in &intro_cards {
-        used_card_ids.insert(item.card_id);
+    // 1. Lesson Guide Block (Ungraded Teaching)
+    let intro_cards = if perception_unlocked {
+        select_exemplars_for_skill(focus_skill, corpus, &card_map, &used_card_ids, 3, true)
+    } else {
+        select_contrasting_teaching_cards(focus_skill, corpus, &card_map, &used_card_ids, 3)
+    };
+    for card in &intro_cards {
+        used_card_ids.insert(card.card_id);
     }
     let intro_items: Vec<LessonItem> = intro_cards
         .into_iter()
-        .map(|card| LessonItem {
-            card: card.clone(),
-            target_clip: PracticeTargetClip::Word,
-            target_skill: focus_skill,
-            perception: None,
+        .map(|card| {
+            let teaching = entry_map
+                .get(&card.card_id)
+                .map(|entry| build_teaching_prompt(card, entry));
+            LessonItem {
+                card: card.clone(),
+                target_clip: PracticeTargetClip::Word,
+                target_skill: focus_skill,
+                perception: None,
+                teaching,
+            }
         })
         .collect();
 
     let micro_lesson_id = focus_skill.micro_lesson_id();
     blocks.push(LessonBlock {
         kind: LessonBlockKind::TeachingIntro,
-        title: format!("1. Teaching Intro · {}", focus_skill.label()),
-        subtitle: "Listen to 2–3 native BYOR recordings and review the pattern guide before any grading."
+        title: format!("Lesson Guide · {}", focus_skill.label()),
+        subtitle: "Listen to these recordings from your deck and notice the pitch shape before any grading."
             .to_string(),
         grading_state: LessonGradingState::UngradedTeaching,
         micro_lesson_id: Some(micro_lesson_id.to_string()),
         items: intro_items,
     });
 
-    // 2. Gated Ear-First Perception Block
+    // 2. Contrasting Listening Practice Block
     let perception_skill = profile.weakest_perception_skill();
     let perception_items = build_perception_block_items(
         perception_skill,
@@ -74,16 +80,16 @@ pub fn generate_daily_lesson(
     );
     if !perception_items.is_empty() {
         let subtitle = if perception_unlocked {
-            "Ear check: identify the pitch shape (keys 1–4) from native audio.".to_string()
+            "Pick the pitch shape you hear (keys 1–4).".to_string()
         } else {
             format!(
-                "Ear-first gate: reach {:.0}% perception mastery (or take the Placement Check) to unlock Production.",
+                "Listening Stage: reach {:.0}% accuracy (or pass the Placement Check) to unlock speaking drills.",
                 LearnerSkillProfile::PERCEPTION_UNLOCK_THRESHOLD
             )
         };
         blocks.push(LessonBlock {
             kind: LessonBlockKind::PerceptionDrill,
-            title: "2. Ear-First Perception Drill".to_string(),
+            title: "Listening Practice".to_string(),
             subtitle,
             grading_state: LessonGradingState::Graded,
             micro_lesson_id: None,
@@ -91,16 +97,10 @@ pub fn generate_daily_lesson(
         });
     }
 
-    // 3. Ungraded Warmup + Blocked Production Drills (when unlocked)
+    // 3. Speaking Warmup + Word Pronunciation + Sentence Shadowing (when unlocked)
     if perception_unlocked {
-        let warmup_cards = select_exemplars_for_skill(
-            focus_skill,
-            corpus,
-            &card_map,
-            &used_card_ids,
-            1,
-            true,
-        );
+        let warmup_cards =
+            select_exemplars_for_skill(focus_skill, corpus, &card_map, &used_card_ids, 1, true);
         if !warmup_cards.is_empty() {
             for card in &warmup_cards {
                 used_card_ids.insert(card.card_id);
@@ -112,27 +112,21 @@ pub fn generate_daily_lesson(
                     target_clip: PracticeTargetClip::Word,
                     target_skill: focus_skill,
                     perception: None,
+                    teaching: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
                 kind: LessonBlockKind::UngradedWarmup,
-                title: "3. Calibration Warmup".to_string(),
-                subtitle: "Ungraded take to dial in your mic level and pitch range before scoring."
-                    .to_string(),
+                title: "Speaking Warmup".to_string(),
+                subtitle: "One ungraded take to warm up your voice and check your mic.".to_string(),
                 grading_state: LessonGradingState::UngradedWarmup,
                 micro_lesson_id: None,
                 items: warmup_items,
             });
         }
 
-        let blocked_cards = select_exemplars_for_skill(
-            focus_skill,
-            corpus,
-            &card_map,
-            &used_card_ids,
-            6,
-            true,
-        );
+        let blocked_cards =
+            select_exemplars_for_skill(focus_skill, corpus, &card_map, &used_card_ids, 6, true);
         if !blocked_cards.is_empty() {
             for card in &blocked_cards {
                 used_card_ids.insert(card.card_id);
@@ -144,12 +138,13 @@ pub fn generate_daily_lesson(
                     target_clip: PracticeTargetClip::Word,
                     target_skill: focus_skill,
                     perception: None,
+                    teaching: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
                 kind: LessonBlockKind::BlockedProduction,
-                title: format!("4. Blocked Production · {}", focus_skill.label()),
-                subtitle: "Varied BYOR words sharing today's target pattern or rhythm hazard."
+                title: format!("Word Pronunciation · {}", focus_skill.label()),
+                subtitle: "Practice different words from your deck that share today's focus."
                     .to_string(),
                 grading_state: LessonGradingState::Graded,
                 micro_lesson_id: None,
@@ -157,8 +152,7 @@ pub fn generate_daily_lesson(
             });
         }
 
-        // 4. Ceiling-Bounded Sentence Shadowing
-        let sentence_cards = select_ceiling_bounded_sentences(
+        let sentence_cards = select_sentences_within_length(
             corpus,
             &card_map,
             &used_card_ids,
@@ -173,15 +167,16 @@ pub fn generate_daily_lesson(
                     target_clip: PracticeTargetClip::Sentence,
                     target_skill: SkillKey::RhythmDurationAccuracy,
                     perception: None,
+                    teaching: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
                 kind: LessonBlockKind::SentenceShadowing,
                 title: format!(
-                    "5. Sentence Shadowing (<= {} morae)",
+                    "Sentence Shadowing (up to {} morae)",
                     profile.sentence_length_ceiling
                 ),
-                subtitle: "Sentences bounded by your current Sentence Length Ceiling."
+                subtitle: "Natural sentences matched to your current Max Sentence Length."
                     .to_string(),
                 grading_state: LessonGradingState::Graded,
                 micro_lesson_id: None,
@@ -200,8 +195,311 @@ pub fn generate_daily_lesson(
     }
 }
 
-/// Builds a 4-question Placement / Test-Out perception check covering isolated words
-/// and particle phrases so experienced learners can unlock Production immediately.
+/// Generates an on-demand focused drill lesson for a specific [`FocusedPracticeKind`].
+pub fn generate_focused_practice_lesson(
+    date: NaiveDate,
+    kind: FocusedPracticeKind,
+    profile: &LearnerSkillProfile,
+    corpus: &[ByorCorpusEntry],
+    cards: &[AnkiCard],
+    weakest_kana: &[String],
+) -> DailyLessonPlan {
+    let card_map: HashMap<i64, &AnkiCard> = cards.iter().map(|c| (c.card_id, c)).collect();
+    let entry_map: HashMap<i64, &ByorCorpusEntry> = corpus.iter().map(|e| (e.card_id, e)).collect();
+    let mut used_card_ids: HashSet<i64> = HashSet::new();
+    let mut blocks = Vec::new();
+
+    match kind {
+        FocusedPracticeKind::PitchListening => {
+            let focus_skill = profile.weakest_perception_skill();
+            let intro_cards = select_contrasting_teaching_cards(
+                focus_skill,
+                corpus,
+                &card_map,
+                &used_card_ids,
+                3,
+            );
+            for c in &intro_cards {
+                used_card_ids.insert(c.card_id);
+            }
+            if !intro_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::TeachingIntro,
+                    title: "Lesson Guide · Pitch Listening".to_string(),
+                    subtitle: "Hear each pitch shape before testing your ear.".to_string(),
+                    grading_state: LessonGradingState::UngradedTeaching,
+                    micro_lesson_id: Some("four-pitch-patterns".to_string()),
+                    items: intro_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            teaching: entry_map
+                                .get(&card.card_id)
+                                .map(|entry| build_teaching_prompt(card, entry)),
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: focus_skill,
+                            perception: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            let quiz_items = build_perception_block_items(
+                focus_skill,
+                corpus,
+                &card_map,
+                &mut used_card_ids,
+                6,
+            );
+            if !quiz_items.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::PerceptionDrill,
+                    title: "Listening Practice · Contrasting Patterns".to_string(),
+                    subtitle: "Pick the pitch shape you hear (keys 1–4).".to_string(),
+                    grading_state: LessonGradingState::Graded,
+                    micro_lesson_id: None,
+                    items: quiz_items,
+                });
+            }
+
+            DailyLessonPlan {
+                date,
+                focus_skill,
+                focus_label: kind.label().to_string(),
+                perception_unlocked: profile.is_production_unlocked(),
+                sentence_length_ceiling: profile.sentence_length_ceiling,
+                blocks,
+            }
+        }
+        FocusedPracticeKind::MoraRhythm => {
+            let rhythm_skill = SkillKey::RhythmDurationAccuracy;
+            let rhythm_candidates = filter_and_sort_corpus(corpus, &card_map, &used_card_ids, |e| {
+                e.hazards.contains(&PronunciationHazard::Sokuon)
+                    || e.hazards.contains(&PronunciationHazard::LongVowel)
+                    || e.hazards.contains(&PronunciationHazard::TrickyMora)
+            });
+
+            let intro_cards =
+                take_cards_with_fallback(&rhythm_candidates, corpus, &card_map, &mut used_card_ids, 2);
+            if !intro_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::TeachingIntro,
+                    title: "Lesson Guide · Mora Rhythm".to_string(),
+                    subtitle: "Listen to steady timing on doubled consonants and long vowels."
+                        .to_string(),
+                    grading_state: LessonGradingState::UngradedTeaching,
+                    micro_lesson_id: Some("long-vowels-geminates-nasal".to_string()),
+                    items: intro_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            teaching: entry_map
+                                .get(&card.card_id)
+                                .map(|entry| build_teaching_prompt(card, entry)),
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: rhythm_skill,
+                            perception: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            let warmup_cards =
+                take_cards_with_fallback(&rhythm_candidates, corpus, &card_map, &mut used_card_ids, 1);
+            if !warmup_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::UngradedWarmup,
+                    title: "Speaking Warmup".to_string(),
+                    subtitle: "One ungraded take to warm up your voice and check your mic."
+                        .to_string(),
+                    grading_state: LessonGradingState::UngradedWarmup,
+                    micro_lesson_id: None,
+                    items: warmup_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: rhythm_skill,
+                            perception: None,
+                            teaching: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            let drill_cards =
+                take_cards_with_fallback(&rhythm_candidates, corpus, &card_map, &mut used_card_ids, 6);
+            if !drill_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::BlockedProduction,
+                    title: "Mora Rhythm Practice".to_string(),
+                    subtitle: "Hold long vowels and silent っ beats clearly.".to_string(),
+                    grading_state: LessonGradingState::Graded,
+                    micro_lesson_id: None,
+                    items: drill_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: rhythm_skill,
+                            perception: None,
+                            teaching: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            DailyLessonPlan {
+                date,
+                focus_skill: rhythm_skill,
+                focus_label: kind.label().to_string(),
+                perception_unlocked: profile.is_production_unlocked(),
+                sentence_length_ceiling: profile.sentence_length_ceiling,
+                blocks,
+            }
+        }
+        FocusedPracticeKind::SentenceShadowing => {
+            let skill = SkillKey::RhythmDurationAccuracy;
+            let warmup = select_sentences_within_length(
+                corpus,
+                &card_map,
+                &used_card_ids,
+                profile.sentence_length_ceiling,
+                1,
+            );
+            for c in &warmup {
+                used_card_ids.insert(c.card_id);
+            }
+            if !warmup.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::UngradedWarmup,
+                    title: "Speaking Warmup".to_string(),
+                    subtitle: "Shadow one short sentence to calibrate your mic and pacing."
+                        .to_string(),
+                    grading_state: LessonGradingState::UngradedWarmup,
+                    micro_lesson_id: None,
+                    items: warmup
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Sentence,
+                            target_skill: skill,
+                            perception: None,
+                            teaching: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            let sentences = select_sentences_within_length(
+                corpus,
+                &card_map,
+                &used_card_ids,
+                profile.sentence_length_ceiling,
+                5,
+            );
+            if !sentences.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::SentenceShadowing,
+                    title: format!(
+                        "Sentence Shadowing (up to {} morae)",
+                        profile.sentence_length_ceiling
+                    ),
+                    subtitle: "Natural sentences matched to your current Max Sentence Length."
+                        .to_string(),
+                    grading_state: LessonGradingState::Graded,
+                    micro_lesson_id: None,
+                    items: sentences
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Sentence,
+                            target_skill: skill,
+                            perception: None,
+                            teaching: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            DailyLessonPlan {
+                date,
+                focus_skill: skill,
+                focus_label: kind.label().to_string(),
+                perception_unlocked: profile.is_production_unlocked(),
+                sentence_length_ceiling: profile.sentence_length_ceiling,
+                blocks,
+            }
+        }
+        FocusedPracticeKind::WeakestKana => {
+            let skill = SkillKey::RhythmHazard(PronunciationHazard::TrickyMora);
+            let kana_candidates = filter_and_sort_corpus(corpus, &card_map, &used_card_ids, |e| {
+                !weakest_kana.is_empty()
+                    && weakest_kana
+                        .iter()
+                        .any(|k| !k.is_empty() && e.canonical_kana.contains(k.as_str()))
+            });
+
+            let intro_cards =
+                take_cards_with_fallback(&kana_candidates, corpus, &card_map, &mut used_card_ids, 2);
+            if !intro_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::TeachingIntro,
+                    title: "Lesson Guide · Weakest Kana".to_string(),
+                    subtitle: "Hear your target sounds in clean words before speaking.".to_string(),
+                    grading_state: LessonGradingState::UngradedTeaching,
+                    micro_lesson_id: Some("mora-timing-vs-stress".to_string()),
+                    items: intro_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            teaching: entry_map
+                                .get(&card.card_id)
+                                .map(|entry| build_teaching_prompt(card, entry)),
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: skill,
+                            perception: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            let drill_cards =
+                take_cards_with_fallback(&kana_candidates, corpus, &card_map, &mut used_card_ids, 6);
+            if !drill_cards.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::BlockedProduction,
+                    title: "Weakest Kana Practice".to_string(),
+                    subtitle: "Speak words containing your lowest-scoring sounds.".to_string(),
+                    grading_state: LessonGradingState::Graded,
+                    micro_lesson_id: None,
+                    items: drill_cards
+                        .into_iter()
+                        .map(|card| LessonItem {
+                            card: card.clone(),
+                            target_clip: PracticeTargetClip::Word,
+                            target_skill: skill,
+                            perception: None,
+                            teaching: None,
+                        })
+                        .collect(),
+                });
+            }
+
+            DailyLessonPlan {
+                date,
+                focus_skill: skill,
+                focus_label: kind.label().to_string(),
+                perception_unlocked: profile.is_production_unlocked(),
+                sentence_length_ceiling: profile.sentence_length_ceiling,
+                blocks,
+            }
+        }
+    }
+}
+
+/// Builds a 4-question Placement Check covering contrasting pitch patterns and particle phrases
+/// so experienced learners can unlock Word Pronunciation immediately.
 pub fn generate_placement_check(
     corpus: &[ByorCorpusEntry],
     cards: &[AnkiCard],
@@ -217,7 +515,7 @@ pub fn generate_placement_check(
     )
 }
 
-/// Builds Kotu-style multiple-choice pitch-shape options for a BYOR item.
+/// Builds Kotu-style multiple-choice pitch-shape options for a deck recording.
 ///
 /// Isolated citation words collapse *Heiban* and *Odaka* into a single `"Flat (Heiban / Odaka)"`
 /// choice, whereas particle phrases separate *Heiban* (`L→H→H`) from *Odaka* (`L→H→L`).
@@ -226,8 +524,11 @@ pub fn build_perception_question(
     entry: &ByorCorpusEntry,
     target_skill: SkillKey,
 ) -> PerceptionQuestion {
-    let is_particle_phrase =
-        entry.has_particle_context && matches!(entry.pitch_pattern, PitchPatternKind::Heiban | PitchPatternKind::Odaka);
+    let is_particle_phrase = entry.has_particle_context
+        && matches!(
+            entry.pitch_pattern,
+            PitchPatternKind::Heiban | PitchPatternKind::Odaka
+        );
     let morae = segment_kana_into_morae(&entry.canonical_kana);
     let correct = entry.pitch_pattern;
 
@@ -288,6 +589,350 @@ pub fn build_perception_question(
     }
 }
 
+/// Builds a rich [`TeachingPromptInfo`] with pitch-shape cells, exact pattern label,
+/// and a plain-English listening tip.
+pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> TeachingPromptInfo {
+    let resolved = resolve_canonical_card_target(card, PracticeTargetClip::Word)
+        .ok()
+        .flatten()
+        .filter(|utt| !utt.morae.is_empty() && utt.accent_phrase_count <= 1);
+
+    let (canonical_kana, pattern, mora_specs, drop_pos) = if let Some(utt) = resolved {
+        let pattern = PitchPatternKind::from_canonical_utterance(&utt);
+        let drop_pos = utt.morae.iter().position(|m| m.is_accent_nucleus);
+        let specs = utt
+            .morae
+            .iter()
+            .map(|m| {
+                (
+                    m.kana.clone(),
+                    m.pitch_level == PitchLevel::High,
+                    m.is_accent_nucleus,
+                )
+            })
+            .collect();
+        (utt.canonical_kana, pattern, specs, drop_pos)
+    } else {
+        let morae = segment_kana_into_morae(&entry.canonical_kana);
+        let specs = synthesize_pattern_mora_specs(&morae, entry.pitch_pattern, false);
+        let drop_pos = specs.iter().position(|(_, _, drop_after)| *drop_after);
+        (
+            entry.canonical_kana.clone(),
+            entry.pitch_pattern,
+            specs,
+            drop_pos,
+        )
+    };
+
+    let (pattern_label, listening_tip) = match pattern {
+        PitchPatternKind::Heiban => (
+            "Heiban · Rises on mora 2 and stays high".to_string(),
+            "Listen for a low first beat, then a steady high tone all the way to the end."
+                .to_string(),
+        ),
+        PitchPatternKind::Atamadaka => (
+            "Atamadaka · Drops after mora 1".to_string(),
+            "Listen for a bright, high first beat that drops immediately on the second beat."
+                .to_string(),
+        ),
+        PitchPatternKind::Nakadaka => {
+            let drop_mora = drop_pos.map_or(2, |idx| idx + 1);
+            (
+                format!("Nakadaka · Drops after mora {drop_mora}"),
+                format!(
+                    "Listen for the voice rising on beat 2, then stepping down right after beat {drop_mora}."
+                ),
+            )
+        }
+        PitchPatternKind::Odaka => (
+            "Odaka · Drops onto a following particle".to_string(),
+            "On its own it sounds flat like Heiban, but notice how the pitch drops onto the next particle."
+                .to_string(),
+        ),
+        PitchPatternKind::MultiPhrase => (
+            "Multi-Phrase".to_string(),
+            "Listen for each phrase starting fresh with its own pitch shape.".to_string(),
+        ),
+    };
+
+    TeachingPromptInfo {
+        pattern,
+        pattern_label,
+        listening_tip,
+        mora_specs,
+        canonical_kana,
+    }
+}
+
+fn teaching_length_rank(mora_count: usize) -> u8 {
+    match mora_count {
+        3 | 4 => 0,
+        5 | 6 => 1,
+        7.. => 2,
+        _ => 3,
+    }
+}
+
+fn sort_corpus_preferring_3_to_4_morae(
+    entries: &mut [&ByorCorpusEntry],
+    card_map: &HashMap<i64, &AnkiCard>,
+) {
+    entries.sort_by(|a, b| {
+        let a_issues = card_map
+            .get(&a.card_id)
+            .map_or(0, |c| c.audio_issues.len());
+        let b_issues = card_map
+            .get(&b.card_id)
+            .map_or(0, |c| c.audio_issues.len());
+        teaching_length_rank(a.mora_count)
+            .cmp(&teaching_length_rank(b.mora_count))
+            .then_with(|| a_issues.cmp(&b_issues))
+            .then_with(|| a.last_practiced_at_ms.cmp(&b.last_practiced_at_ms))
+            .then_with(|| a.practice_count.cmp(&b.practice_count))
+            .then_with(|| a.card_id.cmp(&b.card_id))
+    });
+}
+
+fn filter_and_sort_corpus<'a, F>(
+    corpus: &'a [ByorCorpusEntry],
+    card_map: &HashMap<i64, &AnkiCard>,
+    used_card_ids: &HashSet<i64>,
+    predicate: F,
+) -> Vec<&'a ByorCorpusEntry>
+where
+    F: Fn(&ByorCorpusEntry) -> bool,
+{
+    let mut entries: Vec<&ByorCorpusEntry> = corpus
+        .iter()
+        .filter(|e| !used_card_ids.contains(&e.card_id) && card_map.contains_key(&e.card_id))
+        .filter(|e| predicate(e))
+        .collect();
+    sort_corpus_preferring_3_to_4_morae(&mut entries, card_map);
+    entries
+}
+
+fn take_cards_with_fallback<'a>(
+    primary: &[&ByorCorpusEntry],
+    corpus: &[ByorCorpusEntry],
+    card_map: &HashMap<i64, &'a AnkiCard>,
+    used_card_ids: &mut HashSet<i64>,
+    limit: usize,
+) -> Vec<&'a AnkiCard> {
+    let mut selected = Vec::with_capacity(limit);
+    for entry in primary {
+        if selected.len() >= limit {
+            break;
+        }
+        if used_card_ids.contains(&entry.card_id) {
+            continue;
+        }
+        if let Some(&card) = card_map.get(&entry.card_id) {
+            used_card_ids.insert(entry.card_id);
+            selected.push(card);
+        }
+    }
+
+    if selected.len() < limit {
+        let fallback = filter_and_sort_corpus(corpus, card_map, used_card_ids, |e| e.mora_count >= 2);
+        for entry in fallback {
+            if selected.len() >= limit {
+                break;
+            }
+            if used_card_ids.contains(&entry.card_id) {
+                continue;
+            }
+            if let Some(&card) = card_map.get(&entry.card_id) {
+                used_card_ids.insert(entry.card_id);
+                selected.push(card);
+            }
+        }
+    }
+
+    selected
+}
+
+fn select_contrasting_teaching_cards<'a>(
+    focus_skill: SkillKey,
+    corpus: &[ByorCorpusEntry],
+    card_map: &HashMap<i64, &'a AnkiCard>,
+    used_card_ids: &HashSet<i64>,
+    limit: usize,
+) -> Vec<&'a AnkiCard> {
+    let mut available: Vec<&ByorCorpusEntry> = corpus
+        .iter()
+        .filter(|e| {
+            !used_card_ids.contains(&e.card_id)
+                && card_map.contains_key(&e.card_id)
+                && e.mora_count >= 2
+        })
+        .collect();
+    sort_corpus_preferring_3_to_4_morae(&mut available, card_map);
+
+    let mut atamadaka = Vec::new();
+    let mut nakadaka = Vec::new();
+    let mut flat = Vec::new();
+    for entry in &available {
+        match entry.pitch_pattern {
+            PitchPatternKind::Atamadaka => atamadaka.push(*entry),
+            PitchPatternKind::Nakadaka => nakadaka.push(*entry),
+            PitchPatternKind::Heiban | PitchPatternKind::Odaka | PitchPatternKind::MultiPhrase => {
+                flat.push(*entry);
+            }
+        }
+    }
+
+    let mut buckets = match focus_skill {
+        SkillKey::PerceptionNakadaka => vec![nakadaka, flat, atamadaka],
+        SkillKey::PerceptionFlatIsolated | SkillKey::PerceptionHeibanVsOdakaParticle => {
+            vec![flat, atamadaka, nakadaka]
+        }
+        _ => vec![atamadaka, nakadaka, flat],
+    };
+
+    let mut chosen = Vec::with_capacity(limit);
+    let mut seen = HashSet::new();
+    let mut round = 0;
+    while chosen.len() < limit {
+        let mut added_any = false;
+        for bucket in &mut buckets {
+            if chosen.len() >= limit {
+                break;
+            }
+            if let Some(entry) = bucket.get(round).copied()
+                && seen.insert(entry.card_id)
+                && let Some(&card) = card_map.get(&entry.card_id)
+            {
+                chosen.push(card);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+        round += 1;
+    }
+
+    if chosen.len() < limit {
+        for entry in available {
+            if chosen.len() >= limit {
+                break;
+            }
+            if seen.insert(entry.card_id)
+                && let Some(&card) = card_map.get(&entry.card_id)
+            {
+                chosen.push(card);
+            }
+        }
+    }
+
+    chosen
+}
+
+fn perception_skill_for_entry(entry: &ByorCorpusEntry, requested: SkillKey) -> SkillKey {
+    if requested == SkillKey::PerceptionDurationContrast
+        && (entry.hazards.contains(&PronunciationHazard::Sokuon)
+            || entry.hazards.contains(&PronunciationHazard::LongVowel))
+    {
+        return SkillKey::PerceptionDurationContrast;
+    }
+    if entry.has_particle_context
+        && matches!(
+            entry.pitch_pattern,
+            PitchPatternKind::Heiban | PitchPatternKind::Odaka
+        )
+    {
+        return SkillKey::PerceptionHeibanVsOdakaParticle;
+    }
+    match entry.pitch_pattern {
+        PitchPatternKind::Atamadaka => SkillKey::PerceptionAtamadaka,
+        PitchPatternKind::Nakadaka => SkillKey::PerceptionNakadaka,
+        PitchPatternKind::Heiban | PitchPatternKind::Odaka | PitchPatternKind::MultiPhrase => {
+            SkillKey::PerceptionFlatIsolated
+        }
+    }
+}
+
+fn interleave_contrasting_buckets<'a>(
+    entries: &[&'a ByorCorpusEntry],
+    perception_skill: SkillKey,
+    count: usize,
+) -> Vec<&'a ByorCorpusEntry> {
+    if count == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let mut buckets: Vec<Vec<&ByorCorpusEntry>> =
+        if perception_skill == SkillKey::PerceptionHeibanVsOdakaParticle {
+            let mut heiban_particle = Vec::new();
+            let mut odaka_particle = Vec::new();
+            let mut atamadaka = Vec::new();
+            let mut nakadaka = Vec::new();
+            let mut flat_other = Vec::new();
+            for &entry in entries {
+                match entry.pitch_pattern {
+                    PitchPatternKind::Heiban if entry.has_particle_context => {
+                        heiban_particle.push(entry);
+                    }
+                    PitchPatternKind::Odaka if entry.has_particle_context => {
+                        odaka_particle.push(entry);
+                    }
+                    PitchPatternKind::Atamadaka => atamadaka.push(entry),
+                    PitchPatternKind::Nakadaka => nakadaka.push(entry),
+                    PitchPatternKind::Heiban
+                    | PitchPatternKind::Odaka
+                    | PitchPatternKind::MultiPhrase => flat_other.push(entry),
+                }
+            }
+            vec![
+                heiban_particle,
+                odaka_particle,
+                atamadaka,
+                nakadaka,
+                flat_other,
+            ]
+        } else {
+            let mut atamadaka = Vec::new();
+            let mut nakadaka = Vec::new();
+            let mut flat = Vec::new();
+            for &entry in entries {
+                match entry.pitch_pattern {
+                    PitchPatternKind::Atamadaka => atamadaka.push(entry),
+                    PitchPatternKind::Nakadaka => nakadaka.push(entry),
+                    PitchPatternKind::Heiban
+                    | PitchPatternKind::Odaka
+                    | PitchPatternKind::MultiPhrase => flat.push(entry),
+                }
+            }
+            match perception_skill {
+                SkillKey::PerceptionNakadaka => vec![nakadaka, atamadaka, flat],
+                SkillKey::PerceptionFlatIsolated => vec![flat, atamadaka, nakadaka],
+                _ => vec![atamadaka, nakadaka, flat],
+            }
+        };
+
+    let mut chosen: Vec<&ByorCorpusEntry> = Vec::with_capacity(count);
+    let mut chosen_ids = HashSet::new();
+    let mut round = 0;
+    while chosen.len() < count {
+        let mut added_any = false;
+        for bucket in &mut buckets {
+            if chosen.len() >= count {
+                break;
+            }
+            if let Some(entry) = bucket.get(round).copied()
+                && chosen_ids.insert(entry.card_id)
+            {
+                chosen.push(entry);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+        round += 1;
+    }
+    chosen
+}
+
 fn build_perception_block_items(
     perception_skill: SkillKey,
     corpus: &[ByorCorpusEntry],
@@ -295,42 +940,32 @@ fn build_perception_block_items(
     used_card_ids: &mut HashSet<i64>,
     count: usize,
 ) -> Vec<LessonItem> {
-    let matching_entries: Vec<&ByorCorpusEntry> = corpus
+    let mut available: Vec<&ByorCorpusEntry> = corpus
         .iter()
-        .filter(|e| !used_card_ids.contains(&e.card_id) && card_map.contains_key(&e.card_id))
-        .filter(|e| e.mora_count >= 2)
-        .filter(|e| match perception_skill {
-            SkillKey::PerceptionAtamadaka => e.pitch_pattern == PitchPatternKind::Atamadaka,
-            SkillKey::PerceptionNakadaka => e.pitch_pattern == PitchPatternKind::Nakadaka,
-            SkillKey::PerceptionFlatIsolated => {
-                matches!(e.pitch_pattern, PitchPatternKind::Heiban | PitchPatternKind::Odaka)
-            }
-            SkillKey::PerceptionHeibanVsOdakaParticle => {
-                e.has_particle_context
-                    && matches!(e.pitch_pattern, PitchPatternKind::Heiban | PitchPatternKind::Odaka)
-            }
-            SkillKey::PerceptionDurationContrast => {
-                e.hazards.contains(&PronunciationHazard::Sokuon)
-                    || e.hazards.contains(&PronunciationHazard::LongVowel)
-            }
-            _ => true,
+        .filter(|e| {
+            !used_card_ids.contains(&e.card_id)
+                && card_map.contains_key(&e.card_id)
+                && e.mora_count >= 2
         })
         .collect();
+    sort_corpus_preferring_3_to_4_morae(&mut available, card_map);
 
-    let mut chosen: Vec<&ByorCorpusEntry> = matching_entries.into_iter().take(count).collect();
+    // Strictly prefer 3-4 mora words before falling back to shorter/longer words.
+    let ideal_len: Vec<&ByorCorpusEntry> = available
+        .iter()
+        .copied()
+        .filter(|e| matches!(e.mora_count, 3 | 4))
+        .collect();
+    let mut chosen = interleave_contrasting_buckets(&ideal_len, perception_skill, count);
     if chosen.len() < count {
-        for entry in corpus {
-            if chosen.len() >= count {
-                break;
-            }
-            if !used_card_ids.contains(&entry.card_id)
-                && card_map.contains_key(&entry.card_id)
-                && entry.mora_count >= 2
-                && !chosen.iter().any(|c| c.card_id == entry.card_id)
-            {
-                chosen.push(entry);
-            }
-        }
+        let chosen_ids: HashSet<i64> = chosen.iter().map(|e| e.card_id).collect();
+        let remaining: Vec<&ByorCorpusEntry> = available
+            .iter()
+            .copied()
+            .filter(|e| !chosen_ids.contains(&e.card_id))
+            .collect();
+        let extra = interleave_contrasting_buckets(&remaining, perception_skill, count - chosen.len());
+        chosen.extend(extra);
     }
 
     chosen
@@ -338,7 +973,8 @@ fn build_perception_block_items(
         .filter_map(|entry| {
             let card = (*card_map.get(&entry.card_id)?).clone();
             used_card_ids.insert(card.card_id);
-            let question = build_perception_question(&card, entry, perception_skill);
+            let item_skill = perception_skill_for_entry(entry, perception_skill);
+            let question = build_perception_question(&card, entry, item_skill);
             let target_clip = if question.is_particle_phrase
                 && card
                     .sentence_audio
@@ -352,8 +988,9 @@ fn build_perception_block_items(
             Some(LessonItem {
                 card,
                 target_clip,
-                target_skill: perception_skill,
+                target_skill: item_skill,
                 perception: Some(question),
+                teaching: None,
             })
         })
         .collect()
@@ -367,35 +1004,32 @@ fn select_exemplars_for_skill<'a>(
     limit: usize,
     allow_fallback: bool,
 ) -> Vec<&'a AnkiCard> {
+    let matching = filter_and_sort_corpus(corpus, card_map, used_card_ids, |entry| {
+        entry_matches_skill(entry, skill)
+    });
     let mut selected = Vec::with_capacity(limit);
     let mut seen = HashSet::new();
 
-    for entry in corpus {
+    for entry in matching {
         if selected.len() >= limit {
             break;
         }
-        if used_card_ids.contains(&entry.card_id) || seen.contains(&entry.card_id) {
-            continue;
-        }
-        let Some(&card) = card_map.get(&entry.card_id) else {
-            continue;
-        };
-        if entry_matches_skill(entry, skill) {
-            seen.insert(entry.card_id);
+        if seen.insert(entry.card_id)
+            && let Some(&card) = card_map.get(&entry.card_id)
+        {
             selected.push(card);
         }
     }
 
     if allow_fallback && selected.len() < limit {
-        for entry in corpus {
+        let fallback = filter_and_sort_corpus(corpus, card_map, used_card_ids, |_| true);
+        for entry in fallback {
             if selected.len() >= limit {
                 break;
             }
-            if used_card_ids.contains(&entry.card_id) || seen.contains(&entry.card_id) {
-                continue;
-            }
-            if let Some(&card) = card_map.get(&entry.card_id) {
-                seen.insert(entry.card_id);
+            if seen.insert(entry.card_id)
+                && let Some(&card) = card_map.get(&entry.card_id)
+            {
                 selected.push(card);
             }
         }
@@ -404,7 +1038,7 @@ fn select_exemplars_for_skill<'a>(
     selected
 }
 
-fn select_ceiling_bounded_sentences<'a>(
+fn select_sentences_within_length<'a>(
     corpus: &[ByorCorpusEntry],
     card_map: &HashMap<i64, &'a AnkiCard>,
     used_card_ids: &HashSet<i64>,
@@ -425,7 +1059,6 @@ fn select_ceiling_bounded_sentences<'a>(
         })
         .collect();
 
-    // Prefer sentences at or just below the ceiling while preserving HVPT variety ordering.
     candidates.sort_by(|(a, _), (b, _)| {
         let a_over = a.sentence_mora_count.unwrap_or(0) > ceiling;
         let b_over = b.sentence_mora_count.unwrap_or(0) > ceiling;
@@ -433,6 +1066,7 @@ fn select_ceiling_bounded_sentences<'a>(
             .cmp(&b_over)
             .then_with(|| a.last_practiced_at_ms.cmp(&b.last_practiced_at_ms))
             .then_with(|| a.practice_count.cmp(&b.practice_count))
+            .then_with(|| a.card_id.cmp(&b.card_id))
     });
 
     candidates
@@ -451,11 +1085,17 @@ fn entry_matches_skill(entry: &ByorCorpusEntry, skill: SkillKey) -> bool {
             entry.pitch_pattern == PitchPatternKind::Nakadaka
         }
         SkillKey::PerceptionFlatIsolated => {
-            matches!(entry.pitch_pattern, PitchPatternKind::Heiban | PitchPatternKind::Odaka)
+            matches!(
+                entry.pitch_pattern,
+                PitchPatternKind::Heiban | PitchPatternKind::Odaka
+            )
         }
         SkillKey::PerceptionHeibanVsOdakaParticle => {
             entry.has_particle_context
-                && matches!(entry.pitch_pattern, PitchPatternKind::Heiban | PitchPatternKind::Odaka)
+                && matches!(
+                    entry.pitch_pattern,
+                    PitchPatternKind::Heiban | PitchPatternKind::Odaka
+                )
         }
         SkillKey::PerceptionDurationContrast => {
             entry.hazards.contains(&PronunciationHazard::Sokuon)

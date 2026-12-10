@@ -278,7 +278,7 @@ impl DailyStreak {
         (done as f32 / target as f32).clamp(0.0, 1.0)
     }
 
-    /// Formats today's daily goal fraction (e.g. `"1 / 1 lessons"` or `"5 / 15 min"`).
+    /// Formats today's daily goal fraction (e.g. `"1 / 1 lesson"` or `"5 / 15 min"`).
     pub fn goal_progress_label(&self) -> String {
         self.goal_progress_label_with_minutes(self.minutes_practiced_today)
     }
@@ -288,10 +288,12 @@ impl DailyStreak {
     pub fn goal_progress_label_with_minutes(&self, minutes_practiced_today: u32) -> String {
         match self.daily_goal {
             DailyGoal::Lessons(target) => {
-                format!("{} / {} lessons", self.lessons_completed_today, target)
+                let unit = if target == 1 { "lesson" } else { "lessons" };
+                format!("{} / {} {unit}", self.lessons_completed_today, target)
             }
             DailyGoal::Cards(target) => {
-                format!("{} / {} cards", self.cards_practiced_today, target)
+                let unit = if target == 1 { "item" } else { "items" };
+                format!("{} / {} {unit}", self.cards_practiced_today, target)
             }
             DailyGoal::Minutes(target) => {
                 format!("{minutes_practiced_today} / {target} min")

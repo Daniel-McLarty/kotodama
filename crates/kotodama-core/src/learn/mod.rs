@@ -13,7 +13,10 @@ pub use lessons::{MICRO_LESSONS, all_micro_lessons, find_micro_lesson};
 pub use mora_chart::{
     MORA_CHART, all_mora_entries, find_mora_entry, mora_entries_by_category,
 };
-pub use planner::{build_perception_question, generate_daily_lesson, generate_placement_check};
+pub use planner::{
+    build_perception_question, build_teaching_prompt, generate_daily_lesson,
+    generate_focused_practice_lesson, generate_placement_check,
+};
 
 #[cfg(test)]
 mod tests {
@@ -296,5 +299,262 @@ mod tests {
             profile.record_sentence_score(50.0, t);
         }
         assert_eq!(profile.sentence_length_ceiling, 8);
+    }
+
+    #[test]
+    fn teaching_steps_include_pattern_pitch_shape_tip_and_prefer_3_to_4_mora_words() {
+        use crate::models::{
+            ByorCorpusEntry, LearnerSkillProfile, LessonBlockKind, PitchPatternKind,
+        };
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+        let cards = vec![
+            sample_card(1, "橋", "はし", "hashi.mp3"),
+            sample_card(2, "桜", "さくら", "sakura.mp3"),
+            sample_card(3, "心", "こころ", "kokoro.mp3"),
+            sample_card(4, "命", "いのち", "inochi.mp3"),
+        ];
+        let corpus = vec![
+            ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: 1,
+                word: "橋".to_string(),
+                canonical_kana: "はし".to_string(),
+                pitch_pattern: PitchPatternKind::Odaka,
+                mora_count: 2,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: None,
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            },
+            ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: 2,
+                word: "桜".to_string(),
+                canonical_kana: "さくら".to_string(),
+                pitch_pattern: PitchPatternKind::Heiban,
+                mora_count: 3,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: None,
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            },
+            ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: 3,
+                word: "心".to_string(),
+                canonical_kana: "こころ".to_string(),
+                pitch_pattern: PitchPatternKind::Nakadaka,
+                mora_count: 3,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: None,
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            },
+            ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: 4,
+                word: "命".to_string(),
+                canonical_kana: "いのち".to_string(),
+                pitch_pattern: PitchPatternKind::Atamadaka,
+                mora_count: 3,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: None,
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            },
+        ];
+
+        let profile = LearnerSkillProfile::new();
+        let plan = generate_daily_lesson(today, &profile, &corpus, &cards);
+        let teaching_block = plan
+            .blocks
+            .iter()
+            .find(|b| b.kind == LessonBlockKind::TeachingIntro)
+            .expect("teaching block exists");
+
+        assert_eq!(teaching_block.items.len(), 3);
+        // Should prefer the three 3-mora cards (2, 3, 4) over the 2-mora card (1).
+        let ids: HashSet<i64> = teaching_block.items.iter().map(|i| i.card.card_id).collect();
+        assert!(!ids.contains(&1));
+        for item in &teaching_block.items {
+            let info = item
+                .teaching
+                .as_ref()
+                .expect("teaching item must include TeachingPromptInfo");
+            assert!(!info.pattern_label.is_empty());
+            assert!(!info.listening_tip.is_empty());
+            assert!(!info.mora_specs.is_empty());
+        }
+    }
+
+    #[test]
+    fn listening_quiz_blocks_mix_contrasting_patterns_and_prefer_3_to_4_mora_words() {
+        use crate::models::{
+            ByorCorpusEntry, LearnerSkillProfile, LessonBlockKind, PitchPatternKind,
+        };
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+        let mut cards = Vec::new();
+        let mut corpus = Vec::new();
+        let patterns = [
+            ("命", "いのち", PitchPatternKind::Atamadaka, 3),
+            ("心", "こころ", PitchPatternKind::Nakadaka, 3),
+            ("桜", "さくら", PitchPatternKind::Heiban, 3),
+            ("天気", "てんき", PitchPatternKind::Atamadaka, 3),
+            ("卵", "たまご", PitchPatternKind::Nakadaka, 3),
+            ("友達", "ともだち", PitchPatternKind::Heiban, 4),
+            ("動物", "どうぶつ", PitchPatternKind::Heiban, 4),
+            ("先生", "せんせい", PitchPatternKind::Nakadaka, 4),
+            ("毎日", "まいにち", PitchPatternKind::Atamadaka, 4),
+            ("猫", "ねこ", PitchPatternKind::Atamadaka, 2),
+            ("犬", "いぬ", PitchPatternKind::Nakadaka, 2),
+        ];
+        for (idx, (word, kana, pattern, morae)) in patterns.into_iter().enumerate() {
+            let id = (idx + 1) as i64;
+            cards.push(sample_card(id, word, kana, &format!("{id}.mp3")));
+            corpus.push(ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: id,
+                word: word.to_string(),
+                canonical_kana: kana.to_string(),
+                pitch_pattern: pattern,
+                mora_count: morae,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: None,
+                hazards: Vec::new(),
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            });
+        }
+
+        let profile = LearnerSkillProfile::new();
+        let plan = generate_daily_lesson(today, &profile, &corpus, &cards);
+        let quiz_block = plan
+            .blocks
+            .iter()
+            .find(|b| b.kind == LessonBlockKind::PerceptionDrill)
+            .expect("listening quiz block exists");
+
+        let mut seen_patterns = HashSet::new();
+        for item in &quiz_block.items {
+            let q = item
+                .perception
+                .as_ref()
+                .expect("listening quiz item has PerceptionQuestion");
+            seen_patterns.insert(q.correct_pattern);
+            assert!(
+                item.card.card_id <= 9,
+                "expected 3-4 mora cards to be preferred before 2-mora cards"
+            );
+        }
+        assert!(
+            seen_patterns.len() >= 2,
+            "listening quiz must contrast multiple pitch patterns, got {seen_patterns:?}"
+        );
+    }
+
+    #[test]
+    fn focused_practice_generates_blocks_for_all_four_drill_kinds() {
+        use crate::models::{
+            ByorCorpusEntry, FocusedPracticeKind, LearnerSkillProfile, LessonBlockKind,
+            PitchPatternKind, PronunciationHazard,
+        };
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+        let mut cards = Vec::new();
+        let mut corpus = Vec::new();
+        for id in 1..=10 {
+            let mut card = sample_card(id, "学校", "がっこう", &format!("w{id}.mp3"));
+            card.sentence = Some("学校に行く".to_string());
+            card.sentence_kana = Some("がっこうにいく".to_string());
+            card.sentence_audio = Some(format!("s{id}.mp3"));
+            cards.push(card);
+            corpus.push(ByorCorpusEntry {
+                deck_name: "Core 2k".to_string(),
+                card_id: id,
+                word: "学校".to_string(),
+                canonical_kana: "がっこう".to_string(),
+                pitch_pattern: match id % 3 {
+                    0 => PitchPatternKind::Atamadaka,
+                    1 => PitchPatternKind::Nakadaka,
+                    _ => PitchPatternKind::Heiban,
+                },
+                mora_count: 4,
+                has_particle_context: false,
+                is_heavy_initial: false,
+                sentence_mora_count: Some(7),
+                hazards: vec![PronunciationHazard::Sokuon, PronunciationHazard::LongVowel],
+                last_practiced_at_ms: 0,
+                practice_count: 0,
+            });
+        }
+
+        let profile = LearnerSkillProfile::new();
+        for kind in FocusedPracticeKind::ALL {
+            let plan = generate_focused_practice_lesson(
+                today,
+                kind,
+                &profile,
+                &corpus,
+                &cards,
+                &["つ".to_string()],
+            );
+            assert!(!plan.blocks.is_empty(), "focused plan {kind:?} should have blocks");
+            if kind == FocusedPracticeKind::PitchListening {
+                assert!(
+                    plan.blocks
+                        .iter()
+                        .any(|b| b.kind == LessonBlockKind::PerceptionDrill)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn learning_stage_progression_and_singular_plural_labels() {
+        use crate::models::{
+            DailyGoal, DailyStreak, LearnerSkillProfile, LearningStage, SkillKey,
+        };
+
+        let mut profile = LearnerSkillProfile::new();
+        assert_eq!(profile.current_learning_stage(), LearningStage::PitchListening);
+
+        for skill in SkillKey::PERCEPTION_SKILLS {
+            profile.record_skill_attempt(skill, 90.0, true, 100);
+        }
+        assert_eq!(
+            profile.current_learning_stage(),
+            LearningStage::WordPronunciation
+        );
+
+        for skill in SkillKey::PITCH_PRODUCTION_SKILLS {
+            profile.record_skill_attempt(skill, 85.0, true, 200);
+        }
+        assert_eq!(
+            profile.current_learning_stage(),
+            LearningStage::SentenceShadowing
+        );
+
+        let one_lesson = DailyStreak {
+            daily_goal: DailyGoal::Lessons(1),
+            lessons_completed_today: 1,
+            ..DailyStreak::default()
+        };
+        assert_eq!(one_lesson.goal_progress_label(), "1 / 1 lesson");
+        assert_eq!(DailyGoal::Lessons(1).label(), "1 lesson / day");
+        assert_eq!(DailyGoal::Lessons(2).label(), "2 lessons / day");
     }
 }

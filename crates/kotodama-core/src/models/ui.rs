@@ -8,7 +8,7 @@ use super::audio::{
     DEFAULT_MIC_INPUT_GAIN, MicLevelSnapshot, default_mic_input_gain,
     default_vad_rms_threshold,
 };
-use super::scoring::{FsrsRating, KanaStats, ScoreThresholds};
+use super::scoring::{KanaStats, ScoreThresholds};
 use super::storage::{
     CardPitchSummary, DailyAccuracyPoint, DailyGoal, DailyStreak, PitchErrorLogEntry,
 };
@@ -44,10 +44,10 @@ impl NavTab {
     /// Brief contextual subtitle describing the active view.
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Practice => "Drill mora clarity, pitch contours, and sentence shadowing.",
-            Self::Learn => "Master pitch patterns, mora timing, and kana articulation with deck examples.",
-            Self::Dashboard => "Track streaks, accuracy trends, and per-kana confusion pairs.",
-            Self::Settings => "Manage Anki sync, mic gain, VAD timing, playback speed, and FSRS.",
+            Self::Practice => "Follow your daily lesson or jump into focused listening and speaking drills.",
+            Self::Learn => "Explore pitch patterns, mora rhythm, and every Japanese sound with recordings from your deck.",
+            Self::Dashboard => "Track your learning path, lesson streak, skill mastery, and tricky sounds.",
+            Self::Settings => "Manage your Anki deck, microphone calibration, playback speed, and local sync.",
         }
     }
 }
@@ -353,20 +353,20 @@ pub struct PracticeSessionSummary {
 /// Logical keyboard shortcut action supported on the Practice screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PracticeShortcutAction {
-    /// Play the current card's reference audio (`Space`).
+    /// Play the current item's reference audio (`Space`).
     PlayReference,
-    /// Start or stop microphone recording (`R`).
+    /// Start or stop microphone recording (`R`) — active only in Speaking steps.
     ToggleRecord,
-    /// Play back the user's most recent recorded take (`T`).
+    /// Play back the user's most recent recorded take (`T`) — active only in Speaking steps.
     PlayUserTake,
-    /// Apply a manual FSRS rating override (`1`–`4`).
-    RateCard(FsrsRating),
+    /// Select a multiple-choice listening option (`1`–`4`, zero-based `0..4`).
+    SelectChoice(usize),
     /// Toggle Blind / Audio-Only card text hiding (`B`).
     ToggleBlindMode,
     /// Toggle between `0.75x` slow and `1.0x` normal playback speed (`S`).
     TogglePlaybackSpeed,
-    /// Accept the automated FSRS rating recommendation (`Enter`).
-    AcceptRecommended,
+    /// Advance to the next step in the active lesson (`Enter`).
+    ContinueStep,
     /// Stop an active recording or cancel an active countdown (`Esc`).
     CancelActive,
 }
