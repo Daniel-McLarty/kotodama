@@ -1,57 +1,48 @@
 # Application Specification: Kotodama
 
 ## 1. Overview & Vibe
-**Kotodama** is a local-first, gamified Japanese pronunciation trainer built in Rust with **Iced**. It indexes the user's existing Anki decks (specifically cards in the `Learned` / `Review` state) as a **BYOR (Bring Your Own Recordings)** media corpus, and schedules adaptive **Teach → Perceive → Produce** daily lessons driven by a sync-safe **Learner Skill Profile**.
+**Kotodama** is a local-first Japanese pronunciation and pitch-accent trainer built in Rust with **Iced**. It uses the native audio from a learner's existing Anki decks (graduated `Learned` / `Review` cards only) as a local recording library, then generates adaptive daily lessons—teaching pitch patterns by ear first, then guiding word pronunciation and sentence shadowing—without touching Anki's review schedule.
 
-- **Aesthetic:** Warm, playful, and approachable with **adaptive cross-platform Light & Dark mode** (soft cream/warm-slate Light palette and warm charcoal/espresso Dark palette—avoiding harsh pure black/white—paired with coral/amber/sage accents, rounded cards, encouraging micro-copy, and clear visual feedback). Defaults to the OS color-scheme preference (`System`) with live OS change tracking, a quick top-bar toggle, and a `System` / `Light` / `Dark` selector persisted in local settings.
-- **Garbage-In, Garbage-Out Warning:** Prominently warn users during deck setup that pronunciation grading is only as good as their deck's native audio. Flag suspicious audio (missing files, `< 200ms` clips, clipped audio).
+- **Aesthetic & Tone:** Warm, calm, and approachable with adaptive Light & Dark themes (`System`, `Light`, `Dark`). Every user-facing label, coaching tip, and error message should read like a patient human teacher—plain English, zero engineering jargon.
+- **Audio Quality Warning:** Warn users during deck setup that grading depends on their deck's audio quality, and automatically flag missing, ultra-short (`< 200ms`), or clipped files.
 
 ## 2. Core Features
 
-### A. Anki Integration, Field Mapping & Smart Curriculum
-- **Non-Blocking Batched Sync:** Read local `collection.anki2` (copied to a temp file first to prevent DB locks) and/or `AnkiConnect` (`localhost:8765`), filtering for graduated/learned cards (`queue = 2`). Wrap DB upserts in a single SQLite transaction, hash raw audio bytes in parallel (`audio_sha256`), and stream staged progress (`ImportProgress`) to the UI.
-- **Field Mapper UI:** Let the user select a deck and map its note fields to Target Word / Expression, Kana Reading, Example Sentence (optional), Word Audio (`[sound:...]`), and Sentence Audio (`[sound:...]`), with a live sample card preview and "Play Test Audio" button.
-- **Non-Destructive Card Exclusion:** Allow users to exclude individual cards or restore auto-excluded cards per deck (persisted locally in SQLite) without modifying the underlying Anki deck.
-- **Dual-Target Reference Verification (`Canonical G2P ∪ Reference Audio`):**
-  - Sanitize speaker prefixes (`A:`, `B:`) and parenthetical annotations (`(なに・なん)`) before `jpreprocess` G2P, and evaluate multi-turn dialogue prompts against both the full text and individual turns.
-  - Run lazy/background verification cached by `audio_sha256`. Only auto-exclude cards for **hard defects** (missing/corrupt file, `< 200ms`, clipping, `< 50%` phoneme overlap with canonical reading, or severe pitch error `> 60%` on `Word Audio` with `>= 3` voiced morae). Never auto-exclude on sentence-level intonation or `< 3` voiced-mora words.
-  - When a card passes, accept realizations matching **either** `jpreprocess` canonical targets or the native speaker's aligned reference contour so learners are never penalized for valid G2P-vs-speaker variations.
-- **Phonetic Hazard Tagging & Difficulty Ordering (Phase 16+):**
-  - Classify each card's canonical mora/phoneme sequence on import (`っ` geminates, long vowels, `>= 3` mora pitch contours, tricky morae like `ふ`/`つ`/`す`/`ず`/`ら`-row/`ん`, and deck-internal minimal pairs) and introduce unseen cards in progressive phonetic difficulty order rather than Anki creation order.
-  - Auto-promote `<= 2` mora words with `Sentence Audio` to **Sentence Shadowing**, and hide unmarked `<= 2` mora words without sentence audio unless *"Include basic 1–2 mora words"* is enabled in Settings.
+### A. Anki Deck Import & Audio Verification
+- **Non-Blocking Batched Sync:** Read local `collection.anki2` (via isolated temp copy) or `AnkiConnect` (`localhost:8765`), importing graduated cards (`queue = 2`) in a single SQLite transaction with parallel `audio_sha256` hashing and staged progress updates.
+- **Field Mapper & Non-Destructive Exclusion:** Map Word, Kana, optional Sentence, Word Audio, and optional Sentence Audio with live preview and test playback. Users can exclude or restore individual cards locally without modifying Anki.
+- **Dual-Target Verification (`Canonical G2P ∪ Reference Audio`):** Sanitize speaker prefixes (`A:`, `B:`) and parentheticals before `jpreprocess` G2P. Auto-exclude only for hard defects (missing/corrupt/clipped audio, `< 50%` phoneme overlap, or severe pitch mismatch on `>= 3` voiced-mora word clips), cached by `audio_sha256`.
 
-### B. Practice Modes & Ergonomics
-1. **Mora Purity Testing:** Evaluates per-mora GOP posteriors and duration ratios (`っ` closure and long-vowel length).
-2. **Word & Sentence Pitch Testing:** Compares the user's z-score normalized fundamental frequency ($F_0$ in semitones) against reference and canonical `H`/`L` targets using Sakoe-Chiba DTW and 2-state Viterbi decoding, displaying an overlaid pitch contour graph in an Iced `Canvas`.
-3. **Combined Shadowing:** Plays the reference audio with a visual countdown, records the user, and scores both mora clarity and pitch contour together.
-4. **Targeted Focus Challenges (Phase 16+):** Practice view selector allowing focused drills (anytime or after daily due reviews) on **Doubled Consonants (`っ`)**, **Long Vowels**, **Pitch Minimal Pairs**, **Tricky Morae**, or **Weakest Kana**.
-5. **Quality-of-Life Controls:**
-   - **Keyboard-First Flow:** `Space` (play reference), `R` (start/stop recording), `T` (play your take), `1–4` (perception pitch-shape choice), `Enter` (advance lesson).
-   - **Auto-Stop Recording:** VAD automatic stop after configurable trailing silence, plus persisted input gain and noise-floor sliders.
-   - **Slow-Motion Reference (`0.75x` / `1.0x`):** WSOLA pitch-preserving playback slowdown.
-   - **Blind / Audio-Only Mode & Daily Session Cap:** Hide text until after speaking; configurable daily card/minute goal with local calendar-date rollover.
-6. **Japanese Allophone & Devoicing Rules (`crates/kotodama-scoring/src/mora.rs`):**
-   - Accept both oral `[g]` and nasal `[ŋ]` for the `が`-row, devoiced `い`/`う` in voiceless contexts (`です`, `ます`, `好き`), assimilated nasals (`[m]`, `[n]`, `[ŋ]`, `[ɴ]`) for syllabic `ん`, and treat `じ`/`ぢ` and `ず`/`づ` as equivalent.
+### B. Learning Path & Adaptive Daily Lessons
+Kotodama does **not** use flashcard queues or FSRS intervals. It maintains a **Learner Skill Profile** in SQLite (Pitch Listening, Pitch Speaking, Mora Rhythm/Hazards, and Comfortable Sentence Length) and guides the user through a clear 3-stage Learning Path:
+1. **Stage 1 — Pitch Listening:** Learn to hear the 4 Tokyo pitch patterns (*Heiban*, *Atamadaka*, *Nakadaka*, *Odaka*) before speaking. Reaching `85%` listening accuracy (or passing an optional Placement Check) unlocks Stage 2.
+2. **Stage 2 — Word Pronunciation:** Blocked speaking drills (5–8 different words sharing the same pitch pattern or rhythm hazard like `っ` / long vowels), preceded by an optional ungraded warmup take.
+3. **Stage 3 — Sentence Shadowing:** Natural sentences kept strictly at or just above the learner's current comfortable sentence length (`<= 8` morae initially, expanding automatically as accuracy stabilizes).
 
-### C. Analytics, Streaks, Maintenance & Export
-- **Daily Streaks & Accuracy Graphs:** Track consecutive days practiced, daily goal progress, and mora clarity / pitch error trends over time.
-- **Per-Kana & Pitch Breakdown:** Exact accuracy % and top-5 most common mistakes per kana, plus per-card pitch error history.
-- **Export & Resets:** Export session history, kana confusion matrix, and pitch logs to **CSV** and **JSON**. Provide both **"Reset Progress"** (clears streaks/skill profile/history while keeping deck config) and **"Factory Reset & Restart"** (wipes all databases/settings/tokens, optionally wipes cached ML models/dictionary, and relaunches into fresh first-run onboarding).
+**Lesson Rules:**
+- **Teach Before Grade:** Every new topic opens with an ungraded Teaching step showing the word's **pitch-shape diagram over kana**, its **exact pattern name**, a **plain-English listening tip**, and a playable **3–4 mora** example from the user's deck.
+- **Contrasting Listening Quizzes:** Multiple-choice listening drills (`1–4` hotkeys, Kotu-style pitch shapes over kana) MUST mix contrasting patterns across **3–4 mora** words—never 5 identical answers in a row. Collapse *Heiban* and *Odaka* into one *Flat* choice on isolated words; separate them on phrase clips with particles.
+- **Hard Mic Isolation:** The microphone and VAD auto-stop are active **only** during Speaking steps—never during Teaching or Listening.
+- **Automatic A/B Playback:** On a missed speaking take, optionally play `Native → 300ms pause → Your Take` back-to-back so the ear hears the difference immediately.
+- **Focused Practice:** Secondary on-demand drills (*Pitch Listening*, *Mora Rhythm*, *Sentence Shadowing*, *Weakest Kana*) powered by the same adaptive engine.
+- **Lesson Complete Summary:** Finishing a lesson displays a dedicated summary (what was practiced, accuracy by pattern/mora, updated Learning Path progress, and next actions).
 
-### D. Adaptive Daily Lesson Planner & Learner Skill Profile
-- Index imported Anki cards into `byor_corpus_index` by pitch pattern, mora count, hazards, particle context, and sentence length to serve fresh, varied exemplars (HVPT) instead of repeating cards on SRS intervals.
-- Track rolling skill mastery in `skill_mastery` and `learner_profile_state` across Ear Perception, Pitch Patterns, Mora Rhythm/Hazards, and Sentence Length Ceiling (`<= 8` morae initially, dynamically scaled by rolling accuracy).
-- Generate deterministic multi-block daily lessons separating ungraded Teaching Intro & Calibration Warmup from Graded Perception (`>= 85%` gate or Placement Test-Out), Blocked Production, and Ceiling-Bounded Sentence Shadowing, with Automatic A/B Playback (`Native → 300ms → Your Take`) on failed production takes.
+### C. Learn & Reference View
+- **6 Built-In Phonetics Guides:** Mora Timing & Pitch vs. Stress, The Four Pitch Patterns, Particle Rules, Vowel Devoicing, Long Vowels/Geminates/`ん`, and Verb/Adjective Conjugation Shifts—paired with playable deck examples.
+- **Interactive Mora Pronunciation Chart:** Full gojūon, dakuten/handakuten, yōon, and special morae (`っ`, `ん`, `ー`) with IPA, articulation notes, native variations, and playable deck examples.
 
-## 3. Workspace Architecture & Sync
+### D. Scoring Engine & Japanese Phonetics Rules (`kotodama-scoring`)
+- **Mora Purity & Rhythm:** `jpreprocess` canonical G2P + local ONNX Japanese HuBERT phoneme CTC (`ort`) with LLR-GOP, duration ratios (flagging rushed long vowels `< 1.5x` and clipped `っ`), and Japanese allophone rules (`[g]`/`[ŋ]` for `が`, devoiced `い`/`う`, assimilated `ん`, `じ`/`ぢ` and `ず`/`づ`).
+- **Pitch & Loudness:** YIN $F_0$, z-score semitone normalization, Sakoe-Chiba DTW, phrase-scoped (*bunsetsu*) 2-state `H`/`L` Viterbi decoding (preventing natural sentence downdrift penalties), and RMS loudness-spike detection (*"Keep volume steady — change pitch, not loudness"*).
 
-### A. Crate Separation
-- **`kotodama-scoring` (`crates.io` library):** Pure Rust G2P (`jpreprocess`), DSP (YIN $F_0$, z-score normalization, DTW, WSOLA), ONNX HuBERT phoneme CTC (`ort`), 2-state `H`/`L` Viterbi pitch scoring, and structural phonetic hazard classification. Accepts explicit `cache_dir: &Path` and `&[f32]` PCM slices with zero UI, audio-device, or SQLite dependencies.
-- **`kotodama-core`:** UI-independent domain logic (`models`, `anki`, `scoring`, `storage`, `sync`) with zero dependencies on `iced`, `cpal`, `rodio`, or `rfd`.
-- **`kotodama-desktop`:** Iced desktop binary, `cpal`/`rodio`/`symphonia`/`opus-decoder` audio I/O, desktop icon/`.desktop` integration, and embedded LAN sync server.
-- **Dependency Compliance:** All new dependencies and bundled/downloaded assets must comply with `MPL-2.0` and pass `cargo deny check licenses`.
+### E. Dashboard, Exports & Local WiFi Sync
+- **Dashboard:** Daily Lesson Streak, Learning Path stage & progress, Skill Mastery bars (Listening, Pitch Patterns, Mora Rhythm, Max Sentence Length), accuracy trends, per-kana confusion breakdown, and CSV/JSON export.
+- **Resets:** *Reset Progress* (clears streaks, skill profile, and history while keeping deck config) and *Factory Reset & Restart* (clean wipe).
+- **Local WiFi Sync:** Embedded HTTP + mDNS host with QR pairing, content-addressed audio (`/sync/audio/:sha256`), and UUID/LWW sync-safe SQLite tables for companion devices.
 
-### B. Conflict-Free Local WiFi Sync (Desktop as Host)
-- **Sync-Safe SQLite Schema:** Reviews, mora attempts, pitch logs, and skill mastery updates carry client-generated UUIDs (`event_id`) / `updated_at_ms` timestamps and `device_id` for deterministic multi-device merging.
-- **Mutable Config & Exclusions:** Deck mappings, settings, and card exclusions store `updated_at_ms` and tombstone flags (`deleted`) for Last-Write-Wins (LWW) merging.
-- **Content-Addressed Audio & LAN Sync Server:** Imported clips store `audio_sha256`.
+## 3. Workspace Architecture
+- **`kotodama-scoring` (`crates.io`):** Pure Rust G2P, DSP, ONNX HuBERT CTC, pitch Viterbi/DTW, and phonetic hazard classification (zero UI/audio-device/SQLite deps).
+- **`kotodama-core`:** Pure Rust Anki ingestion, audio verification, Learn content, Skill Profile, Adaptive Lesson Planner, sync-safe SQLite, and LAN sync protocol.
+- **`kotodama-desktop`:** Iced desktop app, `cpal`/`rodio`/`symphonia`/`opus-decoder` audio I/O, and embedded LAN sync host.
+- **`kotodama-ffi` (Phase 20):** Thin UniFFI bridge for `mobile/android`.
+- **Compliance:** All dependencies and assets must comply with `MPL-2.0` and pass `cargo deny check licenses`.

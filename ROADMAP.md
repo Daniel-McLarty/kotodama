@@ -82,7 +82,22 @@ Execute one phase at a time following `AGENTS.md`. Commit and push atomically af
     - Add unit tests covering Skill Profile persistence/updates, perception-gated progression, isolated-word vs. particle-phrase multiple-choice distractor rules, adaptive Daily Lesson generation, sentence-length ceiling scaling, and BYOR exemplar variety.
     - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses`, bump workspace versions to `1.6.0`, tag `v1.6.0`, and push with `--follow-tags`.
 
-- [ ] **Phase 19: Android Mobile Client via UniFFI (`v2.0.0`)**
+- [ ] **Phase 19: Studs-Out Teaching, State-Machine & UX Renovation (`v1.7.0`)**
+  - **Delete Legacy Card-SRS UI & Rewrite Practice as a Strict State Machine (`kotodama-desktop` & `kotodama-core`):**
+    - Completely delete the legacy FSRS card-queue panel (`Mora Purity | Pitch Accent | Combined Shadowing` mode switcher, `All Due`, `Extra Study (All Active Cards)`, `1–4` FSRS rating overrides), the `"All Due Cards Caught Up"` screen, and `Per-Card Pitch Accent Error History` from the UI and active state (keeping SQLite migrations backwards-compatible).
+    - Refactor active Practice into a strict Rust `enum LessonStep` (`Teaching`, `ListeningQuiz`, `SpeakingWarmup`, `SpeakingDrill`, `LessonComplete`) so mic capture, VAD timers, and `R` recording shortcuts are compile-time impossible outside Speaking steps.
+  - **Fix the Pedagogy & Lesson Generator (`kotodama-core`):**
+    - **Teaching Steps That Actually Teach:** Render the word's **pitch-shape diagram directly over the kana**, show its **exact pattern name** (e.g., *Atamadaka · Drops after mora 1*), and display a **plain-English listening tip** explaining what to listen for. Default to clean **3–4 mora words** (never 2-mora words as the default intro).
+    - **True Contrasting Listening Quizzes:** Mix **contrasting pitch patterns** (*Atamadaka*, *Nakadaka*, *Flat*) across **3–4 mora words** in every Listening block so the user genuinely discriminates by ear—never 5 identical answers in a row.
+    - **Visible 3-Stage Learning Path:** Display a clear, plain-English progression bar on Practice and Dashboard (**1. Pitch Listening** → **2. Word Pronunciation** → **3. Sentence Shadowing**) explaining what the user is working on now and what unlocks the next stage (with an optional Placement Check).
+    - **Real Lesson Complete Screen & Focused Practice:** Build a dedicated **Lesson Complete** summary (accuracy by pattern/mora, updated Learning Path progress, next actions) and clean on-demand **Focused Practice** drills (*Pitch Listening*, *Mora Rhythm*, *Sentence Shadowing*, *Weakest Kana*).
+  - **Complete User-Facing Copy Rewrite (`kotodama-desktop`, `kotodama-core`, `README.md`, Desktop Metadata):**
+    - Rewrite `README.md`, `assets/kotodama.desktop`, `assets/io.github.daniel_mclarty.kotodama.metainfo.xml`, and every user-facing UI string, toast, and coaching cue following the new `AGENTS.md` Copy Rules (zero `"BYOR"`, `"HVPT"`, `"Ear-First Gate"`, `"Teaching Intro"`, `"Perception Drill"`, `"Ceiling-Bounded"`, `"FSRS"`, or `"VAD speech threshold"` jargon; proper singular/plural grammar everywhere).
+  - **Tests & Release (`v1.7.0`):**
+    - Add unit tests verifying: (1) Teaching steps include pattern name, pitch shape, and 3–4 mora defaults, (2) Listening blocks contain mixed contrasting patterns, (3) mic/VAD cannot trigger outside Speaking steps, and (4) finishing a lesson enters `LessonComplete` with zero FSRS fallback.
+    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUS
+
+- [ ] **Phase 20: Android Mobile Client via UniFFI (`v2.0.0`)**
   - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` (scoring, Learner Skill Profile, BYOR corpus, sync-safe SQLite, and LAN sync client) with generated Kotlin bindings (keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly).
   - Build the Android companion app (`mobile/android`, Kotlin + Jetpack Compose):
     - Native 16 kHz mono mic capture (`AudioRecord` / `Oboe`) and playback.
