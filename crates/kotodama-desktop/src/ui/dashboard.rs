@@ -16,17 +16,16 @@ use iced::{
 };
 
 use kotodama_core::models::{
-    CardPitchSummary, DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange,
-    KanaMistakeEntry, KanaSortOrder, KanaStats, MoraAttempt, NavTab, PitchErrorLogEntry,
-    ResolvedTheme, SkillCategory,
+    DailyGoal, DailyStreak, DashboardSnapshot, DashboardTimeRange, KanaMistakeEntry,
+    KanaSortOrder, KanaStats, LearnerSkillProfile, MoraAttempt, NavTab, ResolvedTheme,
+    SkillCategory,
 };
 use kotodama_core::scoring::mora::{mora_equivalence_rule, normalize_to_hiragana};
 use crate::ui::Message;
+use crate::ui::practice::render_learning_path_bar;
 use crate::ui::theme::{self, ThemeTokens};
 
 const MAX_KANA_ROWS: usize = 45;
-const MAX_PITCH_CARD_ROWS: usize = 40;
-const MAX_CARD_HISTORY_ENTRIES: usize = 10;
 
 /// Mutable UI state for the Analytics Dashboard screen.
 #[derive(Debug, Clone, Default)]
@@ -43,10 +42,6 @@ pub struct DashboardState {
     pub kana_filter: String,
     /// Currently expanded kana character in the per-kana breakdown list.
     pub selected_kana: Option<String>,
-    /// Currently expanded Anki card ID in the per-card pitch error list.
-    pub selected_pitch_card_id: Option<i64>,
-    /// Search query filtering per-card pitch history rows by word, kana, or deck.
-    pub pitch_card_filter: String,
     /// Whether at least one SQLite dashboard load has completed.
     pub has_loaded: bool,
 }
@@ -92,35 +87,6 @@ impl DashboardState {
         });
 
         rows
-    }
-
-    fn filtered_card_pitch_summaries(&self) -> Vec<&CardPitchSummary> {
-        let raw_trimmed = self.pitch_card_filter.trim();
-        if raw_trimmed.is_empty() {
-            return self.snapshot.card_pitch_summaries.iter().collect();
-        }
-        let query_lower = raw_trimmed.to_lowercase();
-        let normalized_query = normalize_to_hiragana(raw_trimmed);
-
-        self.snapshot
-            .card_pitch_summaries
-            .iter()
-            .filter(|summary| {
-                summary.word.to_lowercase().contains(&query_lower)
-                    || summary.kana.to_lowercase().contains(&query_lower)
-                    || summary.deck_name.to_lowercase().contains(&query_lower)
-                    || (!normalized_query.is_empty()
-                        && normalize_to_hiragana(&summary.kana).contains(&normalized_query))
-            })
-            .collect()
-    }
-
-    fn pitch_history_for_card(&self, card_id: i64) -> Vec<&PitchErrorLogEntry> {
-        self.snapshot
-            .pitch_error_logs
-            .iter()
-            .filter(|entry| entry.card_id == card_id)
-            .collect()
     }
 }
 
@@ -418,29 +384,30 @@ impl canvas::Program<Message> for TrendChartProgram {
     }
 }
 
-/// Renders the full Analytics Dashboard with streaks, accuracy charts, per-kana confusion breakdown, per-card pitch history, and export controls.
+/// Renders the Analytics Dashboard with learning path, streaks, skill mastery, accuracy charts, per-kana breakdown, and exports.
 pub fn view<'a>(
     state: &'a DashboardState,
     streak: &'a DailyStreak,
+    skill_profile: &'a LearnerSkillProfile,
     export_status: Option<&'a str>,
     resolved_theme: ResolvedTheme,
 ) -> Element<'a, Message> {
     let colors = theme::tokens(resolved_theme);
     let snapshot = &state.snapshot;
 
+    let learning_path = render_learning_path_bar(skill_profile, colors);
     let hero_and_kpis = render_streak_and_kpis(state, streak, snapshot, colors);
     let skill_card = render_skill_mastery_card(snapshot, colors);
     let charts_card = render_accuracy_charts_card(state, snapshot, resolved_theme, colors);
     let kana_card = render_kana_breakdown_card(state, snapshot, colors);
-    let pitch_card = render_card_pitch_history_card(state, snapshot, resolved_theme, colors);
     let export_card = render_export_card(snapshot, export_status, colors);
 
     column![
+        learning_path,
         hero_and_kpis,
         skill_card,
         charts_card,
         kana_card,
-        pitch_card,
         export_card,
     ]
     .spacing(18)
@@ -459,7 +426,7 @@ fn render_skill_mastery_card<'a>(
 
     let gate_badge = if profile.is_production_unlocked() {
         container(
-            text("Production Unlocked")
+            text("Speaking Unlocked")
                 .size(12)
                 .color(colors.sage),
         )
@@ -467,7 +434,7 @@ fn render_skill_mastery_card<'a>(
         .style(theme::badge_style(colors.sage_soft, colors.sage))
     } else {
         container(
-            text("Ear-First Gate (< 85%)")
+            text("Listening Stage (< 85%)")
                 .size(12)
                 .color(colors.amber),
         )
@@ -476,7 +443,7 @@ fn render_skill_mastery_card<'a>(
     };
 
     let ceiling_badge = container(
-        text(format!("Sentence Ceiling: <= {} morae", profile.sentence_length_ceiling))
+        text(format!("Max Sentence Length: {} morae", profile.sentence_length_ceiling))
             .size(12)
             .color(colors.text_primary),
     )
@@ -553,15 +520,27 @@ fn render_streak_and_kpis<'a>(
     };
 
     let streak_copy = match (streak.last_practice_date, goal_met) {
-        (_, true) => "Daily pronunciation target reached — wonderful consistency!".to_string(),
-        (Some(date), false) => format!(
-            "Last practiced on {} · Best streak: {} days · {} total reviews",
-            date.format("%Y-%m-%d"),
-            streak.longest_streak_days,
-            snapshot.total_reviews
-        ),
+        (_, true) => "Daily goal reached — nice consistency!".to_string(),
+        (Some(date), false) => {
+            let best_unit = if streak.longest_streak_days == 1 {
+                "day"
+            } else {
+                "days"
+            };
+            let take_unit = if snapshot.total_reviews == 1 {
+                "take"
+            } else {
+                "takes"
+            };
+            format!(
+                "Last practiced on {} · Best streak: {} {best_unit} · {} {take_unit}",
+                date.format("%Y-%m-%d"),
+                streak.longest_streak_days,
+                snapshot.total_reviews
+            )
+        }
         (None, false) => {
-            "Ready when you are — practice a Mora, Pitch, or Shadowing card to light up today's streak."
+            "Ready when you are — start Today's Lesson to light up your daily streak."
                 .to_string()
         }
     };
@@ -605,8 +584,22 @@ fn render_streak_and_kpis<'a>(
     .style(theme::card_style);
 
     let today_value = match streak.daily_goal {
-        DailyGoal::Lessons(_) => format!("{} lessons", streak.lessons_completed_today),
-        DailyGoal::Cards(_) => format!("{} cards", streak.cards_practiced_today),
+        DailyGoal::Lessons(_) => {
+            let unit = if streak.lessons_completed_today == 1 {
+                "lesson"
+            } else {
+                "lessons"
+            };
+            format!("{} {unit}", streak.lessons_completed_today)
+        }
+        DailyGoal::Cards(_) => {
+            let unit = if streak.cards_practiced_today == 1 {
+                "item"
+            } else {
+                "items"
+            };
+            format!("{} {unit}", streak.cards_practiced_today)
+        }
         DailyGoal::Minutes(_) => format!("{} min", streak.minutes_practiced_today),
     };
     let today_caption = format!(
@@ -621,28 +614,45 @@ fn render_streak_and_kpis<'a>(
     let mora_caption = if snapshot.tracked_kana_count > 0 {
         format!("Across {} tracked kana", snapshot.tracked_kana_count)
     } else {
-        "Record Mora or Shadowing drills".to_string()
+        "Complete speaking drills to track kana".to_string()
     };
 
     let pitch_value = snapshot
         .overall_pitch_error_percent
         .map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"));
-    let pitch_caption = if snapshot.card_pitch_summaries.is_empty() {
-        "Record Pitch or Shadowing drills".to_string()
+    let pitch_caption = if snapshot.pitch_error_logs.is_empty() {
+        "Complete speaking drills to track pitch".to_string()
     } else {
-        format!(
-            "Across {} cards · {} logs",
-            snapshot.card_pitch_summaries.len(),
-            snapshot.pitch_error_logs.len()
-        )
+        let log_unit = if snapshot.pitch_error_logs.len() == 1 {
+            "take"
+        } else {
+            "takes"
+        };
+        format!("Across {} pitch {log_unit}", snapshot.pitch_error_logs.len())
+    };
+
+    let streak_unit = if streak.current_streak_days == 1 {
+        "day"
+    } else {
+        "days"
+    };
+    let best_unit = if streak.longest_streak_days == 1 {
+        "day"
+    } else {
+        "days"
+    };
+    let session_unit = if streak.total_sessions == 1 {
+        "session"
+    } else {
+        "sessions"
     };
 
     let kpi_row = row![
         metric_card(
             "Current Streak",
-            format!("{} days", streak.current_streak_days),
+            format!("{} {streak_unit}", streak.current_streak_days),
             format!(
-                "Best: {} days · {} sessions",
+                "Best: {} {best_unit} · {} {session_unit}",
                 streak.longest_streak_days, streak.total_sessions
             ),
             colors.sage,
@@ -1181,313 +1191,6 @@ fn render_kana_detail_panel<'a>(
         .into()
 }
 
-fn render_card_pitch_history_card<'a>(
-    state: &'a DashboardState,
-    snapshot: &'a DashboardSnapshot,
-    resolved_theme: ResolvedTheme,
-    colors: &'static ThemeTokens,
-) -> Element<'a, Message> {
-    let avg_badge = snapshot
-        .overall_pitch_error_percent
-        .map_or_else(|| "No pitch data".to_string(), |v| format!("Avg {v:.1}% error"));
-
-    let mut card_col = column![
-        row![
-            column![
-                row![
-                    text("Per-Card Pitch Accent Error History")
-                        .size(18)
-                        .color(colors.text_primary),
-                    container(
-                        text(format!(
-                            "{} cards · {}",
-                            snapshot.card_pitch_summaries.len(),
-                            avg_badge
-                        ))
-                        .size(12)
-                        .color(colors.coral_text),
-                    )
-                    .padding([3, 9])
-                    .style(theme::badge_style(colors.coral_soft, colors.coral)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text("Review cards ordered by highest recent pitch error %. Click a card to view its DTW error trend.")
-                    .size(13)
-                    .color(colors.text_muted),
-            ]
-            .spacing(4),
-        ]
-        .align_y(Alignment::Center),
-    ]
-    .spacing(12);
-
-    if snapshot.card_pitch_summaries.is_empty() {
-        card_col = card_col.push(
-            container(
-                row![
-                    text("No pitch-scored reviews recorded yet. Practice in Pitch Accent or Combined Shadowing mode to track per-card pitch error %.")
-                        .size(13)
-                        .color(colors.text_muted),
-                    space().width(Length::Fill),
-                    button(text("Open Practice").size(13))
-                        .padding([6, 14])
-                        .style(theme::secondary_button_style)
-                        .on_press(Message::SelectTab(NavTab::Practice)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(theme::muted_card_style),
-        );
-        return container(card_col)
-            .width(Length::Fill)
-            .padding(20)
-            .style(theme::card_style)
-            .into();
-    }
-
-    card_col = card_col.push(
-        text_input(
-            "Filter cards by word, kana, or deck...",
-            &state.pitch_card_filter,
-        )
-        .on_input(Message::DashboardPitchCardFilterChanged)
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(theme::text_input_style),
-    );
-
-    let filtered = state.filtered_card_pitch_summaries();
-    let total_matching = filtered.len();
-
-    if filtered.is_empty() {
-        card_col = card_col.push(
-            container(
-                text(format!(
-                    "No reviewed cards matched \"{}\".",
-                    state.pitch_card_filter.trim()
-                ))
-                .size(13)
-                .color(colors.text_muted),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(theme::muted_card_style),
-        );
-        return container(card_col)
-            .width(Length::Fill)
-            .padding(20)
-            .style(theme::card_style)
-            .into();
-    }
-
-    let mut list_col = column![].spacing(10);
-    for summary in filtered.iter().take(MAX_PITCH_CARD_ROWS) {
-        let is_selected = state.selected_pitch_card_id == Some(summary.card_id);
-        list_col = list_col.push(render_pitch_card_row(summary, is_selected, colors));
-        if is_selected {
-            let history = state.pitch_history_for_card(summary.card_id);
-            list_col = list_col.push(render_pitch_card_detail_panel(
-                summary,
-                &history,
-                resolved_theme,
-                colors,
-            ));
-        }
-    }
-
-    card_col = card_col.push(list_col);
-
-    if total_matching > MAX_PITCH_CARD_ROWS || total_matching < snapshot.card_pitch_summaries.len() {
-        let shown = total_matching.min(MAX_PITCH_CARD_ROWS);
-        card_col = card_col.push(
-            text(format!(
-                "Showing {} of {} pitch-tracked cards.",
-                shown,
-                snapshot.card_pitch_summaries.len()
-            ))
-            .size(12)
-            .color(colors.text_muted),
-        );
-    }
-
-    container(card_col)
-        .width(Length::Fill)
-        .padding(20)
-        .style(theme::card_style)
-        .into()
-}
-
-fn render_pitch_card_row<'a>(
-    summary: &'a CardPitchSummary,
-    is_selected: bool,
-    colors: &'static ThemeTokens,
-) -> Element<'a, Message> {
-    let err_pct = summary.latest_pitch_error_percent;
-    let (err_fg, err_bg, err_border) = if err_pct <= 15.0 {
-        (colors.sage, colors.sage_soft, colors.sage)
-    } else if err_pct <= 30.0 {
-        (colors.amber, colors.amber_soft, colors.amber)
-    } else {
-        (colors.danger, colors.danger_soft, colors.danger)
-    };
-
-    let mut metrics_row = row![
-        container(text(format!("Latest: {err_pct:.1}%")).size(12).color(err_fg))
-            .padding([3, 9])
-            .style(theme::badge_style(err_bg, err_border)),
-        text(format!(
-            "Avg {:.1}% · Best {:.1}%",
-            summary.average_pitch_error_percent, summary.best_pitch_error_percent
-        ))
-        .size(12)
-        .color(colors.text_muted),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    if let Some(delta) = summary.trend_delta_percent() {
-        let (delta_text, delta_fg, delta_bg, delta_border) = if delta <= -0.5 {
-            (
-                format!("{delta:+.1}% improved"),
-                colors.sage,
-                colors.sage_soft,
-                colors.sage,
-            )
-        } else if delta >= 0.5 {
-            (
-                format!("{delta:+.1}% higher"),
-                colors.coral_text,
-                colors.coral_soft,
-                colors.coral,
-            )
-        } else {
-            (
-                "Steady".to_string(),
-                colors.text_muted,
-                colors.card_surface,
-                colors.border,
-            )
-        };
-        metrics_row = metrics_row.push(
-            container(text(delta_text).size(11).color(delta_fg))
-                .padding([3, 8])
-                .style(theme::badge_style(delta_bg, delta_border)),
-        );
-    }
-
-    let next_selected = if is_selected {
-        None
-    } else {
-        Some(summary.card_id)
-    };
-
-    button(
-        row![
-            column![
-                text(summary.display_label())
-                    .size(15)
-                    .color(colors.text_primary),
-                text(format!(
-                    "{} · {} review(s) · Last {}",
-                    summary.deck_name,
-                    summary.review_count,
-                    summary.last_reviewed_at.format("%Y-%m-%d")
-                ))
-                .size(12)
-                .color(colors.text_muted),
-            ]
-            .spacing(4),
-            space().width(Length::Fill),
-            metrics_row,
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding(14)
-    .style(theme::selectable_row_button_style(is_selected))
-    .on_press(Message::DashboardSelectPitchCard(next_selected))
-    .into()
-}
-
-fn render_pitch_card_detail_panel<'a>(
-    summary: &'a CardPitchSummary,
-    history: &[&'a PitchErrorLogEntry],
-    resolved_theme: ResolvedTheme,
-    colors: &'static ThemeTokens,
-) -> Element<'a, Message> {
-    let mut detail_col = column![
-        row![
-            text(format!("{} — Pitch Review Log", summary.display_label()))
-                .size(14)
-                .color(colors.text_primary),
-            space().width(Length::Fill),
-            text(format!("Latest DTW: {:.2}", summary.latest_dtw_distance))
-                .size(12)
-                .color(colors.text_muted),
-        ]
-        .align_y(Alignment::Center),
-    ]
-    .spacing(10);
-
-    if summary.recent_errors.len() >= 2 {
-        let points: Vec<(String, f32)> = summary
-            .recent_errors
-            .iter()
-            .enumerate()
-            .map(|(idx, &val)| (format!("#{}", idx + 1), val))
-            .collect();
-        let y_max = compute_pitch_axis_max(&summary.recent_errors);
-        detail_col = detail_col.push(
-            canvas(TrendChartProgram {
-                points,
-                y_max,
-                accent: colors.coral,
-                empty_message: "Need at least 2 reviews to plot card pitch trend",
-                resolved_theme,
-            })
-            .width(Length::Fill)
-            .height(120),
-        );
-    }
-
-    let mut entries_col = column![].spacing(6);
-    for entry in history.iter().take(MAX_CARD_HISTORY_ENTRIES) {
-        let accuracy = (100.0 - entry.pitch_error_percent).clamp(0.0, 100.0);
-        entries_col = entries_col.push(
-            row![
-                text(entry.reviewed_at.format("%Y-%m-%d %H:%M").to_string())
-                    .size(12)
-                    .color(colors.text_muted),
-                space().width(Length::Fill),
-                text(format!("Error: {:.1}%", entry.pitch_error_percent))
-                    .size(12)
-                    .color(colors.coral_text),
-                text(format!("Accuracy: {accuracy:.1}%"))
-                    .size(12)
-                    .color(colors.sage),
-                text(format!("DTW: {:.2}", entry.dtw_distance))
-                    .size(12)
-                    .color(colors.text_muted),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        );
-    }
-
-    detail_col = detail_col.push(entries_col);
-
-    container(detail_col)
-        .width(Length::Fill)
-        .padding(14)
-        .style(theme::muted_card_style)
-        .into()
-}
-
 fn render_export_card<'a>(
     snapshot: &'a DashboardSnapshot,
     export_status: Option<&'a str>,
@@ -1681,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_state_filters_and_sorts_kana_and_pitch_summaries() {
+    fn dashboard_state_filters_and_sorts_kana_rows() {
         let tsu = kana_with_counts("つ", 8, Some(("す", 2)));
         let ka = kana_with_counts("か", 3, Some(("が", 2)));
         let a = kana_with_counts("あ", 20, None);
@@ -1689,60 +1392,6 @@ mod tests {
         let mut state = DashboardState {
             snapshot: DashboardSnapshot {
                 kana_stats: vec![tsu, ka, a],
-                card_pitch_summaries: vec![
-                    CardPitchSummary {
-                        card_id: 1,
-                        deck_name: "Core 2k".to_string(),
-                        word: "橋".to_string(),
-                        kana: "はし".to_string(),
-                        review_count: 2,
-                        latest_pitch_error_percent: 25.0,
-                        average_pitch_error_percent: 27.5,
-                        best_pitch_error_percent: 25.0,
-                        latest_dtw_distance: 1.3,
-                        last_reviewed_at: sample_time(26),
-                        recent_errors: vec![30.0, 25.0],
-                    },
-                    CardPitchSummary {
-                        card_id: 2,
-                        deck_name: "JLPT N4".to_string(),
-                        word: "雨".to_string(),
-                        kana: "あめ".to_string(),
-                        review_count: 1,
-                        latest_pitch_error_percent: 10.0,
-                        average_pitch_error_percent: 10.0,
-                        best_pitch_error_percent: 10.0,
-                        latest_dtw_distance: 0.6,
-                        last_reviewed_at: sample_time(27),
-                        recent_errors: vec![10.0],
-                    },
-                ],
-                pitch_error_logs: vec![
-                    PitchErrorLogEntry {
-                        review_id: 10,
-                        event_id: None,
-                        device_id: None,
-                        card_id: 1,
-                        deck_name: "Core 2k".to_string(),
-                        word: "橋".to_string(),
-                        kana: "はし".to_string(),
-                        pitch_error_percent: 25.0,
-                        dtw_distance: 1.3,
-                        reviewed_at: sample_time(26),
-                    },
-                    PitchErrorLogEntry {
-                        review_id: 11,
-                        event_id: None,
-                        device_id: None,
-                        card_id: 2,
-                        deck_name: "JLPT N4".to_string(),
-                        word: "雨".to_string(),
-                        kana: "あめ".to_string(),
-                        pitch_error_percent: 10.0,
-                        dtw_distance: 0.6,
-                        reviewed_at: sample_time(27),
-                    },
-                ],
                 ..DashboardSnapshot::default()
             },
             ..DashboardState::default()
@@ -1790,19 +1439,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["つ"]
         );
-
-        state.pitch_card_filter = "ハシ".to_string();
-        let filtered_cards = state.filtered_card_pitch_summaries();
-        assert_eq!(filtered_cards.len(), 1);
-        assert_eq!(filtered_cards[0].card_id, 1);
-
-        state.pitch_card_filter = "jlpt".to_string();
-        let by_deck = state.filtered_card_pitch_summaries();
-        assert_eq!(by_deck.len(), 1);
-        assert_eq!(by_deck[0].card_id, 2);
-
-        let card_1_logs = state.pitch_history_for_card(1);
-        assert_eq!(card_1_logs.len(), 1);
-        assert_eq!(card_1_logs[0].review_id, 10);
     }
 }

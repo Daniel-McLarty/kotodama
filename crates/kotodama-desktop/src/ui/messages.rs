@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiRawNote, CsvExportReport, DailyStreak, DashboardSnapshot,
-    DashboardTimeRange, DecodedAudio, DeckConfig, DeckSyncReport, FsrsCardState, FsrsRating,
-    FsrsSchedulingOutcome, ImportProgress, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice,
-    PhonemeModelStatus, PlaybackSpeed, PracticeEvaluationResult, PracticeFocus, PracticeMode,
-    PracticeShortcutAction, PracticeTargetClip, ReferenceContourPreview,
-    ReferenceVerificationRecord, ThemePreference,
+    DashboardTimeRange, DecodedAudio, DeckConfig, DeckSyncReport, FocusedPracticeKind,
+    ImportProgress, InputDeviceInfo, KanaSortOrder, NavTab, PairedDevice, PhonemeModelStatus,
+    PlaybackSpeed, PracticeEvaluationResult, PracticeShortcutAction, PracticeTargetClip,
+    ReferenceContourPreview, ReferenceVerificationRecord, ThemePreference,
 };
 use kotodama_core::scoring::model_manager::OrtPhonemeCtcBackend;
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -28,23 +26,6 @@ pub(crate) struct DeckSyncOutcome {
     pub sync_report: DeckSyncReport,
     /// Newly discovered `collection.media` directory path, if resolved during sync.
     pub discovered_media: Option<PathBuf>,
-}
-
-/// Prepared practice queue and initial card scheduling context delivered to the UI update loop.
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedPracticeDeck {
-    /// Complete learned card list for the active deck.
-    pub cards: Vec<AnkiCard>,
-    /// Card IDs ordered for the active practice session queue.
-    pub ordered_ids: Vec<i64>,
-    /// Most recent pitch accent error percentage recorded per card ID.
-    pub latest_pitch: BTreeMap<i64, f32>,
-    /// Newly discovered `collection.media` directory path, if resolved during preparation.
-    pub discovered_media: Option<PathBuf>,
-    /// Existing FSRS state for the first card in `ordered_ids`, if any.
-    pub first_fsrs: Option<FsrsCardState>,
-    /// Prospective day intervals `[Again, Hard, Good, Easy]` for the first card.
-    pub first_previews: [u32; 4],
 }
 
 /// Summary emitted when low-priority background reference audio verification finishes.
@@ -75,10 +56,6 @@ pub enum Message {
     PlayLearnExampleAudio(String),
     /// Receives completion status for Learn deck example audio playback.
     LearnExamplePlaybackFinished(Result<(), String>),
-    /// Changes the selected pronunciation practice mode.
-    SelectPracticeMode(PracticeMode),
-    SelectPracticeFocus(PracticeFocus),
-    PracticeStartFocusChallenge(PracticeFocus),
     /// Updates the cached OS light/dark preference when detected or changed live.
     SystemThemeChanged(iced::theme::Mode),
     /// Sets the user's theme preference (`System`, `Light`, or `Dark`).
@@ -185,7 +162,7 @@ pub enum Message {
     OpenSetupModal,
     /// Closes the Anki deck onboarding / management modal overlay.
     CloseSetupModal,
-    /// Triggers an incremental Anki sync for the active deck while preserving FSRS history.
+    /// Triggers an incremental Anki sync for the active deck while preserving progress history.
     SyncActiveDeckFromAnki,
     /// Receives staged progress updates during incremental Anki deck sync.
     DeckSyncProgress(ImportProgress),
@@ -212,32 +189,23 @@ pub enum Message {
     RestoreAllExcludedCards(String),
     /// Toggles visibility of the excluded-cards list in Setup.
     ToggleExcludedCardsList,
-    /// Starts a pronunciation practice session (`extra_study` bypasses the due-only filter).
-    PracticeStartSession {
-        /// Whether to include all active cards instead of only due/unseen cards.
-        extra_study: bool,
-    },
-    /// Receives loaded active cards, due queue order, pitch history, media dir, and initial FSRS context.
-    PracticeDeckPrepared(Result<PreparedPracticeDeck, String>),
-    /// Ends the active practice session and returns to the Practice Lobby.
+    /// Ends the active lesson and returns to the Practice Lobby.
     PracticeEndSession,
-    /// Continues practicing beyond the daily cap or due queue.
-    PracticeContinueExtra,
-    /// Switches between word and sentence audio for the active practice card.
+    /// Switches between word and sentence audio during a speaking step.
     PracticeSelectTargetClip(PracticeTargetClip),
-    /// Selects a target mora chip in Mora Purity or Combined Shadowing views.
+    /// Selects a target mora chip in Speaking views to inspect sound notes.
     PracticeSelectMora(usize),
     /// Reveals masked Japanese text early while in Blind / Audio-Only Mode.
     PracticeRevealText,
-    /// Enables or disables automatic countdown recording after Combined Shadowing playback.
+    /// Enables or disables automatic countdown recording after Sentence Shadowing playback.
     PracticeToggleShadowAutoRecord(bool),
-    /// Plays the reference clip and triggers the 3-2-1 Combined Shadowing countdown.
+    /// Plays the reference clip and triggers the 3-2-1 Sentence Shadowing countdown.
     PracticeStartShadowFlow,
-    /// Decodes (if needed) and plays the active card's reference audio clip.
+    /// Decodes (if needed) and plays the active item's reference audio clip.
     PracticePlayReference,
     /// Receives decoded reference audio, optional precomputed `F0` contour, and lazy verification record.
     PracticeReferenceDecoded {
-        /// Card generation token preventing stale updates across card switches.
+        /// Card generation token preventing stale updates across item switches.
         generation: u64,
         /// Decoded PCM audio, optional normalized pitch contour, and cached/lazy verification record.
         result: Result<
@@ -256,7 +224,7 @@ pub enum Message {
         /// Playback completion status.
         result: Result<(), String>,
     },
-    /// Starts or stops Practice microphone capture.
+    /// Starts or stops Practice microphone capture (only active in Speaking steps).
     PracticeToggleRecording,
     /// Receives background mora and/or pitch scoring results for a completed take.
     PracticeTakeEvaluated {
@@ -267,36 +235,13 @@ pub enum Message {
     },
     /// Plays back the user's most recent recorded take at the active playback speed.
     PracticePlayUserTake,
+    /// Plays native reference and user take back-to-back for A/B comparison.
+    PracticePlayAbComparison,
     /// Receives completion notification for playing the user's recorded take.
     PracticeUserTakePlaybackFinished(Result<(), String>),
-    /// Submits an FSRS rating (`Again`, `Hard`, `Good`, `Easy`) for the active card.
-    PracticeSubmitRating {
-        /// Selected FSRS rating.
-        rating: FsrsRating,
-        /// Whether this rating came from a manual user choice rather than auto-accept.
-        is_manual: bool,
-    },
-    /// Receives the persisted FSRS scheduling outcome and updated streak after committing a review.
-    PracticeReviewCommitted {
-        /// Card generation token ensuring the commit belongs to the active card.
-        card_generation: u64,
-        /// Whether the applied rating differed from the automated recommendation.
-        was_manual_override: bool,
-        /// Scheduling outcome, updated daily streak, and latest pitch error percentage.
-        result: Result<(FsrsSchedulingOutcome, DailyStreak, Option<f32>), String>,
-    },
-    /// Receives FSRS state and prospective day intervals for the current practice card.
-    PracticeCardContextLoaded {
-        /// Card generation token matching the requested card.
-        card_generation: u64,
-        /// Existing FSRS state and prospective `[Again, Hard, Good, Easy]` intervals in days.
-        result: Result<(Option<FsrsCardState>, [u32; 4]), String>,
-    },
-    /// Skips the current practice card without recording an FSRS review.
-    PracticeSkipCard,
     /// Dispatches a keyboard shortcut captured while the Practice tab is active.
     PracticeKeyShortcut(PracticeShortcutAction),
-    /// Increments the active practice session timer once per second.
+    /// Increments the active lesson timer once per second.
     PracticeSessionTick,
     /// Periodically checks whether the local calendar date crossed midnight.
     CalendarDateCheckTick,
@@ -312,10 +257,6 @@ pub enum Message {
     DashboardKanaFilterChanged(String),
     /// Expands or collapses a specific kana breakdown detail panel on the Dashboard.
     DashboardSelectKana(Option<String>),
-    /// Updates the search filter for per-card pitch history rows on the Dashboard.
-    DashboardPitchCardFilterChanged(String),
-    /// Expands or collapses a specific card's pitch error history panel on the Dashboard.
-    DashboardSelectPitchCard(Option<i64>),
     /// Starts downloading the local Japanese ONNX phoneme CTC model.
     DownloadPhonemeModel,
     /// Cancels an in-flight phoneme model download.
@@ -388,9 +329,11 @@ pub enum Message {
             String,
         >,
     ),
-    /// Starts Today's adaptive Daily Lesson from Block 1.
+    /// Starts Today's Daily Lesson from the first block.
     StartDailyLesson,
-    /// Starts the optional Placement / Test-Out perception check.
+    /// Starts an on-demand Focused Practice drill.
+    StartFocusedPractice(FocusedPracticeKind),
+    /// Starts the optional 4-question Placement Check.
     StartPlacementCheck,
     /// Selects a Kotu-style `1`–`4` pitch-shape perception option.
     AnswerPerceptionOption(usize),

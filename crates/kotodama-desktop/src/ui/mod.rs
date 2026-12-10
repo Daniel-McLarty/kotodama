@@ -38,7 +38,7 @@ use kotodama_core::models::{
 };
 use crate::ui::handlers::practice::practice_keyboard_event;
 use crate::ui::learn::LearnViewContext;
-use crate::ui::practice::{PracticePhase, PracticeViewContext};
+use crate::ui::practice::PracticeViewContext;
 use crate::ui::theme::ThemeTokens;
 
 impl KotodamaApp {
@@ -64,17 +64,18 @@ impl KotodamaApp {
             iced::time::every(Duration::from_secs(60)).map(|_| Message::CalendarDateCheckTick),
         ];
 
-        if self.mic_monitor.is_some()
+        let mic_tick_needed = self.mic_monitor.is_some()
             || self.mic_recording.is_some()
-            || self.practice_recording.is_some()
-            || self.practice_state.countdown.is_some()
-        {
+            || (self.practice_state.is_speaking_step()
+                && (self.practice_recording.is_some()
+                    || self.practice_state.has_active_countdown()));
+        if mic_tick_needed {
             subs.push(
                 iced::time::every(Duration::from_millis(50)).map(|_| Message::MicMonitorTick),
             );
         }
 
-        if self.practice_state.phase == PracticePhase::ActiveCard {
+        if self.practice_state.is_active_lesson() {
             subs.push(
                 iced::time::every(Duration::from_secs(1)).map(|_| Message::PracticeSessionTick),
             );
@@ -149,8 +150,6 @@ impl KotodamaApp {
         let active_content = match self.active_tab {
             NavTab::Practice => practice::view(PracticeViewContext {
                 state: &self.practice_state,
-                active_mode: self.active_mode,
-                active_focus: self.active_practice_focus,
                 settings: &self.settings,
                 streak: &self.streak,
                 deck_info: PracticeDeckStatus {
@@ -189,6 +188,7 @@ impl KotodamaApp {
             NavTab::Dashboard => dashboard::view(
                 &self.dashboard_state,
                 &self.streak,
+                &self.skill_profile,
                 self.last_export_status.as_deref(),
                 resolved_theme,
             ),
@@ -315,9 +315,11 @@ impl KotodamaApp {
             )
         });
 
+        let streak_days = self.streak.current_streak_days;
+        let streak_unit = if streak_days == 1 { "day" } else { "days" };
         let streak_pill = container(
             column![
-                text(format!("{} day streak", self.streak.current_streak_days))
+                text(format!("Streak: {streak_days} {streak_unit}"))
                     .size(14)
                     .color(colors.sage),
                 text(self.settings.daily_goal.label())

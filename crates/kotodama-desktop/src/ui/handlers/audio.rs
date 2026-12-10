@@ -12,7 +12,7 @@ use kotodama_core::models::{
     VadConfig,
 };
 use crate::ui::messages::Message;
-use crate::ui::practice::PracticePhase;
+use crate::ui::practice::LessonStep;
 use crate::ui::state::{KotodamaApp, SYSTEM_DEFAULT_MIC_OPTION, run_blocking};
 
 impl KotodamaApp {
@@ -154,7 +154,12 @@ impl KotodamaApp {
                     }
                 }
 
-                if let Some(session) = self.practice_recording.as_ref() {
+                if !self.practice_state.is_speaking_step() {
+                    if let Some(session) = self.practice_recording.take() {
+                        drop(session);
+                        self.practice_mic_level = MicLevelSnapshot::default();
+                    }
+                } else if let Some(session) = self.practice_recording.as_ref() {
                     self.practice_mic_level = session.snapshot();
                     if let Some(err_msg) = session.take_error() {
                         self.practice_recording = None;
@@ -171,9 +176,14 @@ impl KotodamaApp {
                     }
                 }
 
-                if self.practice_state.advance_countdown(Instant::now())
+                let countdown_finished = self
+                    .practice_state
+                    .active_step_mut()
+                    .and_then(LessonStep::speaking_mut)
+                    .is_some_and(|speaking| speaking.advance_countdown(Instant::now()));
+                if countdown_finished
                     && self.active_tab == NavTab::Practice
-                    && self.practice_state.phase == PracticePhase::ActiveCard
+                    && self.practice_state.is_speaking_step()
                     && self.practice_recording.is_none()
                 {
                     self.start_practice_recording();
@@ -219,7 +229,7 @@ impl KotodamaApp {
                     self.report_warning(
                         "Empty Test Recording",
                         "The recorded clip contained zero audio samples.",
-                        Some("Speak louder or adjust your VAD threshold and try again.".to_string()),
+                        Some("Try speaking a little louder or lower the speech detection slider in Settings.".to_string()),
                     );
                     return ControlFlow::Break(Task::none());
                 }
@@ -261,9 +271,9 @@ impl KotodamaApp {
             Ok(take) => {
                 if !take.speech_detected {
                     self.report_warning(
-                        "No Speech Above VAD Threshold",
-                        "No frames crossed the active VAD sensitivity threshold during that take.",
-                        Some("Speak closer to the mic or lower the VAD sensitivity slider.".to_string()),
+                        "Couldn't Hear Speech",
+                        "Couldn't hear speech — try speaking a little louder.",
+                        Some("You can also lower the speech detection slider in Settings.".to_string()),
                     );
                 }
                 self.last_test_take = Some(take);

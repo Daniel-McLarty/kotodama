@@ -13,8 +13,7 @@ use crate::sync::LanSyncServerHandle;
 use kotodama_core::models::{
     AnkiCard, AppErrorToast, AppSettings, DailyStreak, DeckConfig, DeckWorkspaceConfig,
     ImportProgress, InputDeviceInfo, LanSyncServerStatus, MicLevelSnapshot, MoraChartCategory,
-    NavTab, PairedDevice, PairingQrPayload, PhonemeModelStatus, PracticeFocus, PracticeMode,
-    RecordedTake,
+    NavTab, PairedDevice, PairingQrPayload, PhonemeModelStatus, RecordedTake,
 };
 use kotodama_core::scoring::model_manager::{self, ModelDownloadHandle, OrtPhonemeCtcBackend};
 use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
@@ -40,8 +39,6 @@ pub struct KotodamaApp {
     pub(super) selected_mora_category: MoraChartCategory,
     pub(super) selected_mora_kana: &'static str,
     pub(super) is_playing_learn_audio: bool,
-    pub(super) active_mode: PracticeMode,
-    pub(super) active_practice_focus: PracticeFocus,
     pub(super) show_setup_modal: bool,
     pub(super) show_about_modal: bool,
     pub(super) about_link_copied: bool,
@@ -84,7 +81,6 @@ pub struct KotodamaApp {
     pub(super) phoneme_scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
     pub(super) is_loading_phoneme_session: bool,
     pub(super) last_export_status: Option<String>,
-    pub(super) total_review_count: usize,
     pub(super) skill_profile: kotodama_core::models::LearnerSkillProfile,
     pub(super) daily_lesson: Option<kotodama_core::models::DailyLessonPlan>,
     pub(super) lan_sync_handle: Option<Arc<LanSyncServerHandle>>,
@@ -115,8 +111,6 @@ impl Default for KotodamaApp {
             selected_mora_category: MoraChartCategory::Gojuon,
             selected_mora_kana: "あ",
             is_playing_learn_audio: false,
-            active_mode: PracticeMode::CombinedShadowing,
-            active_practice_focus: PracticeFocus::AllDue,
             show_setup_modal: true,
             show_about_modal: false,
             about_link_copied: false,
@@ -159,7 +153,6 @@ impl Default for KotodamaApp {
             phoneme_scorer: None,
             is_loading_phoneme_session: false,
             last_export_status: None,
-            total_review_count: 0,
             skill_profile: kotodama_core::models::LearnerSkillProfile::default(),
             daily_lesson: None,
             lan_sync_handle: None,
@@ -208,7 +201,7 @@ impl KotodamaApp {
             app.report_warning(
                 "Local Database Unavailable",
                 format!("{err:#}"),
-                Some("Deck persistence, analytics exports, and FSRS require a writable data directory.".to_string()),
+                Some("Deck persistence, progress tracking, and exports require a writable data directory.".to_string()),
             );
         }
 
@@ -304,7 +297,6 @@ impl KotodamaApp {
                         }
                     }
 
-                    app.total_review_count = db.count_review_logs().unwrap_or(0);
                     match db.load_deck_workspace_metadata() {
                         Ok(mut workspace) => {
                             let has_sqlite_state = workspace.active_deck.is_some()
@@ -361,7 +353,7 @@ impl KotodamaApp {
                     app.report_warning(
                         "Database Initialization Warning",
                         format!("{err:#}"),
-                        Some("FSRS scheduling and review history persistence are unavailable.".to_string()),
+                        Some("Learning progress and practice history persistence are unavailable.".to_string()),
                     );
                 }
             }
@@ -493,11 +485,6 @@ impl KotodamaApp {
         self.db_path
             .clone()
             .or_else(|| storage::default_database_path().ok())
-    }
-
-    pub(super) fn sync_streak_state(&mut self, streak: DailyStreak) {
-        self.streak = streak;
-        self.dashboard_state.snapshot.streak = self.streak.clone();
     }
 
     pub(super) fn allocate_toast_id(&mut self) -> u64 {

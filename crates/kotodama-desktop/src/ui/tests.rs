@@ -12,20 +12,20 @@ use chrono::{NaiveDate, Utc};
 use crate::ui::handlers::practice::{PracticeEvaluationInput, evaluate_practice_take};
 use kotodama_core::models::{
     AnkiCard, AnkiCollectionSummary, AnkiDeckSummary, AnkiNoteType, AnkiRawNote, AudioQualityIssue,
-    CardPitchSummary, CtcLogitsMatrix, CsvExportReport, DEFAULT_MIC_INPUT_GAIN, DailyGoal,
+    CtcLogitsMatrix, CsvExportReport, DEFAULT_MIC_INPUT_GAIN, DailyGoal, DailyLessonPlan,
     DailyStreak, DashboardSnapshot, DashboardTimeRange, DecodedAudio, DeckAudioReport, DeckConfig,
-    DeckSource, DeckSyncReport, ErrorSeverity, FieldMapping, FsrsRating, InputDeviceInfo,
-    KanaSortOrder, KanaStats, MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, NavTab, PhonemeModelStatus,
-    PlaybackSpeed, PracticeMode, PracticeShortcutAction, PracticeTargetClip, ResolvedTheme,
-    ScoreThresholds, ThemePreference,
+    DeckSource, DeckSyncReport, ErrorSeverity, FieldMapping, FocusedPracticeKind, FsrsRating,
+    InputDeviceInfo, KanaSortOrder, KanaStats, LessonBlock, LessonBlockKind, LessonGradingState,
+    LessonItem, MAX_MIC_INPUT_GAIN, MIN_MIC_INPUT_GAIN, NavTab, PhonemeModelStatus,
+    PitchPatternKind, PlaybackSpeed, PracticeMode, PracticeShortcutAction, PracticeTargetClip,
+    ResolvedTheme, ScoreThresholds, SkillKey, TeachingPromptInfo, ThemePreference,
 };
 use kotodama_core::scoring::fsrs_bridge::FsrsScheduler;
 use kotodama_core::scoring::model_manager::ModelDownloadHandle;
 use kotodama_core::scoring::mora::{PhonemeCtcBackend, PhonemeCtcMoraScorer};
-use kotodama_core::scoring::practice;
 use kotodama_core::storage::{self, db::KotodamaDb};
-use crate::ui::messages::{DeckSyncOutcome, Message, PreparedPracticeDeck};
-use crate::ui::practice::PracticePhase;
+use crate::ui::messages::{DeckSyncOutcome, Message};
+use crate::ui::practice::{LessonStep, PracticePhase};
 use crate::ui::setup::{NONE_FIELD_OPTION, SetupSourceMode};
 use crate::ui::state::{KotodamaApp, SYSTEM_DEFAULT_MIC_OPTION};
 use crate::ui::theme;
@@ -93,9 +93,6 @@ fn update_switches_tabs_modes_and_settings() {
     let _ = app.update(Message::SelectTab(NavTab::Settings));
     assert_eq!(app.active_tab, NavTab::Settings);
     assert_eq!(app.title(), "Kotodama — Settings");
-
-    let _ = app.update(Message::SelectPracticeMode(PracticeMode::PitchAccent));
-    assert_eq!(app.active_mode, PracticeMode::PitchAccent);
 
     let _ = app.update(Message::ToggleAutoStopVad(false));
     let _ = app.update(Message::ToggleBlindMode(true));
@@ -604,25 +601,58 @@ fn practice_shortcuts_toggle_blind_speed_and_cancel_countdown() {
     assert!(app.settings.blind_mode);
     assert_eq!(app.settings.playback_speed, PlaybackSpeed::Slow);
 
-    app.practice_state.begin_session(
-        vec![sample_practice_card(1, "水", "みず")],
-        PracticeMode::CombinedShadowing,
-        true,
-        false,
-        Some(1),
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::RhythmDurationAccuracy,
+        focus_label: "Sentence Shadowing".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 8,
+        blocks: vec![LessonBlock {
+            kind: LessonBlockKind::SentenceShadowing,
+            title: "Sentence Shadowing".to_string(),
+            subtitle: "Shadow sentences".to_string(),
+            grading_state: LessonGradingState::Graded,
+            micro_lesson_id: None,
+            items: vec![LessonItem {
+                card: sample_practice_card(1, "水", "みず"),
+                target_clip: PracticeTargetClip::Sentence,
+                target_skill: SkillKey::RhythmDurationAccuracy,
+                perception: None,
+                teaching: None,
+            }],
+        }],
+    };
+    app.practice_state.begin_daily_lesson(&plan, true);
+    assert!(
+        !app.practice_state
+            .active_step()
+            .and_then(LessonStep::speaking)
+            .expect("speaking step active")
+            .text_revealed
     );
-    assert!(!app.practice_state.text_revealed);
 
-    app.practice_state.start_countdown(Instant::now());
-    assert!(app.practice_state.countdown.is_some());
+    if let Some(speaking) = app
+        .practice_state
+        .active_step_mut()
+        .and_then(LessonStep::speaking_mut)
+    {
+        speaking.start_countdown(Instant::now());
+    }
+    assert!(app.practice_state.has_active_countdown());
 
     let _ = app.update(Message::PracticeKeyShortcut(
         PracticeShortcutAction::CancelActive,
     ));
-    assert!(app.practice_state.countdown.is_none());
+    assert!(!app.practice_state.has_active_countdown());
 
     let _ = app.update(Message::PracticeRevealText);
-    assert!(app.practice_state.text_revealed);
+    assert!(
+        app.practice_state
+            .active_step()
+            .and_then(LessonStep::speaking)
+            .expect("speaking step active")
+            .text_revealed
+    );
 
     let _ = app.update(Message::PracticeKeyShortcut(
         PracticeShortcutAction::ToggleBlindMode,
@@ -631,7 +661,7 @@ fn practice_shortcuts_toggle_blind_speed_and_cancel_countdown() {
 }
 
 #[test]
-fn practice_daily_goal_minutes_and_card_cap_enforce_and_allow_extra_override() -> anyhow::Result<()> {
+fn practice_daily_goal_minutes_and_lesson_tick_track_time_cleanly() -> anyhow::Result<()> {
     let (dir, settings_path, deck_path) = temp_config_paths("practice_cap");
     let mut app = KotodamaApp::with_config_paths(settings_path.clone(), deck_path);
 
@@ -640,100 +670,70 @@ fn practice_daily_goal_minutes_and_card_cap_enforce_and_allow_extra_override() -
     assert_eq!(app.streak.daily_goal, DailyGoal::Minutes(5));
     assert_eq!(storage::load_settings(&settings_path)?.daily_goal, DailyGoal::Minutes(5));
 
-    app.practice_state.begin_session(
-        vec![
-            sample_practice_card(1, "橋", "はし"),
-            sample_practice_card(2, "雨", "あめ"),
-        ],
-        PracticeMode::PitchAccent,
-        false,
-        false,
-        Some(2),
-    );
-    app.practice_state.session_elapsed_ms = 299_000;
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::ProductionAtamadaka,
+        focus_label: "Atamadaka".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 8,
+        blocks: vec![LessonBlock {
+            kind: LessonBlockKind::BlockedProduction,
+            title: "Word Pronunciation".to_string(),
+            subtitle: "Words".to_string(),
+            grading_state: LessonGradingState::Graded,
+            micro_lesson_id: None,
+            items: vec![LessonItem {
+                card: sample_practice_card(1, "橋", "はし"),
+                target_clip: PracticeTargetClip::Word,
+                target_skill: SkillKey::ProductionAtamadaka,
+                perception: None,
+                teaching: None,
+            }],
+        }],
+    };
+    app.practice_state.begin_daily_lesson(&plan, false);
+    app.practice_state.session_elapsed_ms = 120_000;
     let _ = app.update(Message::PracticeSessionTick);
-    assert_eq!(
-        app.practice_state.phase,
-        PracticePhase::SessionComplete { cap_reached: true }
-    );
-    assert!(app.practice_state.summary.daily_cap_reached);
-
-    let _ = app.update(Message::PracticeContinueExtra);
-    assert!(app.practice_state.cap_override_active);
-    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
-
-    let mut db = KotodamaDb::open_in_memory()?;
-    let scheduler = FsrsScheduler::default_scheduler()?;
-    let breakdown = practice::combine_practice_score(
-        PracticeMode::PitchAccent,
-        None,
-        Some(12.0),
-        &app.settings.score_thresholds,
-    )?;
-    let card = sample_practice_card(1, "橋", "はし");
-    let (_id, outcome, mut streak) = scheduler.record_review_with_streak_minutes(
-        &mut db,
-        &card,
-        &breakdown,
-        &[],
-        &app.settings.score_thresholds,
-        Some(FsrsRating::Good),
-        Some(0.72),
-        3500,
-        0,
-        DailyGoal::Cards(1),
-        Utc::now(),
-    )?;
-    streak.daily_goal = DailyGoal::Cards(1);
-    app.streak.daily_goal = DailyGoal::Cards(1);
-    app.practice_state.cap_override_active = false;
-    let card_generation = app.practice_state.card_generation;
-    let _ = app.update(Message::PracticeReviewCommitted {
-        card_generation,
-        was_manual_override: false,
-        result: Ok((outcome, streak, Some(12.0))),
-    });
-    assert_eq!(
-        app.practice_state.phase,
-        PracticePhase::SessionComplete { cap_reached: true }
-    );
-    assert_eq!(app.practice_state.summary.cards_completed, 1);
+    assert_eq!(app.practice_state.session_elapsed_ms, 121_000);
+    assert!(app.practice_state.is_speaking_step());
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[test]
-fn practice_deck_prepared_and_error_paths_handle_missing_or_failed_inputs_gracefully() {
+fn practice_error_paths_handle_missing_deck_and_failed_takes_gracefully() {
     let mut app = KotodamaApp::default();
 
-    let _ = app.update(Message::PracticeStartSession { extra_study: false });
-    assert_eq!(app.practice_state.phase, PracticePhase::Lobby);
+    let _ = app.update(Message::StartFocusedPractice(FocusedPracticeKind::PitchListening));
+    assert!(matches!(app.practice_state.phase, PracticePhase::Lobby));
     assert_eq!(app.toasts.len(), 1);
     assert_eq!(app.toasts[0].severity, ErrorSeverity::Warning);
 
     let _ = app.update(Message::ClearAllToasts);
-    app.setup_state.selected_deck_name = Some("Core 2k".to_string());
-    app.practice_state.phase = PracticePhase::Loading {
-        label: "Loading...".to_string(),
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::ProductionHeiban,
+        focus_label: "Heiban".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 8,
+        blocks: vec![LessonBlock {
+            kind: LessonBlockKind::BlockedProduction,
+            title: "Word Pronunciation".to_string(),
+            subtitle: "Words".to_string(),
+            grading_state: LessonGradingState::Graded,
+            micro_lesson_id: None,
+            items: vec![LessonItem {
+                card: sample_practice_card(10, "靴", "くつ"),
+                target_clip: PracticeTargetClip::Word,
+                target_skill: SkillKey::ProductionHeiban,
+                perception: None,
+                teaching: None,
+            }],
+        }],
     };
-    let card = sample_practice_card(10, "靴", "くつ");
-    let _ = app.update(Message::PracticeDeckPrepared(Ok(PreparedPracticeDeck {
-        cards: vec![card],
-        ordered_ids: vec![10],
-        latest_pitch: BTreeMap::from([(10, 14.5)]),
-        discovered_media: None,
-        first_fsrs: None,
-        first_previews: [1, 1, 2, 4],
-    })));
-    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
-    assert_eq!(
-        app.practice_state
-            .current_card()
-            .and_then(|c| c.last_pitch_error_percent),
-        Some(14.5)
-    );
-    assert!(app.practice_state.reference_audio_error.is_some());
+    app.practice_state.begin_daily_lesson(&plan, false);
+    assert!(app.practice_state.is_speaking_step());
 
     let _ = app.update(Message::PracticePlayUserTake);
     assert_eq!(app.toasts.len(), 1);
@@ -745,15 +745,6 @@ fn practice_deck_prepared_and_error_paths_handle_missing_or_failed_inputs_gracef
     });
     assert_eq!(app.toasts.len(), 2);
     assert_eq!(app.toasts[1].severity, ErrorSeverity::Error);
-
-    let card_gen = app.practice_state.card_generation;
-    let _ = app.update(Message::PracticeReviewCommitted {
-        card_generation: card_gen,
-        was_manual_override: false,
-        result: Err("SQLite database locked".to_string()),
-    });
-    assert_eq!(app.toasts.len(), 3);
-    assert_eq!(app.toasts[2].severity, ErrorSeverity::Error);
 }
 
 #[test]
@@ -826,7 +817,6 @@ fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
     app.settings.daily_goal = DailyGoal::Minutes(15);
     app.dashboard_state.is_loading = true;
     app.dashboard_state.selected_kana = Some("ぬ".to_string());
-    app.dashboard_state.selected_pitch_card_id = Some(999);
 
     let snapshot = DashboardSnapshot {
         streak: DailyStreak {
@@ -847,19 +837,7 @@ fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
         tracked_kana_count: 1,
         daily_series: Vec::new(),
         kana_stats: vec![KanaStats::new("つ")],
-        card_pitch_summaries: vec![CardPitchSummary {
-            card_id: 42,
-            deck_name: "Core 2k".to_string(),
-            word: "橋".to_string(),
-            kana: "はし".to_string(),
-            review_count: 2,
-            latest_pitch_error_percent: 14.0,
-            average_pitch_error_percent: 16.0,
-            best_pitch_error_percent: 14.0,
-            latest_dtw_distance: 0.7,
-            last_reviewed_at: Utc::now(),
-            recent_errors: vec![18.0, 14.0],
-        }],
+        card_pitch_summaries: Vec::new(),
         pitch_error_logs: Vec::new(),
         skill_profile: Default::default(),
     };
@@ -874,21 +852,16 @@ fn dashboard_messages_update_snapshot_filters_and_handle_errors_safely() {
         DailyGoal::Minutes(15)
     );
     assert_eq!(app.dashboard_state.selected_kana, None);
-    assert_eq!(app.dashboard_state.selected_pitch_card_id, None);
 
     let _ = app.update(Message::DashboardSelectTimeRange(DashboardTimeRange::Last7Days));
     let _ = app.update(Message::DashboardSelectKanaSort(KanaSortOrder::MostPracticed));
     let _ = app.update(Message::DashboardKanaFilterChanged("つ".to_string()));
     let _ = app.update(Message::DashboardSelectKana(Some("つ".to_string())));
-    let _ = app.update(Message::DashboardPitchCardFilterChanged("橋".to_string()));
-    let _ = app.update(Message::DashboardSelectPitchCard(Some(42)));
 
     assert_eq!(app.dashboard_state.time_range, DashboardTimeRange::Last7Days);
     assert_eq!(app.dashboard_state.kana_sort, KanaSortOrder::MostPracticed);
     assert_eq!(app.dashboard_state.kana_filter, "つ");
     assert_eq!(app.dashboard_state.selected_kana.as_deref(), Some("つ"));
-    assert_eq!(app.dashboard_state.pitch_card_filter, "橋");
-    assert_eq!(app.dashboard_state.selected_pitch_card_id, Some(42));
 
     app.dashboard_state.is_loading = true;
     let _ = app.update(Message::DashboardLoaded(Err("Database locked".to_string())));
@@ -1537,15 +1510,28 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
     let mut app = KotodamaApp::default();
     let _ = app.update(Message::CloseSetupModal);
     let _ = app.update(Message::SelectTab(NavTab::Practice));
-    let _ = app.update(Message::SelectPracticeMode(PracticeMode::CombinedShadowing));
-    app.practice_state.begin_session(
-        vec![card.clone()],
-        PracticeMode::CombinedShadowing,
-        false,
-        false,
-        Some(1),
-    );
-    app.practice_state.switch_target_clip(PracticeTargetClip::Sentence);
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::RhythmDurationAccuracy,
+        focus_label: "Sentence Shadowing".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 18,
+        blocks: vec![LessonBlock {
+            kind: LessonBlockKind::SentenceShadowing,
+            title: "Sentence Shadowing".to_string(),
+            subtitle: "Shadow sentences".to_string(),
+            grading_state: LessonGradingState::Graded,
+            micro_lesson_id: None,
+            items: vec![LessonItem {
+                card: card.clone(),
+                target_clip: PracticeTargetClip::Sentence,
+                target_skill: SkillKey::RhythmDurationAccuracy,
+                perception: None,
+                teaching: None,
+            }],
+        }],
+    };
+    app.practice_state.begin_daily_lesson(&plan, false);
     for pref in [
         kotodama_core::models::ThemePreference::Light,
         kotodama_core::models::ThemePreference::Dark,
@@ -1557,7 +1543,13 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
         take_generation: app.practice_state.take_generation,
         result: Ok(shadowing_eval),
     });
-    assert_eq!(app.practice_state.selected_mora_index, Some(0));
+    assert_eq!(
+        app.practice_state
+            .active_step()
+            .and_then(LessonStep::speaking)
+            .and_then(|s| s.selected_mora_index),
+        Some(0)
+    );
     let _after = app.view();
 
     Ok(())
@@ -1627,7 +1619,7 @@ fn progress_reset_requires_verification_and_clears_progress_while_keeping_deck()
         let _ = db.sync_imported_deck(&config, std::slice::from_ref(&card), &report)?;
 
         let scheduler = FsrsScheduler::default_scheduler()?;
-        let breakdown = practice::combine_practice_score(
+        let breakdown = kotodama_core::scoring::practice::combine_practice_score(
             PracticeMode::PitchAccent,
             None,
             Some(12.0),
@@ -2177,8 +2169,11 @@ fn daily_lesson_goal_and_perception_flow_update_app_state_cleanly() -> anyhow::R
     assert!(app.daily_lesson.is_some());
 
     let _ = app.update(Message::StartDailyLesson);
-    assert_eq!(app.practice_state.phase, PracticePhase::ActiveCard);
-    assert!(app.practice_state.lesson_active);
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::Teaching(_))
+    ));
+    assert!(app.practice_state.is_active_lesson());
     assert_eq!(
         app.practice_state.current_lesson_block().map(|b| b.kind),
         Some(LessonBlockKind::TeachingIntro)
@@ -2226,4 +2221,440 @@ fn learn_view_switches_subtabs_selects_mora_and_renders_pitch_widget() {
     let utt = analyze_japanese_text("橋が").expect("g2p succeeds");
     let shape = PitchShapeData::from_canonical(&utt);
     assert_eq!(shape.morae.len(), 3);
+}
+
+#[test]
+fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
+    use kotodama_core::models::{ByorCorpusEntry, LearnerSkillProfile};
+
+    let today = NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date");
+    let cards = vec![
+        sample_practice_card(1, "桜", "さくら"),
+        sample_practice_card(2, "心", "こころ"),
+        sample_practice_card(3, "命", "いのち"),
+        sample_practice_card(4, "天気", "てんき"),
+        sample_practice_card(5, "卵", "たまご"),
+        sample_practice_card(6, "友達", "ともだち"),
+    ];
+    let corpus = vec![
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 1,
+            word: "桜".to_string(),
+            canonical_kana: "さくら".to_string(),
+            pitch_pattern: PitchPatternKind::Heiban,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 2,
+            word: "心".to_string(),
+            canonical_kana: "こころ".to_string(),
+            pitch_pattern: PitchPatternKind::Nakadaka,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 3,
+            word: "命".to_string(),
+            canonical_kana: "いのち".to_string(),
+            pitch_pattern: PitchPatternKind::Atamadaka,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 4,
+            word: "天気".to_string(),
+            canonical_kana: "てんき".to_string(),
+            pitch_pattern: PitchPatternKind::Atamadaka,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 5,
+            word: "卵".to_string(),
+            canonical_kana: "たまご".to_string(),
+            pitch_pattern: PitchPatternKind::Nakadaka,
+            mora_count: 3,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+        ByorCorpusEntry {
+            deck_name: "Core 2k".to_string(),
+            card_id: 6,
+            word: "友達".to_string(),
+            canonical_kana: "ともだち".to_string(),
+            pitch_pattern: PitchPatternKind::Heiban,
+            mora_count: 4,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+        },
+    ];
+    let profile = LearnerSkillProfile::new();
+    let plan = kotodama_core::learn::generate_daily_lesson(today, &profile, &corpus, &cards);
+
+    let mut app = KotodamaApp::default();
+    let _ = app.update(Message::CloseSetupModal);
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+    let _ = app.update(Message::DailyLessonLoaded(Ok((profile, Some(plan)))));
+    let _ = app.update(Message::StartDailyLesson);
+
+    // 1. Teaching step: mic, R hotkey, shadow flow, and MicMonitorTick cannot record.
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::Teaching(_))
+    ));
+    let _ = app.update(Message::PracticeToggleRecording);
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::ToggleRecord,
+    ));
+    let _ = app.update(Message::PracticeStartShadowFlow);
+    let _ = app.update(Message::MicMonitorTick);
+    assert!(app.practice_recording.is_none());
+    assert!(!app.practice_state.has_active_countdown());
+
+    // Advance through Teaching items until ListeningQuiz.
+    while matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::Teaching(_))
+    ) {
+        let _ = app.update(Message::AdvanceLessonItem);
+    }
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::ListeningQuiz(_))
+    ));
+
+    // 2. ListeningQuiz step: mic & R hotkey remain completely unreachable.
+    let _ = app.update(Message::PracticeToggleRecording);
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::ToggleRecord,
+    ));
+    let _ = app.update(Message::MicMonitorTick);
+    assert!(app.practice_recording.is_none());
+
+    // Finish remaining items -> LessonComplete.
+    while app.practice_state.is_active_lesson() {
+        if matches!(
+            app.practice_state.active_step(),
+            Some(LessonStep::ListeningQuiz(_))
+        ) {
+            let _ = app.update(Message::AnswerPerceptionOption(0));
+        }
+        let _ = app.update(Message::AdvanceLessonItem);
+    }
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::LessonComplete(_))
+    ));
+
+    // 3. LessonComplete step: mic & R hotkey remain unreachable.
+    let _ = app.update(Message::PracticeToggleRecording);
+    let _ = app.update(Message::PracticeKeyShortcut(
+        PracticeShortcutAction::ToggleRecord,
+    ));
+    let _ = app.update(Message::MicMonitorTick);
+    assert!(app.practice_recording.is_none());
+}
+
+#[test]
+fn finishing_daily_lesson_enters_lesson_complete_with_zero_fsrs_fallback() -> anyhow::Result<()> {
+    use kotodama_core::models::LearnerSkillProfile;
+
+    let dir = tempfile::tempdir()?;
+    let mut app = KotodamaApp::with_storage_paths(
+        dir.path().join("settings.json"),
+        dir.path().join("deck.json"),
+        dir.path().join("kotodama.db"),
+    );
+    let _ = app.update(Message::CloseSetupModal);
+
+    let card1 = sample_practice_card(1, "桜", "さくら");
+    let card2 = sample_practice_card(2, "心", "こころ");
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::ProductionNakadaka,
+        focus_label: "Nakadaka Speaking".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 8,
+        blocks: vec![
+            LessonBlock {
+                kind: LessonBlockKind::TeachingIntro,
+                title: "Lesson Guide".to_string(),
+                subtitle: "Listen first".to_string(),
+                grading_state: LessonGradingState::UngradedTeaching,
+                micro_lesson_id: Some("four-pitch-patterns".to_string()),
+                items: vec![LessonItem {
+                    card: card1.clone(),
+                    target_clip: PracticeTargetClip::Word,
+                    target_skill: SkillKey::ProductionNakadaka,
+                    perception: None,
+                    teaching: Some(TeachingPromptInfo {
+                        pattern: PitchPatternKind::Heiban,
+                        pattern_label: "Heiban · Rises on mora 2 and stays high".to_string(),
+                        listening_tip: "Steady high tone.".to_string(),
+                        mora_specs: vec![
+                            ("さ".to_string(), false, false),
+                            ("く".to_string(), true, false),
+                            ("ら".to_string(), true, false),
+                        ],
+                        canonical_kana: "さくら".to_string(),
+                    }),
+                }],
+            },
+            LessonBlock {
+                kind: LessonBlockKind::UngradedWarmup,
+                title: "Speaking Warmup".to_string(),
+                subtitle: "Warmup".to_string(),
+                grading_state: LessonGradingState::UngradedWarmup,
+                micro_lesson_id: None,
+                items: vec![LessonItem {
+                    card: card1,
+                    target_clip: PracticeTargetClip::Word,
+                    target_skill: SkillKey::ProductionNakadaka,
+                    perception: None,
+                    teaching: None,
+                }],
+            },
+            LessonBlock {
+                kind: LessonBlockKind::BlockedProduction,
+                title: "Word Pronunciation".to_string(),
+                subtitle: "Speak words".to_string(),
+                grading_state: LessonGradingState::Graded,
+                micro_lesson_id: None,
+                items: vec![LessonItem {
+                    card: card2,
+                    target_clip: PracticeTargetClip::Word,
+                    target_skill: SkillKey::ProductionNakadaka,
+                    perception: None,
+                    teaching: None,
+                }],
+            },
+        ],
+    };
+
+    let _ = app.update(Message::DailyLessonLoaded(Ok((
+        LearnerSkillProfile::new(),
+        Some(plan),
+    ))));
+    let _ = app.update(Message::StartDailyLesson);
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::Teaching(_))
+    ));
+    let _ = app.update(Message::AdvanceLessonItem);
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::SpeakingWarmup(_))
+    ));
+    let _ = app.update(Message::AdvanceLessonItem);
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::SpeakingDrill(_))
+    ));
+    let _ = app.update(Message::AdvanceLessonItem);
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::LessonComplete(_))
+    ));
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+    Ok(())
+}
+
+#[test]
+fn speaking_step_renders_pitch_contour_mora_clarity_ab_and_controls_across_themes()
+-> anyhow::Result<()> {
+    use kotodama_core::models::{
+        MoraEvaluation, MoraJudgement, PitchAnalysis, PracticeEvaluationResult, RecordedTake,
+    };
+
+    let mut app = KotodamaApp::default();
+    let _ = app.update(Message::CloseSetupModal);
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+
+    let card = sample_practice_card(7, "橋", "はし");
+    let plan = DailyLessonPlan {
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).expect("valid date"),
+        focus_skill: SkillKey::ProductionOdaka,
+        focus_label: "Odaka Speaking".to_string(),
+        perception_unlocked: true,
+        sentence_length_ceiling: 8,
+        blocks: vec![LessonBlock {
+            kind: LessonBlockKind::BlockedProduction,
+            title: "Word Pronunciation".to_string(),
+            subtitle: "Speak words".to_string(),
+            grading_state: LessonGradingState::Graded,
+            micro_lesson_id: None,
+            items: vec![LessonItem {
+                card,
+                target_clip: PracticeTargetClip::Word,
+                target_skill: SkillKey::ProductionOdaka,
+                perception: None,
+                teaching: None,
+            }],
+        }],
+    };
+    app.practice_state.begin_daily_lesson(&plan, false);
+
+    let ref_audio = make_tone(180.0);
+    let user_audio = make_tone(205.0);
+    let pitch = PitchAnalysis::new(
+        vec![Some(-1.0), Some(1.0)],
+        vec![Some(-0.8), Some(0.9)],
+        0.35,
+        14.0,
+        180.0,
+        205.0,
+        Utc::now(),
+    )?;
+    let breakdown = kotodama_core::scoring::practice::combine_practice_score(
+        PracticeMode::CombinedShadowing,
+        Some(90.0),
+        Some(14.0),
+        &app.settings.score_thresholds,
+    )?;
+
+    if let Some(speaking) = app
+        .practice_state
+        .active_step_mut()
+        .and_then(LessonStep::speaking_mut)
+    {
+        speaking.reference_audio = Some(ref_audio);
+        speaking.ab_playback_active = true;
+        speaking.last_take = Some(RecordedTake {
+            raw_audio: user_audio.clone(),
+            trimmed_audio: user_audio,
+            peak_level: 0.4,
+            speech_detected: true,
+            stop_reason: kotodama_core::models::CaptureStopReason::Manual,
+        });
+        speaking.last_evaluation = Some(PracticeEvaluationResult {
+            card_id: 7,
+            mode: PracticeMode::CombinedShadowing,
+            mora_evaluation: Some(MoraEvaluation {
+                attempts: vec![
+                    MoraJudgement {
+                        expected_kana: "は".to_string(),
+                        heard_kana: Some("は".to_string()),
+                        confidence: 0.92,
+                    },
+                    MoraJudgement {
+                        expected_kana: "し".to_string(),
+                        heard_kana: Some("し".to_string()),
+                        confidence: 0.88,
+                    },
+                ],
+                mora_accuracy_percent: 90.0,
+                scorer_name: "test".to_string(),
+                accepted_allophone_notes: Vec::new(),
+                recognized_phonemes: vec!["h".to_string(), "a".to_string(), "sh".to_string(), "i".to_string()],
+                mora_spans: Vec::new(),
+            }),
+            pitch_analysis: Some(pitch),
+            breakdown,
+            duration_ms: 800,
+            evaluated_at: Utc::now(),
+            coaching_cues: vec!["Tail-high pattern (Odaka): step up on beat 2, stay high through beat 2, and drop onto the next particle.".to_string()],
+        });
+    }
+
+    for pref in [ThemePreference::Light, ThemePreference::Dark] {
+        app.settings.theme_preference = pref;
+        let _rendered = app.view();
+    }
+    Ok(())
+}
+
+#[test]
+fn focused_practice_runs_through_lesson_step_state_machine_to_complete() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = KotodamaApp::with_storage_paths(
+        dir.path().join("settings.json"),
+        dir.path().join("deck.json"),
+        dir.path().join("kotodama.db"),
+    );
+    let _ = app.update(Message::CloseSetupModal);
+    app.deck_workspace.active_deck = Some(DeckConfig {
+        deck_name: "Core 2k".to_string(),
+        source: DeckSource::LocalCollection {
+            collection_path: dir.path().join("collection.anki2"),
+            media_dir: dir.path().to_path_buf(),
+        },
+        field_mapping: FieldMapping {
+            word_field: "Word".to_string(),
+            kana_field: "Kana".to_string(),
+            sentence_field: None,
+            sentence_kana_field: None,
+            word_audio_field: "Audio".to_string(),
+            sentence_audio_field: None,
+        },
+        last_synced_at: None,
+        flagged_audio_count: 0,
+    });
+    app.loaded_cards = vec![
+        sample_practice_card(1, "桜", "さくら"),
+        sample_practice_card(2, "心", "こころ"),
+        sample_practice_card(3, "命", "いのち"),
+        sample_practice_card(4, "天気", "てんき"),
+        sample_practice_card(5, "卵", "たまご"),
+        sample_practice_card(6, "友達", "ともだち"),
+    ];
+
+    let _ = app.update(Message::StartFocusedPractice(FocusedPracticeKind::PitchListening));
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::Teaching(_))
+    ));
+    while app.practice_state.is_active_lesson() {
+        if matches!(
+            app.practice_state.active_step(),
+            Some(LessonStep::ListeningQuiz(_))
+        ) {
+            let _ = app.update(Message::PracticeKeyShortcut(
+                PracticeShortcutAction::SelectChoice(0),
+            ));
+        }
+        let _ = app.update(Message::AdvanceLessonItem);
+    }
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::LessonComplete(_))
+    ));
+    Ok(())
 }

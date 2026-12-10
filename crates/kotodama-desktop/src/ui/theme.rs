@@ -5,7 +5,7 @@ use iced::theme::Palette;
 use iced::widget::{button, container, pick_list, progress_bar, slider, text_input};
 use iced::{Border, Color, Shadow, Theme, Vector, color};
 
-use kotodama_core::models::{ErrorSeverity, FsrsRating, MoraChipTone, ResolvedTheme};
+use kotodama_core::models::{ErrorSeverity, MoraChipTone, ResolvedTheme};
 
 /// Semantic color tokens shared across Kotodama's Light and Dark appearances.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -584,44 +584,6 @@ pub fn recording_button_style(theme: &Theme, status: button::Status) -> button::
     solid_danger_button_style(theme, status, false)
 }
 
-/// Returns an adaptive button style closure for FSRS rating buttons, highlighting the recommended rating.
-pub fn rating_button_style(
-    rating: FsrsRating,
-    is_recommended: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        let colors = tokens_for_theme(theme);
-        let (soft_bg, accent) = match rating {
-            FsrsRating::Again => (colors.danger_soft, colors.danger),
-            FsrsRating::Hard => (colors.amber_soft, colors.amber),
-            FsrsRating::Good => (colors.sage_soft, colors.sage),
-            FsrsRating::Easy => (colors.coral_soft, colors.coral),
-        };
-        let background = match (is_recommended, status) {
-            (_, button::Status::Disabled) => colors.card_muted,
-            (true, _) | (false, button::Status::Hovered | button::Status::Pressed) => soft_bg,
-            (false, button::Status::Active) => colors.card_surface,
-        };
-        let text_color = if matches!(status, button::Status::Disabled) {
-            colors.text_muted
-        } else if is_recommended {
-            accent
-        } else {
-            colors.text_primary
-        };
-        button::Style {
-            background: Some(background.into()),
-            text_color,
-            border: Border {
-                color: if is_recommended { accent } else { colors.border },
-                width: if is_recommended { 2.0 } else { 1.0 },
-                radius: 12.0.into(),
-            },
-            ..button::Style::default()
-        }
-    }
-}
-
 /// Returns an adaptive chip button style closure for target and evaluated mora tokens.
 pub fn mora_chip_style(
     tone: MoraChipTone,
@@ -793,15 +755,6 @@ mod tests {
             let rec_btn = recording_button_style(&theme, button::Status::Active);
             assert_eq!(rec_btn.background, Some(colors.danger.into()));
             assert_eq!(rec_btn.text_color, colors.primary_button_text);
-
-            let good_rec = rating_button_style(FsrsRating::Good, true)(&theme, button::Status::Active);
-            assert_eq!(good_rec.border.color, colors.sage);
-            assert_eq!(good_rec.border.width, 2.0);
-            assert_eq!(good_rec.background, Some(colors.sage_soft.into()));
-
-            let hard_rest = rating_button_style(FsrsRating::Hard, false)(&theme, button::Status::Active);
-            assert_eq!(hard_rest.border.color, colors.border);
-            assert_eq!(hard_rest.background, Some(colors.card_surface.into()));
 
             let clear_chip = mora_chip_style(MoraChipTone::Clear, false)(&theme, button::Status::Active);
             assert_eq!(clear_chip.border.color, colors.sage);

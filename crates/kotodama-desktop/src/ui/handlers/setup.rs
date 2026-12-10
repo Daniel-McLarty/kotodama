@@ -310,7 +310,7 @@ impl KotodamaApp {
                         self.report_error_message(
                             "Deck Sync Failed",
                             err_msg,
-                            Some("Your previously persisted cards and FSRS progress remain intact. Verify Anki is accessible and retry.".to_string()),
+                            Some("Your previously saved cards and learning progress remain intact. Verify Anki is accessible and retry.".to_string()),
                         );
                     }
                 }

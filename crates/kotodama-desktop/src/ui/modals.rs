@@ -120,7 +120,7 @@ impl KotodamaApp {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-                text("Local-first Japanese pronunciation & pitch-accent trainer powered by BYOR Anki audio and adaptive lessons.")
+                text("Local-first Japanese pronunciation & pitch-accent trainer using recordings from your Anki decks.")
                     .size(13)
                     .color(colors.text_muted),
             ]
@@ -284,10 +284,10 @@ impl KotodamaApp {
         let warning_box = container(
             column![
                 text("This permanently clears:").size(14).color(colors.danger),
-                text("• Your Learner Skill Profile, perception mastery, and sentence ceiling")
+                text("• Your learning progress, listening mastery, and max sentence length")
                     .size(13)
                     .color(colors.text_primary),
-                text("• Every recorded review log and per-card pitch error history")
+                text("• Every recorded practice take and history entry")
                     .size(13)
                     .color(colors.text_primary),
                 text("• All per-kana accuracy scores and confusion-pair counts")

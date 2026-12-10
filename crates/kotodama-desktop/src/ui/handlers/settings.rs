@@ -15,7 +15,7 @@ use kotodama_core::scoring::mora::PhonemeCtcMoraScorer;
 use kotodama_core::storage::{self, FactoryResetPaths, db::KotodamaDb};
 use crate::ui::handlers::open_external_url;
 use crate::ui::messages::Message;
-use crate::ui::practice::PracticePhase;
+use crate::ui::practice::LessonStep;
 use crate::ui::state::{
     GITHUB_RELEASES_URL, KotodamaApp, RESET_CONFIRMATION_PHRASE, run_blocking,
 };
@@ -42,15 +42,6 @@ impl KotodamaApp {
                     return ControlFlow::Break(self.launch_daily_lesson_refresh());
                 }
             }
-            Message::SelectPracticeMode(mode) => {
-                self.active_mode = mode;
-                if self.practice_state.phase == PracticePhase::ActiveCard {
-                    self.stop_practice_audio_and_countdown();
-                    self.practice_state
-                        .prepare_current_card(self.active_mode, self.settings.blind_mode);
-                    return ControlFlow::Break(self.launch_active_card_background_tasks());
-                }
-            }
             Message::SystemThemeChanged(mode) => {
                 self.system_is_dark = match mode {
                     iced::theme::Mode::Dark => Some(true),
@@ -72,8 +63,13 @@ impl KotodamaApp {
             }
             Message::ToggleBlindMode(enabled) => {
                 self.settings.blind_mode = enabled;
-                if !enabled {
-                    self.practice_state.text_revealed = true;
+                if !enabled
+                    && let Some(speaking) = self
+                        .practice_state
+                        .active_step_mut()
+                        .and_then(LessonStep::speaking_mut)
+                {
+                    speaking.text_revealed = true;
                 }
                 self.persist_settings();
             }
@@ -295,13 +291,11 @@ impl KotodamaApp {
                 match result {
                     Ok(fresh_streak) => {
                         self.streak = fresh_streak.clone();
-                        self.total_review_count = 0;
                         self.dashboard_state.snapshot = DashboardSnapshot {
                             streak: fresh_streak,
                             ..DashboardSnapshot::default()
                         };
                         self.dashboard_state.selected_kana = None;
-                        self.dashboard_state.selected_pitch_card_id = None;
                         self.dashboard_state.has_loaded = true;
                         self.practice_state.reset_to_lobby();
                         for card in &mut self.loaded_cards {

@@ -136,14 +136,6 @@ impl KotodamaApp {
                         {
                             self.dashboard_state.selected_kana = None;
                         }
-                        if let Some(selected_card_id) = self.dashboard_state.selected_pitch_card_id
-                            && !snapshot
-                                .card_pitch_summaries
-                                .iter()
-                                .any(|summary| summary.card_id == selected_card_id)
-                        {
-                            self.dashboard_state.selected_pitch_card_id = None;
-                        }
 
                         self.dashboard_state.snapshot = snapshot;
                         self.dashboard_state.has_loaded = true;
@@ -168,12 +160,6 @@ impl KotodamaApp {
             }
             Message::DashboardSelectKana(kana) => {
                 self.dashboard_state.selected_kana = kana;
-            }
-            Message::DashboardPitchCardFilterChanged(query) => {
-                self.dashboard_state.pitch_card_filter = query;
-            }
-            Message::DashboardSelectPitchCard(card_id) => {
-                self.dashboard_state.selected_pitch_card_id = card_id;
             }
             other => return ControlFlow::Continue(other),
         }

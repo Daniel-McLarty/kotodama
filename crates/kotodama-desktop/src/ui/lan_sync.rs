@@ -49,7 +49,7 @@ impl KotodamaApp {
 
         let mut body = column![
             header,
-            text("Sync your BYOR decks, reference audio, and skill mastery history directly with companion devices on the same WiFi network — no cloud servers.")
+            text("Sync your decks, recordings from your deck, and learning progress directly with companion devices on the same WiFi network — no cloud servers.")
                 .size(14)
                 .color(colors.text_muted),
             toggler(self.settings.lan_sync_enabled)

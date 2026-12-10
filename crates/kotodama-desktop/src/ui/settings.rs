@@ -162,7 +162,7 @@ impl KotodamaApp {
                 text("Practice Ergonomics").size(18).color(colors.text_primary),
                 toggler(self.settings.auto_stop_vad)
                     .label(format!(
-                        "Auto-stop recording after {}ms trailing silence (VAD)",
+                        "Auto-stop recording after {}ms of silence",
                         self.settings.vad_silence_ms
                     ))
                     .on_toggle(Message::ToggleAutoStopVad),
@@ -194,19 +194,19 @@ impl KotodamaApp {
 
         let gate_status = if self.skill_profile.is_production_unlocked() {
             if self.skill_profile.placement_tested_out {
-                "Production Unlocked (Placement Test-Out Passed)"
+                "Speaking Unlocked (Placement Check Passed)"
             } else {
-                "Production Unlocked (>= 85% Ear Perception)"
+                "Speaking Unlocked (>= 85% Pitch Listening)"
             }
         } else {
-            "Ear-First Perception Gate Active (< 85%)"
+            "Listening Stage (< 85%)"
         };
         let mut skill_profile_body = column![
             row![
-                text("Learner Skill Profile & Curriculum").size(18).color(colors.text_primary),
+                text("Learning Path & Sentence Length").size(18).color(colors.text_primary),
                 space().width(Length::Fill),
                 container(
-                    text(format!("Ceiling: <= {} morae", self.skill_profile.sentence_length_ceiling))
+                    text(format!("Max Sentence Length: {} morae", self.skill_profile.sentence_length_ceiling))
                         .size(12)
                         .color(colors.sage),
                 )
@@ -215,7 +215,7 @@ impl KotodamaApp {
             ]
             .align_y(Alignment::Center),
             text(format!(
-                "Adaptive Daily Lessons select fresh BYOR exemplars from your connected deck based on your rolling skill mastery. Status: {gate_status}."
+                "Daily lessons choose fresh recordings from your connected deck based on your rolling skill progress. Status: {gate_status}."
             ))
             .size(14)
             .color(colors.text_muted),
@@ -223,7 +223,7 @@ impl KotodamaApp {
         .spacing(12);
         if self.skill_profile.placement_tested_out {
             skill_profile_body = skill_profile_body.push(
-                button(text("Reset Placement Test-Out").size(13))
+                button(text("Reset Placement Check").size(13))
                     .padding([8, 14])
                     .style(theme::secondary_button_style)
                     .on_press(Message::ResetPlacementTestOut),
@@ -342,7 +342,7 @@ impl KotodamaApp {
         let mut body = column![
             header,
             text(format!(
-                "{} · {} · ~{} MB · Runs 100% locally for Mora Purity and Combined Shadowing.",
+                "{} · {} · ~{} MB · Runs 100% locally for mora clarity grading.",
                 spec.display_name, spec.license, spec.expected_size_mb
             ))
             .size(14)
@@ -415,7 +415,7 @@ impl KotodamaApp {
                 is_offline,
             } => {
                 let guidance = if *is_offline {
-                    "Offline: Mora Purity and Combined Shadowing require the cached ~63 MB phoneme model, while Pitch Accent works offline."
+                    "Offline: Mora clarity grading requires the cached ~63 MB speech model, while Pitch Listening and pitch curves work offline."
                 } else {
                     "Download or ONNX loading failed. Retry below to fetch a fresh copy."
                 };
@@ -451,7 +451,7 @@ impl KotodamaApp {
     fn render_reset_progress_card(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
         let mut body = column![
             text("Reset Progress").size(18).color(colors.text_primary),
-            text("Clear all pronunciation analytics, FSRS schedules, review history, and daily streaks while keeping your connected Anki deck, field mappings, and settings intact.")
+            text("Clear your learning progress, practice history, and daily streaks while keeping your connected Anki deck, field mappings, and settings intact.")
                 .size(14)
                 .color(colors.text_muted),
         ]
@@ -560,7 +560,7 @@ impl KotodamaApp {
             body = body
                 .push(header)
                 .push(
-                    text("Pull newly graduated (queue = 2) cards and updated audio from Anki without losing your FSRS intervals, review history, or excluded cards.")
+                    text("Pull newly learned (queue = 2) cards and updated audio from Anki without losing your learning progress, history, or skipped cards.")
                         .size(14)
                         .color(colors.text_muted),
                 )
@@ -713,7 +713,7 @@ impl KotodamaApp {
             )
         } else {
             (
-                "Below VAD",
+                "Quiet",
                 colors.amber,
                 colors.amber_soft,
                 colors.amber,
@@ -737,7 +737,9 @@ impl KotodamaApp {
         } else if self.input_devices.is_empty() {
             "No microphone detected yet — click Refresh Mics or connect an input device.".to_string()
         } else {
-            format!("{} microphone(s) available.", self.input_devices.len())
+            let count = self.input_devices.len();
+            let noun = if count == 1 { "microphone" } else { "microphones" };
+            format!("{count} {noun} available.")
         };
 
         let monitor_button_label = if is_monitoring {
@@ -781,7 +783,7 @@ impl KotodamaApp {
 
         let mut body = column![
             row![
-                text("Microphone & VAD Calibration")
+                text("Microphone Calibration")
                     .size(18)
                     .color(colors.text_primary),
                 space().width(Length::Fill),
@@ -790,7 +792,7 @@ impl KotodamaApp {
                     .style(theme::badge_style(status_bg, status_border)),
             ]
             .align_y(Alignment::Center),
-            text("Verify your microphone gain stays green during normal speech without clipping, and tune the coral VAD speech threshold line.")
+            text("Check that your mic bar turns green during normal speech without clipping, and adjust the coral detection line.")
                 .size(14)
                 .color(colors.text_muted),
             row![
@@ -858,9 +860,9 @@ impl KotodamaApp {
             body = body.push(
                 container(
                     text(format!(
-                        "Last test take: {} ms raw · {} ms VAD-trimmed · peak {:.2} · {}",
-                        take.raw_audio.duration_ms(),
-                        take.trimmed_audio.duration_ms(),
+                        "Last test take: {:.1}s recorded · {:.1}s speech · peak {:.2} · {}",
+                        take.raw_audio.duration_ms() as f32 / 1000.0,
+                        take.trimmed_audio.duration_ms() as f32 / 1000.0,
                         take.peak_level,
                         take.stop_reason.label()
                     ))
@@ -916,7 +918,7 @@ impl KotodamaApp {
             .push(
                 column![
                     row![
-                        text("VAD Noise-Floor Threshold")
+                        text("Speech Detection Sensitivity")
                             .size(14)
                             .color(colors.text_muted),
                         space().width(Length::Fill),
