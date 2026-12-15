@@ -122,6 +122,12 @@ pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
         bail!("No Japanese phonemes extracted from '{trimmed}'");
     }
 
+    let single_phrase_tail_is_odaka = current_phrase_idx == 0
+        && groups
+            .first()
+            .is_some_and(|g| g.accent_type >= 1 && g.accent_type == g.mora_count)
+        && probe_odaka_with_particle(jpp, trimmed, groups[0].mora_count);
+
     let mut morae: Vec<CanonicalMora> = Vec::with_capacity(groups.len());
     let mut downstep_mora_indices = Vec::new();
     let mut canonical_kana = String::new();
@@ -129,8 +135,10 @@ pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
     for (idx, group) in groups.iter().enumerate() {
         let kana = phonemes_group_to_kana(&group.phonemes);
         let pitch_level = tokyo_pitch_level(group.accent_type, group.mora_pos_in_phrase);
-        let is_accent_nucleus =
-            group.accent_type >= 1 && group.mora_pos_in_phrase == group.accent_type;
+        let is_accent_nucleus = group.accent_type >= 1
+            && group.mora_pos_in_phrase == group.accent_type
+            && (group.accent_type < group.mora_count
+                || (current_phrase_idx == 0 && single_phrase_tail_is_odaka));
         if group.accent_type >= 1
             && group.mora_pos_in_phrase == group.accent_type.saturating_add(1)
             && group.mora_pos_in_phrase <= group.mora_count
@@ -169,6 +177,35 @@ pub fn analyze_japanese_text(text: &str) -> Result<CanonicalUtterance> {
         accent_phrase_count: current_phrase_idx.saturating_add(1),
         downstep_mora_indices,
     })
+}
+
+fn probe_odaka_with_particle(
+    jpp: &JPreprocess<DefaultTokenizer>,
+    trimmed: &str,
+    base_mora_count: u8,
+) -> bool {
+    let base = trimmed.trim_end_matches(['。', '、', '！', '？', '.', '!', '?']);
+    if base.is_empty() || base_mora_count == 0 {
+        return false;
+    }
+    let probed = format!("{base}が");
+    let Ok(labels) = jpp.extract_fullcontext(&probed) else {
+        return false;
+    };
+    for label in &labels {
+        let Some(phoneme) = label.phoneme.c.as_deref() else {
+            continue;
+        };
+        if phoneme == "sil" || phoneme == "pau" {
+            continue;
+        }
+        if let Some(ap) = label.accent_phrase_curr.as_ref() {
+            return ap.mora_count == base_mora_count.saturating_add(1)
+                && ap.accent_position == base_mora_count;
+        }
+        return false;
+    }
+    false
 }
 
 fn tokyo_pitch_level(accent_type: u8, mora_pos_in_phrase: u8) -> PitchLevel {
@@ -374,6 +411,40 @@ mod tests {
         assert!(!fullwidth.canonical_kana.contains("えい"));
         assert!(!fullwidth.canonical_kana.contains("びい"));
         assert_eq!(fullwidth.canonical_kana, "なにですかほんです");
+        Ok(())
+    }
+
+    #[test]
+    fn g2p_distinguishes_heiban_from_odaka_accent_nucleus() -> Result<()> {
+        for word in ["車", "桜", "魚", "飴"] {
+            let utt = analyze_japanese_text(word)?;
+            assert!(
+                utt.morae.iter().all(|m| !m.is_accent_nucleus),
+                "Heiban word '{word}' must not mark a tail accent nucleus: {:?}",
+                utt.morae
+            );
+        }
+
+        for word in ["男", "女", "橋"] {
+            let utt = analyze_japanese_text(word)?;
+            assert_eq!(
+                utt.morae.iter().position(|m| m.is_accent_nucleus),
+                Some(utt.morae.len() - 1),
+                "Odaka word '{word}' must mark its final mora as the accent nucleus: {:?}",
+                utt.morae
+            );
+        }
+
+        let inochi = analyze_japanese_text("命")?;
+        assert_eq!(
+            inochi.morae.iter().position(|m| m.is_accent_nucleus),
+            Some(0)
+        );
+        let kokoro = analyze_japanese_text("心")?;
+        assert_eq!(
+            kokoro.morae.iter().position(|m| m.is_accent_nucleus),
+            Some(1)
+        );
         Ok(())
     }
 }
