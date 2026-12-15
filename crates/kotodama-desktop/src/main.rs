@@ -1057,6 +1057,7 @@ mod integration_tests {
             exclusions: db_b.export_lww_exclusions()?,
             field_mappings: Vec::new(),
             settings: Vec::new(),
+            skill_profile: None,
         })?;
         assert_eq!(repeat_push.review_merge.inserted_reviews, 0);
         assert_eq!(repeat_push.review_merge.replayed_cards, 0);

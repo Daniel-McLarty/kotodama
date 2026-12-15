@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::anki::{AudioQualityIssue, FieldMapping};
+use super::curriculum::LearnerSkillProfile;
 use super::storage::{
     DailyStreak, LwwExclusionRecord, LwwFieldMappingRecord, LwwMergeOutcome, LwwSettingRecord,
     ReviewMergeReport, SyncReviewEvent,
@@ -228,6 +229,9 @@ pub struct SyncManifest {
     pub review_events: Vec<SyncReviewEvent>,
     /// Host daily streak summary at manifest generation time.
     pub streak: DailyStreak,
+    /// Optional learner skill profile snapshot synced across devices.
+    #[serde(default)]
+    pub skill_profile: Option<LearnerSkillProfile>,
 }
 
 /// Request payload sent by a companion device to `POST /sync/reviews`.
@@ -247,6 +251,9 @@ pub struct ReviewSyncRequest {
     /// LWW settings records or tombstones modified on the companion device.
     #[serde(default)]
     pub settings: Vec<LwwSettingRecord>,
+    /// Optional companion learner skill profile merged via LWW per skill.
+    #[serde(default)]
+    pub skill_profile: Option<LearnerSkillProfile>,
 }
 
 /// Response returned by `POST /sync/reviews` containing merge counts and authoritative merged logs.
@@ -268,6 +275,9 @@ pub struct ReviewSyncResponse {
     pub server_review_events: Vec<SyncReviewEvent>,
     /// Recomputed daily streak summary on the desktop host.
     pub streak: DailyStreak,
+    /// Merged learner skill profile returned by the desktop host.
+    #[serde(default)]
+    pub skill_profile: Option<LearnerSkillProfile>,
 }
 
 /// Summary returned after applying a [`SyncManifest`] to a local SQLite database.
@@ -366,6 +376,7 @@ mod tests {
             exclusions: Vec::new(),
             field_mappings: Vec::new(),
             settings: Vec::new(),
+            skill_profile: None,
         };
         let req_json = serde_json::to_string(&req)?;
         let decoded_req: ReviewSyncRequest = serde_json::from_str(&req_json)?;

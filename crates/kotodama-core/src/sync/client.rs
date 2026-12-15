@@ -199,9 +199,13 @@ impl LanSyncClient {
             exclusions: db.export_lww_exclusions()?,
             field_mappings: db.export_lww_field_mappings()?,
             settings: db.export_lww_settings()?,
+            skill_profile: Some(db.load_skill_profile()?),
         };
         let review_sync = self.push_reviews(&review_request)?;
         db.merge_review_events(&review_sync.server_review_events, scheduler)?;
+        if let Some(incoming_profile) = review_sync.skill_profile.as_ref() {
+            let _ = db.merge_skill_profile(incoming_profile)?;
+        }
         let _ = db.recompute_daily_streak_from_review_logs(chrono::Local::now().date_naive())?;
 
         Ok(FullSyncSummary {

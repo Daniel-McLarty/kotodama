@@ -13,7 +13,9 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::models::{DecodedAudio, MoraTimeSpan};
+use crate::audio::dsp::time_stretch_preserve_pitch;
+use crate::models::{DecodedAudio, MoraTimeSpan, PlaybackSpeed};
+use crate::sync::auth::is_valid_sha256_hex;
 
 /// Pre-speech padding (`ms`) retained before a sliced word + particle phrase.
 pub const WORD_PARTICLE_PRE_PAD_MS: f32 = 150.0;
@@ -84,6 +86,14 @@ pub fn slice_decoded_audio_ms(audio: &DecodedAudio, start_ms: f32, end_ms: f32) 
 
 /// Decodes an audio file (`.mp3`, `.ogg`, `.wav`, `.flac`, `.m4a`, etc.) into interleaved `f32` PCM.
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
+    decode_audio_file_with_hint(path, None)
+}
+
+/// Decodes an audio file using an optional `filename_hint` for container extension probing.
+pub fn decode_audio_file_with_hint(
+    path: &Path,
+    filename_hint: Option<&str>,
+) -> Result<DecodedAudio> {
     if !path.is_file() {
         bail!("Audio file does not exist at {}", path.display());
     }
@@ -94,7 +104,11 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
 
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|value| value.to_str()) {
+    let ext = filename_hint
+        .and_then(|name| Path::new(name).extension())
+        .or_else(|| path.extension())
+        .and_then(|value| value.to_str());
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
 
@@ -241,6 +255,55 @@ fn decode_opus_packets(
     })
 }
 
+/// Decodes a synced audio clip from `cache_dir`, preferring content-addressed `sha256` files
+/// while probing with `filename_hint`'s extension, and falling back to `filename_hint`.
+pub fn decode_cached_audio(
+    cache_dir: &Path,
+    sha256: Option<&str>,
+    filename_hint: &str,
+) -> Result<DecodedAudio> {
+    if let Some(sha) = sha256.map(str::trim).filter(|s| is_valid_sha256_hex(s)) {
+        let sha_path = cache_dir.join(sha);
+        if sha_path.is_file() {
+            return decode_audio_file_with_hint(&sha_path, Some(filename_hint));
+        }
+    }
+    let fallback_path = cache_dir.join(filename_hint.trim());
+    decode_audio_file_with_hint(&fallback_path, Some(filename_hint))
+}
+
+/// Converts `audio` to mono `f32` PCM and optionally applies pitch-preserving `0.75x` WSOLA playback.
+pub fn prepare_playback_pcm(audio: &DecodedAudio, slow_075x: bool) -> Result<(Vec<f32>, u32)> {
+    let mono_samples = audio.to_mono().into_owned();
+    let mono = DecodedAudio {
+        samples: mono_samples,
+        sample_rate: audio.sample_rate,
+        channels: 1,
+    };
+    let output = if slow_075x {
+        time_stretch_preserve_pitch(&mono, PlaybackSpeed::Slow)?
+    } else {
+        mono
+    };
+    Ok((output.samples, output.sample_rate))
+}
+
+/// Assembles a single mono `16 kHz` PCM buffer containing `native`, a `gap_ms` silence pause,
+/// and `user_take` for automatic A/B comparison playback.
+pub fn build_ab_playback_pcm(
+    native_mono_16khz: &[f32],
+    user_mono_16khz: &[f32],
+    gap_ms: u32,
+) -> Vec<f32> {
+    let gap_samples = (usize::try_from(gap_ms).unwrap_or(300) * 16_000) / 1000;
+    let mut combined =
+        Vec::with_capacity(native_mono_16khz.len() + gap_samples + user_mono_16khz.len());
+    combined.extend_from_slice(native_mono_16khz);
+    combined.resize(combined.len() + gap_samples, 0.0);
+    combined.extend_from_slice(user_mono_16khz);
+    combined
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
@@ -372,5 +435,26 @@ mod tests {
         // Invalid range falls back gracefully to original buffer.
         let fallback = slice_decoded_audio_ms(&audio, 500.0, 400.0);
         assert_eq!(fallback.samples.len(), audio.samples.len());
+    }
+
+    #[test]
+    fn decode_cached_audio_probes_extensionless_sha256_and_builds_ab_pcm() -> Result<()> {
+        let dir = TempDir::new()?;
+        let sha = "a".repeat(64);
+        let sha_path = dir.path().join(&sha);
+        write_test_wav(&sha_path, 16_000, 300, 0.4)?;
+
+        let decoded = decode_cached_audio(dir.path(), Some(&sha), "sample_word.wav")?;
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.duration_ms(), 300);
+
+        let (slow_pcm, slow_rate) = prepare_playback_pcm(&decoded, true)?;
+        assert_eq!(slow_rate, 16_000);
+        assert!(slow_pcm.len() > decoded.samples.len());
+
+        let ab = build_ab_playback_pcm(&vec![0.2; 1600], &vec![-0.2; 800], 300);
+        assert_eq!(ab.len(), 1600 + 4800 + 800);
+        assert!(ab[1600..6400].iter().all(|&s| s == 0.0));
+        Ok(())
     }
 }

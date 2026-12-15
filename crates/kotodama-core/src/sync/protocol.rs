@@ -29,6 +29,7 @@ pub fn build_sync_manifest(
     let settings = db.export_lww_settings()?;
     let review_events = db.export_review_events()?;
     let streak = db.load_daily_streak_for_date(Local::now().date_naive())?;
+    let skill_profile = Some(db.load_skill_profile()?);
 
     let mut unique_audio: BTreeMap<String, AudioManifestEntry> = BTreeMap::new();
     for card in cards.iter().filter(|c| !c.deleted) {
@@ -67,6 +68,7 @@ pub fn build_sync_manifest(
         settings,
         review_events,
         streak,
+        skill_profile,
     })
 }
 
@@ -143,6 +145,10 @@ pub fn process_review_sync(
     let exclusions_merge = db.merge_excluded_cards_lww(&request.exclusions)?;
     let field_mappings_merge = db.merge_field_mappings_lww(&request.field_mappings)?;
     let settings_merge = db.merge_app_settings_lww(&request.settings)?;
+    if let Some(incoming_profile) = request.skill_profile.as_ref() {
+        let _ = db.merge_skill_profile(incoming_profile)?;
+    }
+    let skill_profile = Some(db.load_skill_profile()?);
     let streak = db.recompute_daily_streak_from_review_logs(Local::now().date_naive())?;
     let server_review_events = db.export_review_events()?;
 
@@ -155,6 +161,7 @@ pub fn process_review_sync(
         settings_merge,
         server_review_events,
         streak,
+        skill_profile,
     })
 }
 

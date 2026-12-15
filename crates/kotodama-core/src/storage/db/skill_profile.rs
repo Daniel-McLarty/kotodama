@@ -138,6 +138,50 @@ impl KotodamaDb {
         save_daily_streak_conn(&self.conn, &streak)?;
         Ok(streak)
     }
+
+    /// Merges an incoming [`LearnerSkillProfile`] into SQLite using per-skill LWW timestamps.
+    pub fn merge_skill_profile(
+        &mut self,
+        incoming: &LearnerSkillProfile,
+    ) -> Result<LearnerSkillProfile> {
+        let mut local = self.load_skill_profile()?;
+        let mut changed = false;
+
+        for (key, inc_entry) in &incoming.skills {
+            let should_take = match local.skills.get(key) {
+                None => true,
+                Some(loc_entry) => {
+                    inc_entry.updated_at_ms > loc_entry.updated_at_ms
+                        || (inc_entry.updated_at_ms == loc_entry.updated_at_ms
+                            && inc_entry.attempts > loc_entry.attempts)
+                }
+            };
+            if should_take {
+                local.skills.insert(key.clone(), inc_entry.clone());
+                changed = true;
+            }
+        }
+
+        if incoming.placement_tested_out && !local.placement_tested_out {
+            local.placement_tested_out = true;
+            changed = true;
+        }
+
+        if incoming.updated_at_ms > local.updated_at_ms {
+            local.sentence_length_ceiling = incoming.sentence_length_ceiling.clamp(
+                LearnerSkillProfile::MIN_SENTENCE_CEILING,
+                LearnerSkillProfile::MAX_SENTENCE_CEILING,
+            );
+            local.recent_sentence_scores = incoming.recent_sentence_scores.clone();
+            local.updated_at_ms = incoming.updated_at_ms;
+            changed = true;
+        }
+
+        if changed {
+            self.save_skill_profile(&local)?;
+        }
+        Ok(local)
+    }
 }
 
 pub(super) fn save_skill_profile_conn(
@@ -225,6 +269,37 @@ mod tests {
         assert_eq!(streak.lessons_completed_today, 1);
         assert_eq!(streak.daily_goal, DailyGoal::Lessons(1));
         assert!(streak.is_daily_goal_met());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_skill_profile_converges_lww_per_skill_and_placement() -> Result<()> {
+        let mut db = KotodamaDb::open_in_memory()?;
+        let local_after_attempt =
+            db.record_skill_attempt(SkillKey::ProductionHeiban, 84.0, true)?;
+        let newer_ts = local_after_attempt.updated_at_ms + 5_000;
+
+        let mut remote = LearnerSkillProfile::new();
+        remote.record_skill_attempt(SkillKey::PerceptionAtamadaka, 91.0, true, newer_ts);
+        remote.placement_tested_out = true;
+        remote.sentence_length_ceiling = 12;
+        remote.recent_sentence_scores = vec![88.0, 90.0];
+        remote.updated_at_ms = newer_ts;
+
+        let merged = db.merge_skill_profile(&remote)?;
+        assert!(merged.placement_tested_out);
+        assert_eq!(merged.sentence_length_ceiling, 12);
+        assert!((merged.mastery_of(SkillKey::PerceptionAtamadaka) - 91.0).abs() < 0.01);
+        assert!((merged.mastery_of(SkillKey::ProductionHeiban) - 84.0).abs() < 0.01);
+
+        // Stale update with older timestamp must not overwrite newer mastery.
+        let mut stale = LearnerSkillProfile::new();
+        stale.record_skill_attempt(SkillKey::PerceptionAtamadaka, 20.0, false, 1_000);
+        stale.sentence_length_ceiling = 6;
+        stale.updated_at_ms = 1_000;
+        let after_stale = db.merge_skill_profile(&stale)?;
+        assert!((after_stale.mastery_of(SkillKey::PerceptionAtamadaka) - 91.0).abs() < 0.01);
+        assert_eq!(after_stale.sentence_length_ceiling, 12);
         Ok(())
     }
 }

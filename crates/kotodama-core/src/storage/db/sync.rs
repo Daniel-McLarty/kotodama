@@ -1223,7 +1223,17 @@ impl KotodamaDb {
         report.field_mappings_merge = self.merge_field_mappings_lww(&manifest.field_mappings)?;
         report.settings_merge = self.merge_app_settings_lww(&manifest.settings)?;
         report.review_merge = self.merge_review_events(&manifest.review_events, scheduler)?;
+        if let Some(incoming_profile) = manifest.skill_profile.as_ref() {
+            let _ = self.merge_skill_profile(incoming_profile)?;
+        }
         let _ = self.recompute_daily_streak_from_review_logs(Local::now().date_naive())?;
+
+        if let Some(active_deck) = self.load_deck_workspace_metadata()?.active_deck {
+            let cards = self.load_imported_cards(&active_deck.deck_name)?;
+            if !cards.is_empty() {
+                let _ = self.index_byor_corpus_for_deck(&active_deck.deck_name, &cards)?;
+            }
+        }
 
         Ok(report)
     }
@@ -1789,6 +1799,7 @@ mod tests {
         let recomputed = companion.recompute_daily_streak_from_review_logs(today)?;
         assert_eq!(recomputed.current_streak_days, 2);
         assert_eq!(recomputed.cards_practiced_today, 1);
+        assert_eq!(companion.load_byor_corpus("Core 2k")?.len(), 1);
         Ok(())
     }
 }
