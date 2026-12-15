@@ -333,6 +333,84 @@ pub fn evaluate_canonical_pitch_alignment(
     )
 }
 
+/// Computes a semitone pitch-contrast prominence score for a verified utterance contour.
+pub fn compute_pitch_contrast_semitones(
+    mora_pitch: &MoraPitchAnalysis,
+    canonical: &CanonicalUtterance,
+) -> Option<f32> {
+    let morae = &mora_pitch.morae;
+    if morae.len() < 2 {
+        return None;
+    }
+
+    let voiced_values: Vec<f32> = morae
+        .iter()
+        .filter_map(|m| m.user_median_semitones.filter(|v| v.is_finite()))
+        .collect();
+    if voiced_values.len() < 2 {
+        return None;
+    }
+
+    let mut max_downstep: Option<f32> = None;
+    for &drop_idx in &canonical.downstep_mora_indices {
+        if drop_idx + 1 >= morae.len() {
+            continue;
+        }
+        if let (Some(high_st), Some(low_st)) = (
+            morae[drop_idx]
+                .user_median_semitones
+                .filter(|v| v.is_finite()),
+            morae[drop_idx + 1]
+                .user_median_semitones
+                .filter(|v| v.is_finite()),
+        ) {
+            let step = (high_st - low_st).max(0.0);
+            max_downstep = Some(max_downstep.map_or(step, |cur| cur.max(step)));
+        }
+    }
+    if let Some(step) = max_downstep {
+        return Some(step.clamp(0.0, 24.0));
+    }
+
+    let mut high_sum = 0.0_f32;
+    let mut high_count = 0usize;
+    let mut low_sum = 0.0_f32;
+    let mut low_count = 0usize;
+    for (idx, m) in morae.iter().enumerate() {
+        let Some(st) = m.user_median_semitones.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let level = canonical
+            .morae
+            .get(idx)
+            .map(|c| c.pitch_level)
+            .or(m.canonical_pitch)
+            .or(m.user_pitch);
+        match level {
+            Some(PitchLevel::High) => {
+                high_sum += st;
+                high_count += 1;
+            }
+            Some(PitchLevel::Low) => {
+                low_sum += st;
+                low_count += 1;
+            }
+            None => {}
+        }
+    }
+    if high_count > 0 && low_count > 0 {
+        let diff = (high_sum / high_count as f32) - (low_sum / low_count as f32);
+        return Some(diff.max(0.0).clamp(0.0, 24.0));
+    }
+
+    let (min_st, max_st) = voiced_values
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    Some((max_st - min_st).max(0.0).clamp(0.0, 24.0))
+}
+
 /// Compares per-mora median pitch levels and Viterbi `H`/`L` states between reference and user `F0` contours.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mora_aligned_pitch(
@@ -1164,5 +1242,49 @@ mod tests {
                 Some(PitchLevel::High),
             ]
         );
+    }
+
+    #[test]
+    fn pitch_contrast_semitones_distinguishes_prominent_from_subtle_contours() -> Result<()> {
+        let cfg = PitchExtractionConfig::default();
+
+        // Accented Nakadaka ('心' = LHL, drop after mora 2): clear drop vs. subtle drop.
+        let kokoro = g2p::analyze_japanese_text("心")?;
+        assert!(!kokoro.downstep_mora_indices.is_empty());
+        let prominent = eval_canonical_audio(
+            &[("こ", 200, 150.0), ("こ", 200, 260.0), ("ろ", 200, 145.0)],
+            &kokoro,
+            &cfg,
+        )?;
+        let subtle = eval_canonical_audio(
+            &[("こ", 200, 160.0), ("こ", 200, 185.0), ("ろ", 200, 160.0)],
+            &kokoro,
+            &cfg,
+        )?;
+        let c_prominent =
+            compute_pitch_contrast_semitones(&prominent, &kokoro).expect("prominent contrast");
+        let c_subtle = compute_pitch_contrast_semitones(&subtle, &kokoro).expect("subtle contrast");
+        assert!(
+            c_prominent > 8.0 && c_subtle < 3.5 && c_prominent > c_subtle + 5.0,
+            "expected prominent contrast ({c_prominent}) >> subtle ({c_subtle})"
+        );
+
+        // Unaccented Heiban: L -> H rise contrast across high vs. low morae.
+        let sakura = g2p::analyze_japanese_text("桜")?;
+        let sakura_eval = eval_canonical_audio(
+            &[("さ", 200, 150.0), ("く", 200, 220.0), ("ら", 200, 220.0)],
+            &sakura,
+            &cfg,
+        )?;
+        let c_sakura =
+            compute_pitch_contrast_semitones(&sakura_eval, &sakura).expect("heiban rise contrast");
+        assert!(c_sakura > 4.0, "expected clear rise contrast, got {c_sakura}");
+
+        // Fewer than 2 voiced morae -> None.
+        let mut single_voiced = sakura_eval.clone();
+        single_voiced.morae[1].user_median_semitones = None;
+        single_voiced.morae[2].user_median_semitones = None;
+        assert!(compute_pitch_contrast_semitones(&single_voiced, &sakura).is_none());
+        Ok(())
     }
 }
