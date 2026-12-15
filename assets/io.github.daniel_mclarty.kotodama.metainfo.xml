@@ -29,6 +29,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="2.0.0" date="2026-12-15">
+      <description>
+        <p>Introduces the official Android companion app via the platform-agnostic kotodama-ffi UniFFI bridge, bidirectional skill-profile Local WiFi Sync, on-device HuBERT/G2P scoring on Android, native 16 kHz capture and 0.75x/1.0x + A/B playback, and lesson-first Compose Practice, Learn, Dashboard, and Settings views.</p>
+      </description>
+    </release>
     <release version="1.7.1" date="2026-12-15">
       <description>
         <p>Slices sentence recordings around target word + particle phrases, expands Pitch Pattern Listening to 8-item four-pattern Lesson Guides and 20-item four-choice adaptive-contrast quizzes requiring 100 passed items at 85%+ accuracy to unlock speaking practice, defaults pitch curves to Actual Timing with an Aligned to Native toggle, adds a Pitch Accent Focused Practice drill, and shows live foreground progress during deck import and audio verification.</p>

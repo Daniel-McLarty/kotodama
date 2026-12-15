@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-15
+
+### Added
+- **Platform-Agnostic UniFFI Bridge (`crates/kotodama-ffi`):** Added a standalone UniFFI crate (`KotodamaEngine`, flat DTOs, `bindgen-cli` feature gate, and end-to-end tests) exposing the 3-Stage Learning Path, Adaptive Daily Lesson Planner, Focused Practice drills, Placement Check, 6 Micro-Lessons, 106-entry Mora Pronunciation Chart, word + particle audio slicing, on-device HuBERT/G2P/pitch/rhythm scoring, sync-safe SQLite storage, CSV/JSON export, and Local WiFi Sync client with plain-English copy for Kotlin (Android) and Swift (community iOS PRs).
+- **Android Companion App (`mobile/android`):** Added the official Kotlin + Jetpack Compose Android app (`minSdk = 26`, `targetSdk = 35`, `arm64-v8a` & `x86_64`) featuring Kotodama's adaptive Light/Dark warm theme (`System`, `Light`, `Dark`), matching adaptive vector launcher icon, native 16 kHz `AudioRecord` capture with configurable gain & silence auto-stop, `AudioTrack` `0.75x`/`1.0x` + automatic `Native → 300ms → Your Take` A/B playback, on-device HuBERT ONNX model download/caching, `NsdManager` + CameraX/ZXing QR WiFi pairing, Lesson-First Practice (`Teaching`, `ListeningQuiz`, `SpeakingWarmup`, `SpeakingDrill`, `LessonComplete` with **Actual Timing** vs. **Aligned to Native** pitch contour toggle), Learn guides & Mora Chart, Dashboard analytics, Settings mic calibration, About modal, and JUnit unit tests.
+- **Skill Profile LAN Sync Convergence (`kotodama-core`):** Added optional backwards-compatible `skill_profile` snapshots to `SyncManifest`, `ReviewSyncRequest`, and `ReviewSyncResponse` with deterministic LWW merging, post-manifest corpus indexing on companion devices, and extension-aware SHA-256 cached audio decoding + A/B PCM assembly helpers.
+- **Android CI/CD & Documentation:** Added Android FFI, JUnit test, and APK build checks to `.github/workflows/ci.yml`, signed `Kotodama_<version>_android.apk` release packaging with `apksigner` verification to `.github/workflows/release.yml`, and created [CONTRIBUTING.md](CONTRIBUTING.md) alongside updated [README.md](README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## [1.7.1] - 2026-12-15
 
 ### Added
