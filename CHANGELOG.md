@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-15
+
+### Added
+- **Word + Particle Phrase Slicing (`kotodama-core`, `kotodama-desktop`):** Automatically matches a target word followed immediately by a Japanese particle (`が`, `を`, `に`, `は`, `も`, `へ`, `で`, `と`, `から`, `まで`, `の`), computes ~150 ms pre-pad and ~250 ms post-pad PCM window bounds from HuBERT CTC mora spans during verification, highlights the target word + particle phrase in Teaching and Listening prompts, and plays only the sliced phrase window (falling back cleanly to the full clip when spans are unavailable).
+- **Adaptive Pitch-Contrast Scoring (`kotodama-scoring`, `kotodama-core`):** Added `pitch::compute_pitch_contrast_semitones` to measure semitone pitch prominence across verified reference recordings and store `pitch_contrast_st` alongside word + particle slice bounds in SQLite (additive schema v7 migration). Listening quizzes scale selection from clear high-contrast clips below `65%` accuracy to subtler native prosody at `85%`+.
+- **Honest Pitch Contour Timing Toggle & Focused Pitch Accent Drill (`kotodama-desktop`, `kotodama-core`):** Updated the live pitch contour graph to default to **Actual Timing** (unwarped real-time contour and true utterance duration) with an `[ Actual Timing ] | [ Aligned to Native ]` toggle directly above the graph, and added **Pitch Accent** (`FocusedPracticeKind::PitchAccent`) under Focused Practice for immediate multi-pattern speaking drills.
+- **Foreground Deck Import & Verification Progress (`kotodama-desktop`):** Shows a live staged progress panel with `X / N` progress inside the Setup workflow during deck import and reference audio verification while locking navigation, closing, and starting lessons until processing completes.
+
+### Changed
+- **Equal 4-Pattern Teaching, 20-Item Pitch Pattern Listening & Speaking Unlock Mastery (`kotodama-core`, `kotodama-desktop`):** Updated Pitch Pattern Lesson Guides to loop **8 items** (2 each for *Heiban*, *Atamadaka*, *Nakadaka*, and *Odaka*), updated **Pitch Pattern Listening** quizzes to show all **4 pitch-pattern options** (`Heiban`, `Atamadaka`, `Nakadaka`, `Odaka`), set default quiz length to **20 items**, named mixed-pattern listening drills `"Pitch Pattern Listening"`, and required at least `100` passed listening items at `85%`+ overall accuracy (or passing the optional Placement Check) to unlock Word Pronunciation.
+
+### Fixed
+- **`Heiban` vs. `Odaka` Pitch Nucleus Disambiguation (`kotodama-scoring`):** Fixed `g2p` analysis so isolated *Heiban* words whose `jpreprocess` fullcontext tags report `accent_position == mora_count` (such as `車`, `桜`, `魚`) are disambiguated cleanly via particle attachment instead of being misclassified as *Odaka*.
+
 ## [1.7.0] - 2026-12-09
 
 ### Added

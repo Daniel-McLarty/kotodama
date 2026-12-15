@@ -29,6 +29,11 @@
     <binary>kotodama</binary>
   </provides>
   <releases>
+    <release version="1.7.1" date="2026-12-15">
+      <description>
+        <p>Slices sentence recordings around target word + particle phrases, expands Pitch Pattern Listening to 8-item four-pattern Lesson Guides and 20-item four-choice adaptive-contrast quizzes requiring 100 passed items at 85%+ accuracy to unlock speaking practice, defaults pitch curves to Actual Timing with an Aligned to Native toggle, adds a Pitch Accent Focused Practice drill, and shows live foreground progress during deck import and audio verification.</p>
+      </description>
+    </release>
     <release version="1.7.0" date="2026-12-09">
       <description>
         <p>Replaces the legacy card-queue UI with a strict LessonStep practice flow, visible 3-stage Learning Path (Pitch Listening, Word Pronunciation, Sentence Shadowing), rich Lesson Guides with pitch diagrams over kana, contrasting 3-4 mora listening quizzes, on-demand Focused Practice, a dedicated Lesson Complete summary, and plain-English copy throughout.</p>
