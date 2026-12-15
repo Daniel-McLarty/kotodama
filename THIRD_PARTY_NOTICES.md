@@ -29,6 +29,18 @@ This document lists third-party models, dictionaries, native libraries, and tran
 - **License:** Public Domain (`blessing`)
 - **Notice:** Bundled SQLite C sources are in the public domain.
 
+### UniFFI (`uniffi` / `uniffi_core` / `uniffi_macros` / `uniffi_bindgen`)
+
+- **License:** `MPL-2.0`
+- **Notice:** Used by `kotodama-ffi` to generate Kotlin (Android) and Swift bindings.
+
+### Android Companion App Dependencies (`mobile/android`)
+
+- **AndroidX / Jetpack Compose / Material 3 / Navigation / Lifecycle / CameraX:** `Apache-2.0`
+- **Kotlin Coroutines (`kotlinx-coroutines-android`):** `Apache-2.0`
+- **ZXing Core (`com.google.zxing:core`):** `Apache-2.0`
+- **Java Native Access (`net.java.dev.jna:jna`):** `Apache-2.0` / `LGPL-2.1-or-later` (used under `Apache-2.0`)
+
 ---
 
 ## Transitive Rust Dependencies (Generated SBOM)

@@ -1,33 +1,13 @@
-# Kotodama Build Roadmap (v1.7.1 → v2.0.0)
+# Kotodama Build Roadmap (v0.1.0 – v2.0.0)
 
 Execute one phase at a time following `AGENTS.md`. Commit and push atomically after each meaningful unit of work using Conventional Commits. At the end of each phase, run the full workspace verification gate (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, and `cargo deny check licenses`), update `CHANGELOG.md` and `README.md`, bump `Cargo.toml`, create a GPG-signed tag, and push with `--follow-tags`.
 
-## Active & Upcoming Phases
-
-- [ ] **Phase 20: Android Mobile Client via UniFFI (`v2.0.0`)**
-  - **Platform-Agnostic UniFFI Bridge (`crates/kotodama-ffi`):**
-    - Add `crates/kotodama-ffi` using **UniFFI** to expose `kotodama-core` and `kotodama-scoring` (Learner Skill Profile, 3-Stage Learning Path state, Adaptive Daily Lesson Planner, Focused Practice drills, Built-in Micro-Lessons & Mora Pronunciation Chart, word + particle audio slicing, mora/pitch/rhythm scoring, sync-safe SQLite storage, and LAN sync client) with generated Kotlin bindings, keeping the FFI layer platform-agnostic so community iOS/SwiftUI PRs can reuse it directly.
-    - Never expose raw internal jargon (`"BYOR"`, `"HVPT"`, `"Ear-First Gate"`, `"Teaching Intro"`, `"Perception Drill"`, `"Ceiling-Bounded"`, `"FSRS"`, `"VAD speech threshold"`) in FFI-returned UI strings; enforce the plain-English copy and grammar rules from `AGENTS.md`.
-  - **Android Companion App (`mobile/android`, Kotlin + Jetpack Compose):**
-    - **Branding, Theme & About:** Replicate Kotodama's full visual identity, adaptive Light/Dark warm palette (`System`, `Light`, `Dark`), app icon, display name (`Kotodama`), and About screen (version, license, and open-source model/dictionary attributions).
-    - **Audio Capture & Playback:** Implement native 16 kHz mono microphone capture (`AudioRecord` / `Oboe`) with configurable input gain, trailing-silence auto-stop, and native audio playback (`0.75x` / `1.0x`, plus automatic `Native → 300ms → Your Take` A/B playback on missed speaking takes).
-    - **On-Device Phoneme & Pitch Scoring:** Bundle/cache the quantized HuBERT phoneme CTC model (`model_q4.onnx`) and `jpreprocess` dictionary assets on-device for offline mora purity, duration-ratio, and shape-aware pitch scoring via `kotodama-ffi`.
-    - **Local WiFi Sync & QR Pairing:** Implement LAN mDNS discovery (`NsdManager` browsing `_kotodama-sync._tcp.local.`), camera QR-code pairing (plus manual token entry fallback) with Kotodama Desktop, incremental deck/audio sync (`/sync/manifest`, `/sync/audio/:sha256`), and idempotent offline lesson/skill log merging (`/sync/reviews`).
-    - **Lesson-First Practice, Learn & Dashboard UI (No Legacy Card Queues):**
-      - **Practice:** Mirror the desktop 3-Stage Learning Path (**1. Pitch Listening → 2. Word Pronunciation → 3. Sentence Shadowing**), Today's Adaptive Lesson (`Teaching` with pitch-shape diagrams over kana → `ListeningQuiz` with 4-pattern multiple choice → `SpeakingWarmup` → `SpeakingDrill` → `LessonComplete` summary), and on-demand **Focused Practice** (*Pitch Listening*, *Pitch Accent*, *Mora Rhythm*, *Sentence Shadowing*, *Weakest Kana*). Hard-disable mic capture outside Speaking steps, and provide the **Actual Timing** vs. **Aligned to Native** toggle on the speaking pitch contour graph.
-      - **Learn:** Include the 6 built-in Phonetics Micro-Lessons (with pitch-shape diagrams) and interactive 106-entry Mora Pronunciation Chart with playable deck audio examples.
-      - **Dashboard & Settings:** Display the Daily Lesson Streak, 3-Stage Learning Path progress, Skill Mastery bars, accuracy-over-time charts, per-kana confusion breakdowns, mic calibration meter, and Local WiFi Sync status.
-  - **CI/CD, Tests & Documentation (`v2.0.0`):**
-    - Add `kotodama-ffi` unit/round-trip tests and Android Gradle unit-test & APK build jobs to `.github/workflows/ci.yml`, and publish signed release `.apk` artifacts in `.github/workflows/release.yml` alongside desktop builds.
-    - Document the `kotodama-ffi` contract, Android build/pairing instructions, and an explicit *"Android is officially maintained; iOS/SwiftUI community PRs are welcome"* note in `README.md` and `CONTRIBUTING.md`.
-    - Run `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps && cargo deny check licenses` (plus Android Gradle tests/assemble), bump workspace versions to `2.0.0`, update `CHANGELOG.md` and `README.md`, tag `v2.0.0`, and push with `--follow-tags`.
-
----
-
-## Completed Milestones Archive (`v0.1.0` – `v1.7.1`)
+## Completed Milestones Archive (`v0.1.0` – `v2.0.0`)
 
 <details>
-<summary>Expand Completed Phases (Phases 1 – 19.1)</summary>
+<summary>Expand Completed Phases (Phases 1 – 20)</summary>
+
+- [x] **Phase 20: Android Mobile Client via UniFFI (`v2.0.0`)** — Added platform-agnostic `crates/kotodama-ffi` UniFFI bridge, skill-profile LAN sync merging, official Kotlin + Jetpack Compose Android companion app (`mobile/android` targeting `arm64-v8a` & `x86_64`) with adaptive Light/Dark warm theme, native `AudioRecord`/`AudioTrack` capture & `0.75x`/`1.0x` + A/B playback, on-device HuBERT/G2P scoring, `NsdManager` + CameraX/ZXing QR WiFi sync, lesson-first Practice/Learn/Dashboard/Settings UI, CI unit/APK checks, signed release APK workflow, and `CONTRIBUTING.md` iOS community guidance.
 
 - [x] **Phase 1: Foundation & Centralized Models (`v0.1.0` / `v0.1.1`)** — Initialized Cargo project (`kotodama`), MPL-2.0 `LICENSE`, domain models, warm/playful Iced theme with adaptive OS Light/Dark mode (`System`, `Light`, `Dark`), navigation shell, and dismissible error toasts.
 - [x] **Phase 2: Anki Ingestion & Field Mapper (`v0.2.0`)** — Implemented safe `collection.anki2` temp-copy reader (`queue = 2`), audio pre-flight validator, field-mapping UI, GIGO warning banner, and live sample card preview.

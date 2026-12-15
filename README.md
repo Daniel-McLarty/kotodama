@@ -1,6 +1,6 @@
-# Kotodama (`v1.7.1`)
+# Kotodama (`v2.0.0`)
 
-**Kotodama** is a local-first Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/). It uses the native recordings from your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—and builds calm, adaptive daily lessons that guide you from listening to speaking without disturbing your Anki study schedule.
+**Kotodama** is a local-first Japanese pronunciation and pitch-accent trainer written in Rust with [Iced](https://iced.rs/) on desktop and Kotlin / Jetpack Compose on Android. It uses the native recordings from your existing Anki decks—focusing strictly on cards you have already graduated into the **Learned / Review** state—and builds calm, adaptive daily lessons that guide you from listening to speaking without disturbing your Anki study schedule.
 
 ## Features
 
@@ -28,8 +28,10 @@
 - **Analytics Dashboard & Exports**
   - Tracks your **Learning Path**, **Daily Lesson Streak**, **Skill Mastery Bars** (Pitch Listening, Pitch Patterns, Mora Rhythm, Max Sentence Length), accuracy-over-time trend charts, and top-5 confusion breakdowns per kana (e.g., `つ: 82% correct — 5% す, 4% ず, 3% すう, 6% unknown`).
   - Exports practice history, kana confusion breakdowns, and pitch logs to **CSV** and **JSON**.
-- **Local WiFi Companion Sync (LAN Host)**
-  - Optional embedded HTTP + mDNS (`_kotodama-sync._tcp.local.`) sync host in **Settings → Local WiFi Sync** with single-use QR code pairing, per-device bearer tokens with instant revocation, content-addressed audio serving (`/sync/audio/:sha256`), and idempotent history/skill merging.
+- **Local WiFi Companion Sync & Android App**
+  - Optional embedded HTTP + mDNS (`_kotodama-sync._tcp.local.`) sync host in **Settings → Local WiFi Sync** with single-use QR code pairing, per-device bearer tokens with instant revocation, content-addressed audio serving (`/sync/audio/:sha256`), and idempotent history and skill-profile merging.
+  - Official **Android Companion App** (`mobile/android`, Jetpack Compose + Material 3) powered on-device by `kotodama-ffi` (UniFFI), supporting full offline Pitch Listening, Word Pronunciation, Sentence Shadowing, Focused Practice, 6 Phonetics Micro-Lessons, the 106-entry Mora Pronunciation Chart, QR pairing, and native audio capture/playback.
+  - *Platform Support:* **Android is officially maintained; iOS/SwiftUI community PRs are welcome.** The `crates/kotodama-ffi` bridge is completely platform-agnostic so Swift bindings can be generated directly with `uniffi-bindgen`.
   - Adaptive cross-platform Light & Dark theme (`System`, `Light`, `Dark`) with warm cream/charcoal surfaces and coral/amber/sage accents.
 
 ## Download & Install
@@ -76,6 +78,12 @@ Prebuilt packages and installers for Windows, macOS, and Linux are published on 
     cd packaging/arch
     makepkg -si
     ```
+
+### Android (`arm64-v8a`, `x86_64` — Android 8.0 / API 26+)
+
+- Download the signed `Kotodama_<version>_android.apk` from [GitHub Releases](https://github.com/Daniel-McLarty/kotodama/releases).
+- Install the APK on your Android phone or tablet (enable *Install unknown apps* if prompted by Android), then open **Settings → Local WiFi Sync** to pair with Kotodama Desktop by scanning its QR code or entering its pairing token.
+- Android is officially maintained; iOS/SwiftUI community PRs are welcome.
 
 ### Verifying Release Checksums
 
@@ -137,10 +145,12 @@ Open **Settings → Microphone Calibration** before your first speaking session:
 
 ## Building from Source
 
-Kotodama is structured as a Cargo workspace:
+Kotodama is structured as a Cargo workspace plus an Android companion project:
 - `crates/kotodama-scoring`: Standalone pure-Rust Japanese pronunciation, G2P (`jpreprocess` + NAIST-JDIC), $F_0$ DTW/Viterbi pitch-accent, and HuBERT phoneme CTC (`ort`) scoring library (`crates.io` ready, zero SQLite/Anki/UI dependencies). See [crates/kotodama-scoring/README.md](crates/kotodama-scoring/README.md) for library usage.
 - `crates/kotodama-core`: UI-independent domain models, Anki ingestion/validation, Symphonia/Opus audio decoding, adaptive lesson planning, sync-safe SQLite storage, and pure-Rust LAN sync protocol/client (re-exporting `kotodama-scoring`).
 - `crates/kotodama-desktop`: Native Iced desktop app, `cpal`/`rodio` audio capture and playback, and embedded `axum`/`mdns-sd` Local WiFi Sync host.
+- `crates/kotodama-ffi`: Platform-agnostic UniFFI bridge exposing `kotodama-core` and `kotodama-scoring` (`KotodamaEngine`, lessons, on-device scoring, LAN sync, Learn library, and exports) to Kotlin (Android) and Swift (community iOS PRs). See [CONTRIBUTING.md](CONTRIBUTING.md) for the UniFFI contract and binding generation details.
+- `mobile/android`: Native Kotlin + Jetpack Compose Android companion app (`minSdk = 26`, `targetSdk = 35`, `arm64-v8a` and `x86_64`).
 
 ### Prerequisites
 
@@ -152,11 +162,18 @@ sudo apt-get update
 sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev pkg-config
 ```
 
+- For Android builds: JDK 17, Android SDK (API 35 + Build Tools 35.0.0), Android NDK 27 (`27.2.12479018`), Rust targets `aarch64-linux-android` & `x86_64-linux-android`, and `cargo-ndk`.
+
 ### Run & Build
 
 ```bash
+# Desktop
 cargo run -p kotodama-desktop
 cargo build --release --locked -p kotodama-desktop
+
+# Android (builds .so libraries, generates Kotlin UniFFI bindings, tests, and builds APK)
+./scripts/build-android-ffi.sh --debug
+(cd mobile/android && ./gradlew testDebugUnitTest assembleDebug)
 ```
 
 ### Verification Checks
@@ -176,4 +193,4 @@ Upstream projects and assets credited:
 - **Japanese HuBERT Phoneme CTC Model (`air-air/japanese-hubert-base-phoneme-ctc-v4-ONNX`):** `Apache-2.0`, derived from `rinna/japanese-hubert-base` and the `prj-beatrice` ReazonSpeech fine-tune.
 - **Japanese G2P & Dictionary (`jpreprocess` / Open JTalk / NAIST-JDIC):** `BSD-3-Clause`.
 - **ONNX Runtime (`ort`):** `MIT` / `Apache-2.0`.
-- **GUI, Audio & Storage:** `iced`, `cpal`, `rodio`, `symphonia`, `opus-decoder`, and bundled `SQLite` (`rusqlite`, Public Domain).
+- **GUI, Audio & Storage:** `iced`, `cpal`, `rodio`, `symphonia`, `opus-decoder`, `uniffi`, `rusqlite` (SQLite, Public Domain), Jetpack Compose, CameraX, ZXing, and JNA.
