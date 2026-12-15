@@ -87,13 +87,25 @@ struct EngineInner {
     pairing_path: PathBuf,
     audio_cache_dir: PathBuf,
     models_dir: PathBuf,
-    db: KotodamaDb,
+    db: Option<KotodamaDb>,
     settings: AppSettings,
     mobile_prefs: MobilePrefs,
     scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
 }
 
 impl EngineInner {
+    fn db(&self) -> Result<&KotodamaDb, FfiError> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| FfiError::storage("Local database is not open."))
+    }
+
+    fn db_mut(&mut self) -> Result<&mut KotodamaDb, FfiError> {
+        self.db
+            .as_mut()
+            .ok_or_else(|| FfiError::storage("Local database is not open."))
+    }
+
     fn ensure_scorer_loaded(&mut self) -> Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>> {
         if let Some(scorer) = &self.scorer {
             return Some(Arc::clone(scorer));
@@ -111,7 +123,7 @@ impl EngineInner {
 
     fn load_active_deck_cards(&self) -> Result<(Option<String>, Vec<AnkiCard>), FfiError> {
         let workspace = self
-            .db
+            .db()?
             .load_deck_workspace_metadata()
             .map_err(FfiError::storage)?;
         let Some(active) = workspace.active_deck else {
@@ -119,7 +131,7 @@ impl EngineInner {
         };
         let excluded = workspace.excluded_card_ids.get(&active.deck_name);
         let cards = self
-            .db
+            .db()?
             .load_imported_cards(&active.deck_name)
             .map_err(FfiError::storage)?
             .into_iter()
@@ -134,16 +146,16 @@ impl EngineInner {
         cards: &[AnkiCard],
     ) -> Result<Vec<ByorCorpusEntry>, FfiError> {
         let mut corpus = self
-            .db
+            .db()?
             .load_byor_corpus(deck_name)
             .map_err(FfiError::storage)?;
         if corpus.is_empty() && !cards.is_empty() {
             let _ = self
-                .db
+                .db_mut()?
                 .index_byor_corpus_for_deck(deck_name, cards)
                 .map_err(FfiError::storage)?;
             corpus = self
-                .db
+                .db()?
                 .load_byor_corpus(deck_name)
                 .map_err(FfiError::storage)?;
         }
@@ -154,12 +166,12 @@ impl EngineInner {
 
     fn find_card_by_id(&self, card_id: i64) -> Result<AnkiCard, FfiError> {
         let workspace = self
-            .db
+            .db()?
             .load_deck_workspace_metadata()
             .map_err(FfiError::storage)?;
         if let Some(active) = &workspace.active_deck {
             let cards = self
-                .db
+                .db()?
                 .load_imported_cards(&active.deck_name)
                 .map_err(FfiError::storage)?;
             if let Some(card) = cards.into_iter().find(|c| c.card_id == card_id) {
@@ -168,7 +180,7 @@ impl EngineInner {
         }
         for deck_name in workspace.saved_mappings.keys() {
             let cards = self
-                .db
+                .db()?
                 .load_imported_cards(deck_name)
                 .map_err(FfiError::storage)?;
             if let Some(card) = cards.into_iter().find(|c| c.card_id == card_id) {
@@ -223,7 +235,8 @@ impl EngineInner {
         card: &AnkiCard,
         full_sentence: &DecodedAudio,
     ) -> Option<(f32, f32)> {
-        if let Ok(corpus) = self.db.load_byor_corpus(&card.deck_name)
+        if let Some(db) = self.db.as_ref()
+            && let Ok(corpus) = db.load_byor_corpus(&card.deck_name)
             && let Some(entry) = corpus.iter().find(|e| e.card_id == card.card_id)
             && let (Some(start), Some(end)) =
                 (entry.phrase_slice_start_ms, entry.phrase_slice_end_ms)
@@ -255,12 +268,14 @@ impl EngineInner {
             WORD_PARTICLE_PRE_PAD_MS,
             WORD_PARTICLE_POST_PAD_MS,
         )?;
-        let _ = self.db.update_byor_corpus_acoustics(
-            &card.deck_name,
-            card.card_id,
-            None,
-            Some(window),
-        );
+        if let Some(db) = self.db.as_mut() {
+            let _ = db.update_byor_corpus_acoustics(
+                &card.deck_name,
+                card.card_id,
+                None,
+                Some(window),
+            );
+        }
         Some(window)
     }
 }
@@ -305,7 +320,7 @@ impl KotodamaEngine {
                 pairing_path,
                 audio_cache_dir,
                 models_dir,
-                db,
+                db: Some(db),
                 settings,
                 mobile_prefs,
                 scorer: None,
@@ -369,7 +384,7 @@ impl KotodamaEngine {
     pub fn get_dashboard_snapshot(&self) -> Result<FfiDashboardSnapshot, FfiError> {
         let guard = self.lock_inner()?;
         let snapshot = guard
-            .db
+            .db()?
             .load_dashboard_snapshot_for_date(today_local())
             .map_err(FfiError::storage)?;
         Ok(dashboard_snapshot_to_ffi(&snapshot))
@@ -379,14 +394,14 @@ impl KotodamaEngine {
     pub fn get_active_deck_summary(&self) -> Result<Option<FfiActiveDeckSummary>, FfiError> {
         let guard = self.lock_inner()?;
         let workspace = guard
-            .db
+            .db()?
             .load_deck_workspace_metadata()
             .map_err(FfiError::storage)?;
         let Some(active) = workspace.active_deck else {
             return Ok(None);
         };
         let all_cards = guard
-            .db
+            .db()?
             .load_imported_cards(&active.deck_name)
             .map_err(FfiError::storage)?;
         let excluded = workspace.excluded_card_ids.get(&active.deck_name);
@@ -414,7 +429,7 @@ impl KotodamaEngine {
             return Ok(None);
         }
         let corpus = guard.load_or_build_corpus(&deck_name, &cards)?;
-        let profile = guard.db.load_skill_profile().map_err(FfiError::storage)?;
+        let profile = guard.db()?.load_skill_profile().map_err(FfiError::storage)?;
         let plan = generate_daily_lesson(today_local(), &profile, &corpus, &cards);
         if plan.blocks.is_empty() {
             return Ok(None);
@@ -436,10 +451,10 @@ impl KotodamaEngine {
             return Ok(None);
         }
         let corpus = guard.load_or_build_corpus(&deck_name, &cards)?;
-        let profile = guard.db.load_skill_profile().map_err(FfiError::storage)?;
+        let profile = guard.db()?.load_skill_profile().map_err(FfiError::storage)?;
         let core_kind = focused_from_ffi(kind);
         let weakest = if core_kind == FocusedPracticeKind::WeakestKana {
-            let stats = guard.db.list_all_kana_stats().map_err(FfiError::storage)?;
+            let stats = guard.db()?.list_all_kana_stats().map_err(FfiError::storage)?;
             weakest_kana_from_stats(&stats, 5)
         } else {
             Vec::new()
@@ -473,7 +488,7 @@ impl KotodamaEngine {
         if items.is_empty() {
             return Ok(None);
         }
-        let profile = guard.db.load_skill_profile().map_err(FfiError::storage)?;
+        let profile = guard.db()?.load_skill_profile().map_err(FfiError::storage)?;
         let plan = DailyLessonPlan {
             date: today_local(),
             focus_skill: SkillKey::PerceptionAtamadaka,
@@ -540,21 +555,23 @@ impl KotodamaEngine {
                 .unwrap_or(SkillKey::PerceptionAtamadaka);
             let score = if correct { 100.0 } else { 0.0 };
             let _ = guard
-                .db
+                .db_mut()?
                 .record_skill_attempt(skill, score, correct)
                 .map_err(FfiError::storage)?;
             if let Some(deck_name) = guard
-                .db
+                .db()?
                 .load_deck_workspace_metadata()
                 .map_err(FfiError::storage)?
                 .active_deck
                 .map(|d| d.deck_name)
             {
-                let _ = guard.db.mark_byor_exemplars_practiced(&deck_name, &[card_id]);
+                let _ = guard
+                    .db_mut()?
+                    .mark_byor_exemplars_practiced(&deck_name, &[card_id]);
             }
         }
         let snapshot = guard
-            .db
+            .db()?
             .load_dashboard_snapshot_for_date(today_local())
             .map_err(FfiError::storage)?;
         Ok(dashboard_snapshot_to_ffi(&snapshot))
@@ -800,17 +817,17 @@ impl KotodamaEngine {
         if !is_warmup {
             let skill = SkillKey::from_db_key(&skill_key).unwrap_or(SkillKey::ProductionHeiban);
             let _ = guard
-                .db
+                .db_mut()?
                 .record_skill_attempt(skill, score_pct, passed)
                 .map_err(FfiError::storage)?;
             if is_sentence {
                 let _ = guard
-                    .db
+                    .db_mut()?
                     .record_sentence_ceiling_score(score_pct)
                     .map_err(FfiError::storage)?;
             }
             let _ = guard
-                .db
+                .db_mut()?
                 .mark_byor_exemplars_practiced(&card.deck_name, &[card_id]);
 
             let mora_attempts: Vec<MoraAttempt> = eval_result
@@ -847,7 +864,7 @@ impl KotodamaEngine {
                 reviewed_at: now,
             };
             let _ = guard
-                .db
+                .db_mut()?
                 .record_speaking_drill_analytics(&review_entry, &mora_attempts)
                 .map_err(FfiError::storage)?;
         }
@@ -900,18 +917,18 @@ impl KotodamaEngine {
         if is_placement_check {
             if placement_passed {
                 let _ = guard
-                    .db
+                    .db_mut()?
                     .set_placement_tested_out(true)
                     .map_err(FfiError::storage)?;
             }
         } else {
             let _ = guard
-                .db
+                .db_mut()?
                 .record_completed_daily_lesson(today_local(), minutes_spent)
                 .map_err(FfiError::storage)?;
         }
         let snapshot = guard
-            .db
+            .db()?
             .load_dashboard_snapshot_for_date(today_local())
             .map_err(FfiError::storage)?;
         Ok(dashboard_snapshot_to_ffi(&snapshot))
@@ -1019,9 +1036,12 @@ impl KotodamaEngine {
     pub fn reset_progress(&self) -> Result<FfiDashboardSnapshot, FfiError> {
         let mut guard = self.lock_inner()?;
         let goal = guard.settings.daily_goal;
-        let _ = guard.db.reset_all_progress(goal).map_err(FfiError::storage)?;
+        let _ = guard
+            .db_mut()?
+            .reset_all_progress(goal)
+            .map_err(FfiError::storage)?;
         let snapshot = guard
-            .db
+            .db()?
             .load_dashboard_snapshot_for_date(today_local())
             .map_err(FfiError::storage)?;
         Ok(dashboard_snapshot_to_ffi(&snapshot))
@@ -1049,13 +1069,32 @@ impl KotodamaEngine {
         if guard.audio_cache_dir.is_dir() {
             let _ = fs::remove_dir_all(&guard.audio_cache_dir);
         }
-        let _ = execute_factory_reset(&reset_paths, delete_models).map_err(FfiError::storage)?;
 
-        fs::create_dir_all(&guard.audio_cache_dir).map_err(FfiError::storage)?;
-        if !delete_models {
-            fs::create_dir_all(&guard.models_dir).map_err(FfiError::storage)?;
+        // Drop the SQLite handle before unlinking kotodama.db (required on Windows).
+        guard.db = None;
+        let reset_result =
+            execute_factory_reset(&reset_paths, delete_models).map_err(FfiError::storage);
+
+        if let Err(err) = fs::create_dir_all(&guard.audio_cache_dir).map_err(FfiError::storage) {
+            reset_result?;
+            return Err(err);
         }
-        guard.db = KotodamaDb::open(&guard.db_path).map_err(FfiError::storage)?;
+        if !delete_models
+            && let Err(err) = fs::create_dir_all(&guard.models_dir).map_err(FfiError::storage)
+        {
+            reset_result?;
+            return Err(err);
+        }
+        match KotodamaDb::open(&guard.db_path).map_err(FfiError::storage) {
+            Ok(db) => {
+                guard.db = Some(db);
+                reset_result?;
+            }
+            Err(open_err) => {
+                reset_result?;
+                return Err(open_err);
+            }
+        }
         guard.settings = AppSettings::default();
         guard.mobile_prefs = MobilePrefs::default();
         Ok(())
@@ -1065,7 +1104,7 @@ impl KotodamaEngine {
     pub fn export_progress_json(&self, output_path: String) -> Result<String, FfiError> {
         let guard = self.lock_inner()?;
         let path = PathBuf::from(output_path.trim());
-        let _ = export_db_to_json(&guard.db, &path).map_err(FfiError::storage)?;
+        let _ = export_db_to_json(guard.db()?, &path).map_err(FfiError::storage)?;
         Ok(path.display().to_string())
     }
 
@@ -1073,7 +1112,7 @@ impl KotodamaEngine {
     pub fn export_progress_csv(&self, output_dir: String) -> Result<Vec<String>, FfiError> {
         let guard = self.lock_inner()?;
         let dir = PathBuf::from(output_dir.trim());
-        let report = export_db_to_csv_directory(&guard.db, &dir).map_err(FfiError::storage)?;
+        let report = export_db_to_csv_directory(guard.db()?, &dir).map_err(FfiError::storage)?;
         Ok(vec![
             report.reviews_path.display().to_string(),
             report.kana_confusion_path.display().to_string(),
@@ -1096,7 +1135,13 @@ impl KotodamaEngine {
         let info = parse_qr_payload(&qr_json)?;
         let base_url = format_base_url(&info.host, info.port)?;
         let guard = self.lock_inner()?;
-        pair_with_desktop(&guard.db, &guard.pairing_path, &base_url, &info.token, &device_name)
+        pair_with_desktop(
+            guard.db()?,
+            &guard.pairing_path,
+            &base_url,
+            &info.token,
+            &device_name,
+        )
     }
 
     /// Pairs this mobile device using manually entered Desktop host, port, and one-time token.
@@ -1109,7 +1154,13 @@ impl KotodamaEngine {
     ) -> Result<FfiPairedHostInfo, FfiError> {
         let base_url = format_base_url(&host, port)?;
         let guard = self.lock_inner()?;
-        pair_with_desktop(&guard.db, &guard.pairing_path, &base_url, &token, &device_name)
+        pair_with_desktop(
+            guard.db()?,
+            &guard.pairing_path,
+            &base_url,
+            &token,
+            &device_name,
+        )
     }
 
     /// Clears the saved Kotodama Desktop pairing credentials on this device.
@@ -1126,7 +1177,7 @@ impl KotodamaEngine {
         let mut guard = self.lock_inner()?;
         let pairing_path = guard.pairing_path.clone();
         let audio_cache_dir = guard.audio_cache_dir.clone();
-        run_full_sync(&mut guard.db, &pairing_path, &audio_cache_dir)
+        run_full_sync(guard.db_mut()?, &pairing_path, &audio_cache_dir)
     }
 }
 
