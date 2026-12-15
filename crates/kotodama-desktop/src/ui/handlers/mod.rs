@@ -51,6 +51,7 @@ pub(super) fn persist_or_fallback_deck_sync_with_cache(
         let mut db = KotodamaDb::open(path)?;
         let sync_report = db.sync_imported_deck_with_audio_cache(config, cards, &report, audio_cache)?;
         *cards = db.load_imported_cards(&config.deck_name)?;
+        let _ = db.index_byor_corpus_for_deck(&config.deck_name, cards);
         Ok(sync_report)
     } else {
         Ok(DeckSyncReport {

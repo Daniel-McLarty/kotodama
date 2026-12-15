@@ -168,6 +168,7 @@ impl KotodamaApp {
                 phoneme_model_status: &self.phoneme_model_status,
                 skill_profile: &self.skill_profile,
                 daily_lesson: self.daily_lesson.as_ref(),
+                is_deck_processing: self.is_deck_processing(),
                 resolved_theme,
             }),
             NavTab::Learn => learn::view(LearnViewContext {
@@ -304,15 +305,17 @@ impl KotodamaApp {
     }
 
     fn render_sidebar(&self, colors: &'static ThemeTokens) -> Element<'_, Message> {
+        let locked = self.is_deck_processing();
         let nav_buttons = NavTab::ALL.iter().fold(column![].spacing(8), |col, &tab| {
             let is_active = tab == self.active_tab;
-            col.push(
-                button(text(tab.label()).size(15))
-                    .width(Length::Fill)
-                    .padding([12, 14])
-                    .style(theme::nav_button_style(is_active))
-                    .on_press(Message::SelectTab(tab)),
-            )
+            let mut btn = button(text(tab.label()).size(15))
+                .width(Length::Fill)
+                .padding([12, 14])
+                .style(theme::nav_button_style(is_active));
+            if !locked {
+                btn = btn.on_press(Message::SelectTab(tab));
+            }
+            col.push(btn)
         });
 
         let streak_days = self.streak.current_streak_days;

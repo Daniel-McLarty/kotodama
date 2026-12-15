@@ -27,6 +27,9 @@ impl KotodamaApp {
     ) -> ControlFlow<Task<Message>, Message> {
         match message {
             Message::SelectTab(tab) => {
+                if self.is_deck_processing() {
+                    return ControlFlow::Break(Task::none());
+                }
                 self.reconcile_local_date_rollover(Local::now().date_naive());
                 if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
                     self.stop_mic_activity();

@@ -75,6 +75,54 @@ pub(super) fn render_lesson_header<'a>(
     .into()
 }
 
+fn render_phrase_callout<'a>(
+    phrase: &'a str,
+    sentence: Option<&'a str>,
+    colors: &'static ThemeTokens,
+) -> Element<'a, Message> {
+    let mut col = column![
+        row![
+            text("Target phrase:")
+                .size(12)
+                .color(colors.text_muted),
+            container(text(phrase).size(14).color(colors.coral_text))
+                .padding([3, 10])
+                .style(theme::badge_style(colors.coral_soft, colors.coral)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(6);
+
+    if let Some(sent) = sentence.filter(|s| !s.trim().is_empty()) {
+        if let Some(idx) = sent.find(phrase) {
+            let before = &sent[..idx];
+            let after = &sent[idx + phrase.len()..];
+            let mut line = row![].spacing(4).align_y(Alignment::Center);
+            if !before.is_empty() {
+                line = line.push(text(before).size(14).color(colors.text_muted));
+            }
+            line = line.push(
+                container(text(phrase).size(14).color(colors.coral_text))
+                    .padding([2, 8])
+                    .style(theme::badge_style(colors.coral_soft, colors.coral)),
+            );
+            if !after.is_empty() {
+                line = line.push(text(after).size(14).color(colors.text_muted));
+            }
+            col = col.push(line);
+        } else {
+            col = col.push(text(sent).size(13).color(colors.text_muted));
+        }
+    }
+
+    container(col)
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(theme::badge_style(colors.card_surface, colors.border))
+        .into()
+}
+
 pub(super) fn render_teaching_step<'a>(
     state: &'a PracticeState,
     step: &'a TeachingStepState,
@@ -135,6 +183,14 @@ pub(super) fn render_teaching_step<'a>(
                 .padding([5, 12])
                 .style(theme::badge_style(colors.coral_soft, colors.coral)),
         );
+
+        if let Some(phrase) = info.highlighted_phrase.as_deref() {
+            example_col = example_col.push(render_phrase_callout(
+                phrase,
+                info.sentence_context.as_deref(),
+                colors,
+            ));
+        }
 
         let shape = PitchShapeData {
             word: None,
@@ -322,16 +378,32 @@ pub(super) fn render_listening_quiz_step<'a>(
                 })
                 .size(16)
                 .color(colors.text_muted),
-                text(&question.word).size(28).color(colors.text_primary),
+                text(
+                    question
+                        .highlighted_phrase
+                        .as_deref()
+                        .unwrap_or(question.word.as_str())
+                )
+                .size(28)
+                .color(colors.text_primary),
             ]
             .spacing(4),
             space().width(Length::Fill),
             play_btn,
         ]
         .align_y(Alignment::Center),
-        choices_col,
     ]
     .spacing(14);
+
+    if let Some(phrase) = question.highlighted_phrase.as_deref() {
+        card_col = card_col.push(render_phrase_callout(
+            phrase,
+            question.sentence_context.as_deref(),
+            colors,
+        ));
+    }
+
+    card_col = card_col.push(choices_col);
 
     if let Some(err) = &step.reference_audio_error {
         card_col = card_col.push(

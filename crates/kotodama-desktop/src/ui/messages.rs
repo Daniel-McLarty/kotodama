@@ -237,6 +237,8 @@ pub enum Message {
     PracticePlayUserTake,
     /// Plays native reference and user take back-to-back for A/B comparison.
     PracticePlayAbComparison,
+    /// Switches the speaking feedback pitch contour graph between actual timing and aligned overlay.
+    PracticeSetPitchContourTimingMode(crate::ui::practice::PitchContourTimingMode),
     /// Receives completion notification for playing the user's recorded take.
     PracticeUserTakePlaybackFinished(Result<(), String>),
     /// Dispatches a keyboard shortcut captured while the Practice tab is active.

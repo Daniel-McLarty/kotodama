@@ -7,6 +7,7 @@ mod lobby;
 mod speaking;
 pub mod state;
 
+pub use contour::PitchContourTimingMode;
 pub use state::{LessonStep, PracticePhase, PracticeState};
 
 use iced::keyboard::key::Named;
@@ -33,6 +34,7 @@ pub struct PracticeViewContext<'a> {
     pub phoneme_model_status: &'a PhonemeModelStatus,
     pub skill_profile: &'a LearnerSkillProfile,
     pub daily_lesson: Option<&'a DailyLessonPlan>,
+    pub is_deck_processing: bool,
     pub resolved_theme: ResolvedTheme,
 }
 
@@ -350,7 +352,10 @@ mod tests {
     use iced::Rectangle;
     use iced::keyboard::key::{Code, Physical};
 
-    use super::contour::{compute_semitone_bounds, map_contour_points};
+    use super::contour::{
+        PitchContourTimingMode, compute_semitone_bounds, map_contour_points,
+        map_contour_points_on_timeline,
+    };
     use super::speaking::render_pitch_panel;
     use super::state::SpeakingStepState;
     use super::*;
@@ -483,6 +488,8 @@ mod tests {
             target_skill: SkillKey::ProductionNakadaka,
             perception: None,
             teaching: None,
+            audio_slice_ms: None,
+            phrase_slice: None,
         };
         let mut step = SpeakingStepState::from_item(&item, LessonBlockKind::BlockedProduction, false);
 
@@ -579,9 +586,30 @@ mod tests {
             });
 
             for resolved in [ResolvedTheme::Light, ResolvedTheme::Dark] {
-                let _panel = render_pitch_panel(&step, resolved, theme::tokens(resolved));
+                for timing_mode in [
+                    PitchContourTimingMode::ActualTiming,
+                    PitchContourTimingMode::AlignedToNative,
+                ] {
+                    let _panel =
+                        render_pitch_panel(&step, timing_mode, resolved, theme::tokens(resolved));
+                }
             }
         }
+
+        // ActualTiming preserves proportional real-time duration vs. stretched AlignedToNative.
+        let plot = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let short_user = vec![Some(0.0); 5];
+        let actual_pts = map_contour_points_on_timeline(&short_user, 10, plot, -6.0, 6.0);
+        let aligned_pts = map_contour_points(&short_user, plot, -6.0, 6.0);
+        let actual_end_x = actual_pts[0].last().expect("actual point").x;
+        let aligned_end_x = aligned_pts[0].last().expect("aligned point").x;
+        assert!(actual_end_x < 60.0, "expected unwarped user curve to end mid-plot, got {actual_end_x}");
+        assert!((aligned_end_x - 100.0).abs() < 1e-4);
         Ok(())
     }
 }

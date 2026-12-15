@@ -11,6 +11,8 @@ use kotodama_core::models::{
 use kotodama_core::scoring::card_targets::resolve_card_mora_target;
 use kotodama_core::scoring::mora::segment_kana_into_morae;
 
+use super::contour::PitchContourTimingMode;
+
 pub(crate) const COUNTDOWN_TOTAL_BEATS: u8 = 3;
 pub(crate) const COUNTDOWN_BEAT_MS: u64 = 500;
 
@@ -447,6 +449,7 @@ pub struct PracticeState {
     pub is_focused_practice: bool,
     pub placement_correct_count: usize,
     pub shadow_auto_record: bool,
+    pub pitch_contour_timing_mode: PitchContourTimingMode,
     pub card_generation: u64,
     pub take_generation: u64,
     pub session_elapsed_ms: u64,
@@ -466,6 +469,7 @@ impl Default for PracticeState {
             is_focused_practice: false,
             placement_correct_count: 0,
             shadow_auto_record: true,
+            pitch_contour_timing_mode: PitchContourTimingMode::ActualTiming,
             card_generation: 0,
             take_generation: 0,
             session_elapsed_ms: 0,
@@ -758,7 +762,11 @@ mod tests {
                                 ("ら".to_string(), true, false),
                             ],
                             canonical_kana: "さくら".to_string(),
+                            highlighted_phrase: None,
+                            sentence_context: None,
                         }),
+                        audio_slice_ms: None,
+                        phrase_slice: None,
                     }],
                 },
                 LessonBlock {
@@ -780,8 +788,12 @@ mod tests {
                             correct_pattern: PitchPatternKind::Heiban,
                             options: Vec::new(),
                             target_skill: SkillKey::PerceptionFlatIsolated,
+                            highlighted_phrase: None,
+                            sentence_context: None,
                         }),
                         teaching: None,
+                        audio_slice_ms: None,
+                        phrase_slice: None,
                     }],
                 },
                 LessonBlock {
@@ -796,6 +808,8 @@ mod tests {
                         target_skill: SkillKey::ProductionHeiban,
                         perception: None,
                         teaching: None,
+                        audio_slice_ms: None,
+                        phrase_slice: None,
                     }],
                 },
                 LessonBlock {
@@ -810,6 +824,8 @@ mod tests {
                         target_skill: SkillKey::RhythmDurationAccuracy,
                         perception: None,
                         teaching: None,
+                        audio_slice_ms: None,
+                        phrase_slice: None,
                     }],
                 },
             ],
@@ -862,6 +878,8 @@ mod tests {
             target_skill: SkillKey::ProductionHeiban,
             perception: None,
             teaching: None,
+            audio_slice_ms: None,
+            phrase_slice: None,
         };
         let mut speaking =
             SpeakingStepState::from_item(&item, LessonBlockKind::BlockedProduction, true);

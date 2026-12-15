@@ -424,6 +424,7 @@ fn render_skill_mastery_card<'a>(
     let pitch_pct = profile.category_mastery(SkillCategory::PitchProduction);
     let rhythm_pct = profile.category_mastery(SkillCategory::MoraRhythm);
 
+    let (passed, _) = profile.perception_totals();
     let gate_badge = if profile.is_production_unlocked() {
         container(
             text("Speaking Unlocked")
@@ -434,7 +435,7 @@ fn render_skill_mastery_card<'a>(
         .style(theme::badge_style(colors.sage_soft, colors.sage))
     } else {
         container(
-            text("Listening Stage (< 85%)")
+            text(format!("Listening Stage ({passed}/100 passed)"))
                 .size(12)
                 .color(colors.amber),
         )

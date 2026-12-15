@@ -253,14 +253,25 @@ impl KotodamaApp {
                             cards,
                             sync_report,
                             "Audio Quality Warnings Detected",
-                            "Use Auto-Exclude Invalid Audio Cards below or click Continue to Practice.",
+                            "Use Skip Invalid Audio Cards below or click Done when finished.",
                         );
+                        let verification_task = self.launch_background_reference_verification();
+                        if self.bg_verification_progress.is_some() {
+                            self.show_setup_modal = true;
+                            self.auto_close_setup_after_verification = !has_issues;
+                            return ControlFlow::Break(Task::batch([
+                                verification_task,
+                                self.launch_daily_lesson_refresh(),
+                            ]));
+                        }
+                        self.auto_close_setup_after_verification = false;
                         if !has_issues {
                             self.show_setup_modal = false;
                         }
-                        return ControlFlow::Break(self.launch_background_reference_verification());
+                        return ControlFlow::Break(self.launch_daily_lesson_refresh());
                     }
                     Err(err_msg) => {
+                        self.auto_close_setup_after_verification = false;
                         self.report_error_message(
                             "Deck Import Failed",
                             err_msg,
@@ -275,7 +286,10 @@ impl KotodamaApp {
                 self.show_setup_modal = true;
             }
             Message::CloseSetupModal => {
-                self.show_setup_modal = false;
+                if !self.is_deck_processing() {
+                    self.auto_close_setup_after_verification = false;
+                    self.show_setup_modal = false;
+                }
             }
             Message::SyncActiveDeckFromAnki => {
                 return ControlFlow::Break(self.launch_sync_active_deck());
@@ -297,16 +311,26 @@ impl KotodamaApp {
                             config.source.set_media_dir(dir.clone());
                             self.setup_state.media_dir_input = dir.display().to_string();
                         }
-                        self.apply_deck_import_or_sync_outcome(
+                        let has_issues = self.apply_deck_import_or_sync_outcome(
                             config,
                             cards,
                             sync_report,
                             "Audio Quality Warnings Detected During Sync",
-                            "Open Manage / Re-import Deck or Excluded Cards below to auto-exclude flagged clips.",
+                            "Open Manage / Re-import Deck or Excluded Cards below to skip flagged clips.",
                         );
-                        return ControlFlow::Break(self.launch_background_reference_verification());
+                        let verification_task = self.launch_background_reference_verification();
+                        if self.bg_verification_progress.is_some() {
+                            self.show_setup_modal = true;
+                            self.auto_close_setup_after_verification = !has_issues;
+                            return ControlFlow::Break(Task::batch([
+                                verification_task,
+                                self.launch_daily_lesson_refresh(),
+                            ]));
+                        }
+                        return ControlFlow::Break(self.launch_daily_lesson_refresh());
                     }
                     Err(err_msg) => {
+                        self.auto_close_setup_after_verification = false;
                         self.report_error_message(
                             "Deck Sync Failed",
                             err_msg,
@@ -321,9 +345,12 @@ impl KotodamaApp {
             Message::BackgroundVerificationCompleted(result) => {
                 self.bg_verification_progress = None;
                 self.bg_verification_cancel = None;
+                let auto_close = std::mem::take(&mut self.auto_close_setup_after_verification);
+                let mut auto_excluded = 0usize;
                 if let Ok(outcome) = result
                     && outcome.auto_excluded_cards > 0
                 {
+                    auto_excluded = outcome.auto_excluded_cards;
                     self.refresh_exclusions_from_db();
                     if let Some(db_path) = self.resolve_db_path_opt()
                         && let Ok(db) = KotodamaDb::open(&db_path)
@@ -334,11 +361,17 @@ impl KotodamaApp {
                     self.report_warning(
                         "Reference Audio Exclusions Updated",
                         format!(
-                            "Background check flagged {} card(s) with mismatched or unvoiced reference audio in '{}'.",
+                            "Verification skipped {} card(s) with mismatched or unvoiced recordings in '{}'.",
                             outcome.auto_excluded_cards, outcome.deck_name
                         ),
-                        Some("You can inspect or restore excluded cards in Settings.".to_string()),
+                        Some("You can inspect or restore skipped cards in Settings.".to_string()),
                     );
+                }
+                if auto_close && auto_excluded == 0 && !self.is_deck_processing() {
+                    self.show_setup_modal = false;
+                }
+                if self.deck_workspace.active_deck.is_some() {
+                    return ControlFlow::Break(self.launch_daily_lesson_refresh());
                 }
             }
             Message::ToggleAutoSyncOnLaunch(enabled) => {
@@ -774,6 +807,11 @@ impl KotodamaApp {
         self.bg_verification_cancel = Some(cancel);
 
         let mut cards = self.loaded_cards.clone();
+        self.bg_verification_progress = Some(ImportProgress {
+            stage_label: "Verifying reference audio...".to_string(),
+            completed: 0,
+            total: cards.len(),
+        });
 
         let stream = iced::stream::channel(32, async move |mut tx| {
             let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<ImportProgress>();
@@ -834,7 +872,7 @@ impl KotodamaApp {
                     &mut report,
                     Some(cancel_worker.as_ref()),
                     |completed, total| {
-                        if completed == total || completed == 0 || completed.is_multiple_of(4) {
+                        if completed == total || completed == 0 || completed <= 10 || completed.is_multiple_of(2) {
                             let _ = prog_tx.send(ImportProgress {
                                 stage_label: "Verifying reference audio...".to_string(),
                                 completed,
@@ -901,7 +939,7 @@ fn fast_validate_and_sync_deck(
                 &existing_audio_cache,
                 |completed, total| {
                     on_progress(ImportProgress {
-                        stage_label: "Validating audio files...".to_string(),
+                        stage_label: "Checking audio files...".to_string(),
                         completed,
                         total,
                     });
@@ -919,7 +957,7 @@ fn fast_validate_and_sync_deck(
     };
 
     on_progress(ImportProgress {
-        stage_label: "Saving deck to SQLite...".to_string(),
+        stage_label: "Indexing cards...".to_string(),
         completed: 0,
         total: 1,
     });
@@ -935,7 +973,7 @@ fn fast_validate_and_sync_deck(
         &new_audio_cache,
     )?;
     on_progress(ImportProgress {
-        stage_label: "Saving deck to SQLite...".to_string(),
+        stage_label: "Indexing cards...".to_string(),
         completed: 1,
         total: 1,
     });

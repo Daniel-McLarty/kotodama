@@ -14,6 +14,26 @@ use kotodama_core::models::ResolvedTheme;
 use crate::ui::Message;
 use crate::ui::theme;
 
+/// Selects how the live pitch contour horizontal time axis aligns the user's take with native audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PitchContourTimingMode {
+    /// Plots unwarped `F0` frames at real elapsed time from speech onset (`t = 0`) so duration diffs remain visible.
+    #[default]
+    ActualTiming,
+    /// Uses dynamic time warping / mora alignment to stretch the user curve onto the native timeline.
+    AlignedToNative,
+}
+
+impl PitchContourTimingMode {
+    /// Human-readable pill label for the pitch contour timing toggle.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ActualTiming => "Actual Timing",
+            Self::AlignedToNative => "Aligned to Native",
+        }
+    }
+}
+
 pub(crate) fn compute_semitone_bounds(
     reference: &[Option<f32>],
     user: &[Option<f32>],
@@ -81,8 +101,23 @@ fn trim_shared_outer_unvoiced<'a>(
     }
 }
 
-pub(crate) fn map_contour_points(
+fn trim_outer_unvoiced(contour: &[Option<f32>]) -> &[Option<f32>] {
+    let Some(first) = contour.iter().position(|v| v.is_some_and(f32::is_finite)) else {
+        return &[];
+    };
+    let Some(last) = contour.iter().rposition(|v| v.is_some_and(f32::is_finite)) else {
+        return &[];
+    };
+    if first <= last {
+        &contour[first..=last]
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn map_contour_points_on_timeline(
     contour: &[Option<f32>],
+    total_frames: usize,
     plot: Rectangle,
     min_st: f32,
     max_st: f32,
@@ -99,12 +134,12 @@ pub(crate) fn map_contour_points(
 
     let mut segments: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
-    let last_idx = contour.len().saturating_sub(1);
+    let last_idx = total_frames.max(contour.len()).saturating_sub(1);
 
     for (idx, value) in contour.iter().enumerate() {
         match value.filter(|v| v.is_finite()) {
             Some(st) => {
-                let x = if contour.len() == 1 {
+                let x = if last_idx == 0 {
                     plot.x + plot.width * 0.5
                 } else {
                     plot.x + (idx as f32 / last_idx as f32) * plot.width
@@ -128,6 +163,15 @@ pub(crate) fn map_contour_points(
     segments
 }
 
+pub(crate) fn map_contour_points(
+    contour: &[Option<f32>],
+    plot: Rectangle,
+    min_st: f32,
+    max_st: f32,
+) -> Vec<Vec<Point>> {
+    map_contour_points_on_timeline(contour, contour.len(), plot, min_st, max_st)
+}
+
 #[derive(Default)]
 pub(crate) struct PitchCanvasState {
     cache: canvas::Cache,
@@ -136,11 +180,13 @@ pub(crate) struct PitchCanvasState {
 
 fn pitch_contour_cache_key(
     resolved_theme: ResolvedTheme,
+    timing_mode: PitchContourTimingMode,
     reference_semitones: &[Option<f32>],
     user_semitones: &[Option<f32>],
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     resolved_theme.hash(&mut hasher);
+    timing_mode.hash(&mut hasher);
     reference_semitones.len().hash(&mut hasher);
     for val in reference_semitones {
         val.map(f32::to_bits).hash(&mut hasher);
@@ -155,6 +201,7 @@ fn pitch_contour_cache_key(
 pub(crate) struct PitchContourProgram<'a> {
     pub reference_semitones: &'a [Option<f32>],
     pub user_semitones: &'a [Option<f32>],
+    pub timing_mode: PitchContourTimingMode,
     pub resolved_theme: ResolvedTheme,
 }
 
@@ -171,6 +218,7 @@ impl canvas::Program<Message> for PitchContourProgram<'_> {
     ) -> Vec<canvas::Geometry> {
         let key = pitch_contour_cache_key(
             self.resolved_theme,
+            self.timing_mode,
             self.reference_semitones,
             self.user_semitones,
         );
@@ -200,7 +248,7 @@ impl canvas::Program<Message> for PitchContourProgram<'_> {
             let left_pad = 44.0_f32;
             let right_pad = 16.0_f32;
             let top_pad = 16.0_f32;
-            let bottom_pad = 16.0_f32;
+            let bottom_pad = 24.0_f32;
             let plot = Rectangle {
                 x: left_pad,
                 y: top_pad,
@@ -257,10 +305,39 @@ impl canvas::Program<Message> for PitchContourProgram<'_> {
                 });
             }
 
-            let (trimmed_ref, trimmed_user) =
-                trim_shared_outer_unvoiced(self.reference_semitones, self.user_semitones);
-            let ref_segments = map_contour_points(trimmed_ref, plot, min_st, max_st);
-            let user_segments = map_contour_points(trimmed_user, plot, min_st, max_st);
+            let (ref_segments, user_segments, timeline_frames) = match self.timing_mode {
+                PitchContourTimingMode::ActualTiming => {
+                    let trimmed_ref = trim_outer_unvoiced(self.reference_semitones);
+                    let trimmed_user = trim_outer_unvoiced(self.user_semitones);
+                    let shared_frames = trimmed_ref.len().max(trimmed_user.len());
+                    (
+                        map_contour_points_on_timeline(
+                            trimmed_ref,
+                            shared_frames,
+                            plot,
+                            min_st,
+                            max_st,
+                        ),
+                        map_contour_points_on_timeline(
+                            trimmed_user,
+                            shared_frames,
+                            plot,
+                            min_st,
+                            max_st,
+                        ),
+                        (shared_frames > 1).then_some(shared_frames),
+                    )
+                }
+                PitchContourTimingMode::AlignedToNative => {
+                    let (trimmed_ref, trimmed_user) =
+                        trim_shared_outer_unvoiced(self.reference_semitones, self.user_semitones);
+                    (
+                        map_contour_points(trimmed_ref, plot, min_st, max_st),
+                        map_contour_points(trimmed_user, plot, min_st, max_st),
+                        None,
+                    )
+                }
+            };
 
             if ref_segments.is_empty() && user_segments.is_empty() {
                 frame.fill_text(canvas::Text {
@@ -275,6 +352,28 @@ impl canvas::Program<Message> for PitchContourProgram<'_> {
             } else {
                 draw_contour_segments(frame, &ref_segments, colors.sage, 2.8);
                 draw_contour_segments(frame, &user_segments, colors.coral, 3.0);
+                if let Some(frames) = timeline_frames {
+                    let total_secs = (frames.saturating_sub(1) as f32 * 10.0) / 1000.0;
+                    let axis_y = plot.y + plot.height + 10.0;
+                    frame.fill_text(canvas::Text {
+                        content: "0.0s".to_string(),
+                        position: Point::new(plot.x, axis_y),
+                        color: colors.text_muted,
+                        size: Pixels(10.0),
+                        align_x: TextAlignment::Left,
+                        align_y: Vertical::Center,
+                        ..canvas::Text::default()
+                    });
+                    frame.fill_text(canvas::Text {
+                        content: format!("{total_secs:.2}s"),
+                        position: Point::new(plot.x + plot.width, axis_y),
+                        color: colors.text_muted,
+                        size: Pixels(10.0),
+                        align_x: TextAlignment::Right,
+                        align_y: Vertical::Center,
+                        ..canvas::Text::default()
+                    });
+                }
             }
         });
 

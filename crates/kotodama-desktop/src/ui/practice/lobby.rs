@@ -22,9 +22,10 @@ pub(super) fn render_lobby<'a>(
         ctx.streak,
         ctx.skill_profile,
         ctx.daily_lesson,
+        ctx.is_deck_processing,
         colors,
     );
-    let focused_card = render_focused_practice_card(ctx.deck_info, colors);
+    let focused_card = render_focused_practice_card(ctx.deck_info, ctx.is_deck_processing, colors);
     let controls_card = render_controls_and_shortcuts_card(ctx, colors);
 
     let mut root = column![learning_path, todays_lesson];
@@ -43,6 +44,7 @@ fn render_todays_lesson_card<'a>(
     streak: &'a DailyStreak,
     skill_profile: &'a LearnerSkillProfile,
     daily_lesson: Option<&'a DailyLessonPlan>,
+    is_deck_processing: bool,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
     let stage_badge = if skill_profile.is_production_unlocked() {
@@ -165,28 +167,32 @@ fn render_todays_lesson_card<'a>(
         let mut start_btn = button(text("Start Today's Lesson").size(14))
             .padding([10, 20])
             .style(theme::primary_button_style);
-        if daily_lesson.is_some() {
-            start_btn = start_btn.on_press(Message::StartDailyLesson);
-        } else {
-            start_btn = start_btn.on_press(Message::LoadDailyLesson);
+        if !is_deck_processing {
+            if daily_lesson.is_some() {
+                start_btn = start_btn.on_press(Message::StartDailyLesson);
+            } else {
+                start_btn = start_btn.on_press(Message::LoadDailyLesson);
+            }
         }
         actions = actions.push(start_btn);
 
         if !skill_profile.is_production_unlocked() && daily_lesson.is_some() {
-            actions = actions.push(
-                button(text("Take Placement Check").size(14))
-                    .padding([10, 16])
-                    .style(theme::secondary_button_style)
-                    .on_press(Message::StartPlacementCheck),
-            );
+            let mut placement_btn = button(text("Take Placement Check").size(14))
+                .padding([10, 16])
+                .style(theme::secondary_button_style);
+            if !is_deck_processing {
+                placement_btn = placement_btn.on_press(Message::StartPlacementCheck);
+            }
+            actions = actions.push(placement_btn);
         }
     } else {
-        actions = actions.push(
-            button(text("Open Deck Setup").size(14))
-                .padding([10, 18])
-                .style(theme::primary_button_style)
-                .on_press(Message::OpenSetupModal),
-        );
+        let mut setup_btn = button(text("Open Deck Setup").size(14))
+            .padding([10, 18])
+            .style(theme::primary_button_style);
+        if !is_deck_processing {
+            setup_btn = setup_btn.on_press(Message::OpenSetupModal);
+        }
+        actions = actions.push(setup_btn);
     }
     body = body.push(actions);
 
@@ -199,10 +205,10 @@ fn render_todays_lesson_card<'a>(
 
 fn render_focused_practice_card<'a>(
     deck_info: PracticeDeckStatus,
+    is_deck_processing: bool,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
-    let mut drills_row = row![].spacing(10).align_y(Alignment::Center);
-    for kind in FocusedPracticeKind::ALL {
+    let make_drill_button = |kind: FocusedPracticeKind| -> Element<'a, Message> {
         let mut btn = button(
             column![
                 text(kind.label()).size(14).color(colors.text_primary),
@@ -213,10 +219,22 @@ fn render_focused_practice_card<'a>(
         .width(Length::Fill)
         .padding(14)
         .style(theme::secondary_button_style);
-        if deck_info.has_deck {
+        if deck_info.has_deck && !is_deck_processing {
             btn = btn.on_press(Message::StartFocusedPractice(kind));
         }
-        drills_row = drills_row.push(btn);
+        btn.into()
+    };
+
+    let mut drills_col = column![].spacing(10);
+    for chunk in FocusedPracticeKind::ALL.chunks(3) {
+        let mut drills_row = row![].spacing(10).align_y(Alignment::Center);
+        for &kind in chunk {
+            drills_row = drills_row.push(make_drill_button(kind));
+        }
+        for _ in chunk.len()..3 {
+            drills_row = drills_row.push(space().width(Length::Fill));
+        }
+        drills_col = drills_col.push(drills_row);
     }
 
     container(
@@ -229,10 +247,10 @@ fn render_focused_practice_card<'a>(
                     .color(colors.text_muted),
             ]
             .align_y(Alignment::Center),
-            text("Choose a targeted drill anytime to sharpen listening, mora rhythm, sentence flow, or tricky sounds.")
+            text("Choose a targeted drill anytime to sharpen listening, pitch patterns, mora rhythm, sentence flow, or tricky sounds.")
                 .size(13)
                 .color(colors.text_muted),
-            drills_row,
+            drills_col,
         ]
         .spacing(12),
     )

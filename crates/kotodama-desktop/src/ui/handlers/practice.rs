@@ -65,6 +65,9 @@ impl KotodamaApp {
                 }
             },
             Message::StartDailyLesson => {
+                if self.is_deck_processing() {
+                    return ControlFlow::Break(Task::none());
+                }
                 if let Some(plan) = self.daily_lesson.clone() {
                     self.stop_practice_audio_and_countdown();
                     self.practice_state
@@ -74,9 +77,15 @@ impl KotodamaApp {
                 return ControlFlow::Break(self.launch_daily_lesson_refresh());
             }
             Message::StartFocusedPractice(kind) => {
+                if self.is_deck_processing() {
+                    return ControlFlow::Break(Task::none());
+                }
                 return ControlFlow::Break(self.handle_start_focused_practice(kind));
             }
             Message::StartPlacementCheck => {
+                if self.is_deck_processing() {
+                    return ControlFlow::Break(Task::none());
+                }
                 let active_cards: Vec<AnkiCard> = self
                     .active_practice_cards()
                     .into_iter()
@@ -594,6 +603,9 @@ impl KotodamaApp {
                     Message::AbPlaybackFinished,
                 ));
             }
+            Message::PracticeSetPitchContourTimingMode(mode) => {
+                self.practice_state.pitch_contour_timing_mode = mode;
+            }
             Message::PracticeUserTakePlaybackFinished(result) => {
                 if let Some(speaking) = self
                     .practice_state
@@ -757,14 +769,17 @@ impl KotodamaApp {
     }
 
     pub(super) fn launch_reference_decode_task(&mut self) -> Task<Message> {
-        let Some(card) = self.practice_state.current_card().cloned() else {
+        let Some(item) = self.practice_state.current_lesson_item().cloned() else {
             return Task::none();
         };
+        let card = item.card;
         let generation = self.practice_state.card_generation;
         let clip = self.practice_state.target_clip();
         let media_dir = self.resolve_active_media_dir();
         let db_path = self.resolve_db_path_opt();
         let scorer = self.phoneme_scorer.clone();
+        let audio_slice_ms = item.audio_slice_ms;
+        let phrase_slice = item.phrase_slice;
         let path_result = self.resolve_practice_card_audio_path(&card, clip);
 
         match path_result {
@@ -781,6 +796,8 @@ impl KotodamaApp {
                             media_dir,
                             db_path,
                             scorer,
+                            audio_slice_ms,
+                            phrase_slice,
                         )
                     }),
                     move |result| Message::PracticeReferenceDecoded { generation, result },
@@ -796,9 +813,10 @@ impl KotodamaApp {
     }
 
     fn handle_practice_play_reference(&mut self) -> Task<Message> {
-        let Some(card) = self.practice_state.current_card().cloned() else {
+        let Some(item) = self.practice_state.current_lesson_item().cloned() else {
             return Task::none();
         };
+        let card = item.card;
         let generation = self.practice_state.card_generation;
         let speed = self.settings.playback_speed;
         let clip = self.practice_state.target_clip();
@@ -818,6 +836,9 @@ impl KotodamaApp {
             );
         }
 
+        let audio_slice_ms = (clip == PracticeTargetClip::Sentence)
+            .then_some(item.audio_slice_ms)
+            .flatten();
         let path_result = self.resolve_practice_card_audio_path(&card, clip);
         match path_result {
             Ok(audio_path) => {
@@ -825,7 +846,17 @@ impl KotodamaApp {
                     step.set_is_playing_reference(true);
                 }
                 Task::perform(
-                    run_blocking(move || playback::play_audio_file_at_speed(&audio_path, speed)),
+                    run_blocking(move || {
+                        if let Some((start_ms, end_ms)) = audio_slice_ms {
+                            let full = playback::decode_audio_file(&audio_path)?;
+                            let sliced = kotodama_core::audio::decode::slice_decoded_audio_ms(
+                                &full, start_ms, end_ms,
+                            );
+                            playback::play_decoded_audio(sliced, speed)
+                        } else {
+                            playback::play_audio_file_at_speed(&audio_path, speed)
+                        }
+                    }),
                     move |result| Message::PracticeReferencePlaybackFinished { generation, result },
                 )
             }
@@ -1164,6 +1195,7 @@ pub(crate) fn practice_keyboard_event(
     practice::map_key_to_shortcut(&key, physical_key, modifiers).map(Message::PracticeKeyShortcut)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_reference_with_contour_and_verify(
     audio_path: &Path,
     mut card: AnkiCard,
@@ -1171,12 +1203,56 @@ fn decode_reference_with_contour_and_verify(
     media_dir: Option<PathBuf>,
     db_path: Option<PathBuf>,
     scorer: Option<Arc<PhonemeCtcMoraScorer<OrtPhonemeCtcBackend>>>,
+    audio_slice_ms: Option<(f32, f32)>,
+    phrase_slice: Option<kotodama_core::models::WordParticlePhrase>,
 ) -> anyhow::Result<(
     DecodedAudio,
     Option<ReferenceContourPreview>,
     Option<ReferenceVerificationRecord>,
 )> {
-    let decoded = playback::decode_audio_file(audio_path)?;
+    let full_decoded = playback::decode_audio_file(audio_path)?;
+    let mut slice_bounds = (clip == PracticeTargetClip::Sentence)
+        .then_some(audio_slice_ms)
+        .flatten();
+
+    if clip == PracticeTargetClip::Sentence
+        && slice_bounds.is_none()
+        && let Some(phrase) = phrase_slice.as_ref()
+        && let Some(mora_range) = phrase.sentence_mora_range
+        && let Some(active_scorer) = scorer.as_deref()
+        && let Ok(Some(sentence_utt)) =
+            card_targets::resolve_canonical_card_target(&card, PracticeTargetClip::Sentence)
+        && let Ok(Some(spans)) =
+            active_scorer.align_canonical_morae(&sentence_utt, &full_decoded, true)
+        && spans.len() == sentence_utt.morae.len()
+    {
+        slice_bounds = kotodama_core::audio::decode::compute_mora_slice_window_ms(
+            &spans,
+            mora_range,
+            full_decoded.duration_ms() as f32,
+            kotodama_core::audio::decode::WORD_PARTICLE_PRE_PAD_MS,
+            kotodama_core::audio::decode::WORD_PARTICLE_POST_PAD_MS,
+        );
+        if slice_bounds.is_some()
+            && let Some(path) = db_path.as_deref()
+            && let Ok(conn) = KotodamaDb::open(path)
+        {
+            let _ = conn.update_byor_corpus_acoustics(
+                &card.deck_name,
+                card.card_id,
+                None,
+                slice_bounds,
+            );
+        }
+    }
+
+    let decoded = match slice_bounds {
+        Some((start_ms, end_ms)) => {
+            kotodama_core::audio::decode::slice_decoded_audio_ms(&full_decoded, start_ms, end_ms)
+        }
+        None => full_decoded.clone(),
+    };
+
     let contour = dsp::extract_f0_contour(&decoded, &PitchExtractionConfig::default())
         .ok()
         .and_then(|f0| dsp::normalize_to_semitones(&f0).ok())
@@ -1194,7 +1270,7 @@ fn decode_reference_with_contour_and_verify(
                 dir,
                 active_scorer,
                 db.as_ref(),
-                Some(&decoded),
+                Some(&full_decoded),
             );
             if let (Some(rec), Some(conn)) = (record.as_ref(), db.as_mut())
                 && !rec.passed

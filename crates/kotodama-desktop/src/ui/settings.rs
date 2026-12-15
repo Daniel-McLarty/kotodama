@@ -192,14 +192,15 @@ impl KotodamaApp {
         .padding(20)
         .style(theme::card_style);
 
+        let (passed, _attempts) = self.skill_profile.perception_totals();
         let gate_status = if self.skill_profile.is_production_unlocked() {
             if self.skill_profile.placement_tested_out {
-                "Speaking Unlocked (Placement Check Passed)"
+                "Speaking Unlocked (Placement Check Passed)".to_string()
             } else {
-                "Speaking Unlocked (>= 85% Pitch Listening)"
+                "Speaking Unlocked (100+ Listening items at 85%+)".to_string()
             }
         } else {
-            "Listening Stage (< 85%)"
+            format!("Listening Stage ({passed}/100 passed)")
         };
         let mut skill_profile_body = column![
             row![
@@ -586,12 +587,14 @@ impl KotodamaApp {
                             .padding([10, 16])
                             .style(theme::primary_button_style)
                             .on_press_maybe(
-                                (!self.is_syncing_deck).then_some(Message::SyncActiveDeckFromAnki)
+                                (!self.is_deck_processing()).then_some(Message::SyncActiveDeckFromAnki)
                             ),
                         button(text("Manage / Re-import Deck").size(14))
                             .padding([10, 16])
                             .style(theme::secondary_button_style)
-                            .on_press(Message::OpenSetupModal),
+                            .on_press_maybe(
+                                (!self.is_deck_processing()).then_some(Message::OpenSetupModal)
+                            ),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),

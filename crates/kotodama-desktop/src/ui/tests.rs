@@ -619,6 +619,8 @@ fn practice_shortcuts_toggle_blind_speed_and_cancel_countdown() {
                 target_skill: SkillKey::RhythmDurationAccuracy,
                 perception: None,
                 teaching: None,
+                audio_slice_ms: None,
+                phrase_slice: None,
             }],
         }],
     };
@@ -688,6 +690,8 @@ fn practice_daily_goal_minutes_and_lesson_tick_track_time_cleanly() -> anyhow::R
                 target_skill: SkillKey::ProductionAtamadaka,
                 perception: None,
                 teaching: None,
+                audio_slice_ms: None,
+                phrase_slice: None,
             }],
         }],
     };
@@ -729,6 +733,8 @@ fn practice_error_paths_handle_missing_deck_and_failed_takes_gracefully() {
                 target_skill: SkillKey::ProductionHeiban,
                 perception: None,
                 teaching: None,
+                audio_slice_ms: None,
+                phrase_slice: None,
             }],
         }],
     };
@@ -1528,6 +1534,8 @@ fn sentence_audio_with_unannotated_kanji_derives_full_sentence_morae_and_pitch_t
                 target_skill: SkillKey::RhythmDurationAccuracy,
                 perception: None,
                 teaching: None,
+                audio_slice_ms: None,
+                phrase_slice: None,
             }],
         }],
     };
@@ -2161,6 +2169,7 @@ fn daily_lesson_goal_and_perception_flow_update_app_state_cleanly() -> anyhow::R
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         });
     }
     let profile = LearnerSkillProfile::new();
@@ -2250,6 +2259,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
         ByorCorpusEntry {
             deck_name: "Core 2k".to_string(),
@@ -2264,6 +2274,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
         ByorCorpusEntry {
             deck_name: "Core 2k".to_string(),
@@ -2278,6 +2289,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
         ByorCorpusEntry {
             deck_name: "Core 2k".to_string(),
@@ -2292,6 +2304,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
         ByorCorpusEntry {
             deck_name: "Core 2k".to_string(),
@@ -2306,6 +2319,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
         ByorCorpusEntry {
             deck_name: "Core 2k".to_string(),
@@ -2320,6 +2334,7 @@ fn mic_vad_and_record_shortcut_cannot_trigger_outside_speaking_steps() {
             hazards: Vec::new(),
             last_practiced_at_ms: 0,
             practice_count: 0,
+            ..ByorCorpusEntry::default()
         },
     ];
     let profile = LearnerSkillProfile::new();
@@ -2431,7 +2446,11 @@ fn finishing_daily_lesson_enters_lesson_complete_with_zero_fsrs_fallback() -> an
                             ("ら".to_string(), true, false),
                         ],
                         canonical_kana: "さくら".to_string(),
+                        highlighted_phrase: None,
+                        sentence_context: None,
                     }),
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 }],
             },
             LessonBlock {
@@ -2446,6 +2465,8 @@ fn finishing_daily_lesson_enters_lesson_complete_with_zero_fsrs_fallback() -> an
                     target_skill: SkillKey::ProductionNakadaka,
                     perception: None,
                     teaching: None,
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 }],
             },
             LessonBlock {
@@ -2460,6 +2481,8 @@ fn finishing_daily_lesson_enters_lesson_complete_with_zero_fsrs_fallback() -> an
                     target_skill: SkillKey::ProductionNakadaka,
                     perception: None,
                     teaching: None,
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 }],
             },
         ],
@@ -2527,6 +2550,8 @@ fn speaking_step_renders_pitch_contour_mora_clarity_ab_and_controls_across_theme
                 target_skill: SkillKey::ProductionOdaka,
                 perception: None,
                 teaching: None,
+                audio_slice_ms: None,
+                phrase_slice: None,
             }],
         }],
     };
@@ -2598,6 +2623,19 @@ fn speaking_step_renders_pitch_contour_mora_clarity_ab_and_controls_across_theme
         app.settings.theme_preference = pref;
         let _rendered = app.view();
     }
+
+    assert_eq!(
+        app.practice_state.pitch_contour_timing_mode,
+        crate::ui::practice::PitchContourTimingMode::ActualTiming
+    );
+    let _ = app.update(Message::PracticeSetPitchContourTimingMode(
+        crate::ui::practice::PitchContourTimingMode::AlignedToNative,
+    ));
+    assert_eq!(
+        app.practice_state.pitch_contour_timing_mode,
+        crate::ui::practice::PitchContourTimingMode::AlignedToNative
+    );
+    let _aligned_view = app.view();
     Ok(())
 }
 
@@ -2656,5 +2694,53 @@ fn focused_practice_runs_through_lesson_step_state_machine_to_complete() -> anyh
         app.practice_state.active_step(),
         Some(LessonStep::LessonComplete(_))
     ));
+
+    let _ = app.update(Message::PracticeEndSession);
+    let _ = app.update(Message::StartFocusedPractice(FocusedPracticeKind::PitchAccent));
+    assert!(matches!(
+        app.practice_state.active_step(),
+        Some(LessonStep::SpeakingDrill(_))
+    ));
+    assert!(app.practice_state.is_speaking_step());
     Ok(())
+}
+
+#[test]
+fn foreground_import_and_verification_locks_navigation_until_complete() {
+    use crate::ui::messages::BackgroundVerificationOutcome;
+    use kotodama_core::models::ImportProgress;
+
+    let mut app = KotodamaApp {
+        show_setup_modal: true,
+        auto_close_setup_after_verification: true,
+        bg_verification_progress: Some(ImportProgress {
+            stage_label: "Verifying reference audio...".to_string(),
+            completed: 3,
+            total: 10,
+        }),
+        ..KotodamaApp::default()
+    };
+    assert!(app.is_deck_processing());
+
+    // Cannot close modal or navigate tabs/practice while deck processing is active.
+    let _ = app.update(Message::CloseSetupModal);
+    assert!(app.show_setup_modal);
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+    assert_eq!(app.active_tab, NavTab::Dashboard);
+    let _ = app.update(Message::StartFocusedPractice(FocusedPracticeKind::PitchAccent));
+    assert!(matches!(app.practice_state.phase, PracticePhase::Lobby));
+
+    // Completing foreground verification unlocks navigation and closes clean setup modal.
+    let _ = app.update(Message::BackgroundVerificationCompleted(Ok(
+        BackgroundVerificationOutcome {
+            deck_name: "Core 2k".to_string(),
+            verified_clips: 10,
+            auto_excluded_cards: 0,
+        },
+    )));
+    assert!(!app.is_deck_processing());
+    assert!(!app.show_setup_modal);
+
+    let _ = app.update(Message::SelectTab(NavTab::Practice));
+    assert_eq!(app.active_tab, NavTab::Practice);
 }

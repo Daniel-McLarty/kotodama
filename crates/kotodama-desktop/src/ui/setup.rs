@@ -417,7 +417,7 @@ pub fn view<'a>(
 }
 
 /// Renders a staged import/sync progress bar with stage label and `completed / total` counter.
-pub(super) fn render_staged_progress_block<'a>(
+pub(crate) fn render_staged_progress_block<'a>(
     progress: &ImportProgress,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -510,7 +510,7 @@ fn render_gigo_banner<'a>(
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
     let mut header = row![
-        text("Audio Quality Notice (Garbage-In, Garbage-Out)")
+        text("Audio Quality Notice")
             .size(17)
             .color(colors.amber),
         space().width(Length::Fill),
@@ -554,7 +554,7 @@ fn render_gigo_banner<'a>(
 
     let mut content = column![
         header,
-        text("Kotodama grades your pronunciation and pitch contour directly against your Anki deck's audio. Missing, short (< 200 ms), clipped, or canonical G2P reading/pitch-mismatched recordings are flagged automatically before practice.")
+        text("Kotodama checks your pronunciation and pitch directly against the recordings in your deck. Missing, short (< 200 ms), clipped, or mismatched recordings are flagged automatically before practice.")
             .size(14)
             .color(colors.text_primary),
     ]

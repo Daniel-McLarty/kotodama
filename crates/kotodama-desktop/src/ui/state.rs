@@ -54,6 +54,7 @@ pub struct KotodamaApp {
     pub(super) bg_verification_progress: Option<ImportProgress>,
     pub(super) bg_verification_cancel: Option<Arc<AtomicBool>>,
     pub(super) bg_verification_running: Arc<AtomicBool>,
+    pub(super) auto_close_setup_after_verification: bool,
     pub(super) last_deck_sync_status: Option<String>,
     pub(super) last_checked_local_date: NaiveDate,
     pub(super) deck_workspace: DeckWorkspaceConfig,
@@ -126,6 +127,7 @@ impl Default for KotodamaApp {
             bg_verification_progress: None,
             bg_verification_cancel: None,
             bg_verification_running: Arc::new(AtomicBool::new(false)),
+            auto_close_setup_after_verification: false,
             last_deck_sync_status: None,
             last_checked_local_date: Local::now().date_naive(),
             deck_workspace: DeckWorkspaceConfig::default(),
@@ -399,6 +401,29 @@ impl KotodamaApp {
         db_path: PathBuf,
     ) -> Self {
         Self::boot_from_paths(Some(settings_path), Some(deck_config_path), Some(db_path))
+    }
+
+    pub(crate) fn is_deck_processing(&self) -> bool {
+        self.setup_state.is_busy || self.is_syncing_deck || self.bg_verification_progress.is_some()
+    }
+
+    pub(crate) fn active_deck_processing_progress(&self) -> Option<ImportProgress> {
+        self.setup_state
+            .import_progress
+            .clone()
+            .or_else(|| self.sync_progress.clone())
+            .or_else(|| self.bg_verification_progress.clone())
+            .or_else(|| {
+                (self.setup_state.is_busy || self.is_syncing_deck).then(|| ImportProgress {
+                    stage_label: self
+                        .setup_state
+                        .busy_label
+                        .clone()
+                        .unwrap_or_else(|| "Processing Anki deck...".to_string()),
+                    completed: 0,
+                    total: 1,
+                })
+            })
     }
 
     #[cfg(test)]

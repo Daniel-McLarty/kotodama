@@ -14,7 +14,7 @@ use kotodama_core::models::{
 use kotodama_core::scoring::card_targets::resolve_card_mora_target;
 use kotodama_core::scoring::mora::{mora_equivalence_rule, segment_kana_into_morae};
 
-use super::contour::PitchContourProgram;
+use super::contour::{PitchContourProgram, PitchContourTimingMode};
 use super::state::{PracticeState, SpeakingStepState};
 use super::{
     PracticeViewContext, format_elapsed_mm_ss, metric_pill, plural_word,
@@ -35,6 +35,7 @@ pub(super) fn render_speaking_step<'a>(
         step,
         &item.card,
         ctx.state.shadow_auto_record,
+        ctx.state.pitch_contour_timing_mode,
         ctx.resolved_theme,
         colors,
     );
@@ -284,6 +285,7 @@ fn render_feedback_panels<'a>(
     step: &'a SpeakingStepState,
     card: &'a AnkiCard,
     shadow_auto_record: bool,
+    timing_mode: PitchContourTimingMode,
     resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -357,13 +359,14 @@ fn render_feedback_panels<'a>(
         );
     }
 
-    stack_col = stack_col.push(render_pitch_panel(step, resolved_theme, colors));
+    stack_col = stack_col.push(render_pitch_panel(step, timing_mode, resolved_theme, colors));
     stack_col = stack_col.push(render_mora_panel(step, card, colors));
     stack_col.into()
 }
 
 pub(crate) fn render_pitch_panel<'a>(
     step: &'a SpeakingStepState,
+    timing_mode: PitchContourTimingMode,
     resolved_theme: ResolvedTheme,
     colors: &'static ThemeTokens,
 ) -> Element<'a, Message> {
@@ -387,16 +390,52 @@ pub(crate) fn render_pitch_panel<'a>(
         },
     };
     let (user_semitones, user_median_label) = match pitch_analysis {
-        Some(analysis) => (
-            if !analysis.aligned_user_semitones.is_empty() {
-                analysis.aligned_user_semitones.as_slice()
-            } else {
-                analysis.user_semitones.as_slice()
-            },
-            format!("Your Take ({:.0} Hz)", analysis.user_median_hz),
-        ),
+        Some(analysis) => {
+            let contour = match timing_mode {
+                PitchContourTimingMode::ActualTiming => analysis.user_semitones.as_slice(),
+                PitchContourTimingMode::AlignedToNative => {
+                    if !analysis.aligned_user_semitones.is_empty() {
+                        analysis.aligned_user_semitones.as_slice()
+                    } else {
+                        analysis.user_semitones.as_slice()
+                    }
+                }
+            };
+            (
+                contour,
+                format!("Your Take ({:.0} Hz)", analysis.user_median_hz),
+            )
+        }
         None => (empty_slice, "Your Take (pending)".to_string()),
     };
+
+    let timing_hint = match timing_mode {
+        PitchContourTimingMode::ActualTiming => "Real duration from speech start",
+        PitchContourTimingMode::AlignedToNative => "Time-matched to native curve",
+    };
+    let timing_toggle_row = row![
+        text("Timing:").size(12).color(colors.text_muted),
+        button(text(PitchContourTimingMode::ActualTiming.label()).size(12))
+            .padding([4, 10])
+            .style(theme::pill_button_style(
+                timing_mode == PitchContourTimingMode::ActualTiming
+            ))
+            .on_press(Message::PracticeSetPitchContourTimingMode(
+                PitchContourTimingMode::ActualTiming
+            )),
+        button(text(PitchContourTimingMode::AlignedToNative.label()).size(12))
+            .padding([4, 10])
+            .style(theme::pill_button_style(
+                timing_mode == PitchContourTimingMode::AlignedToNative
+            ))
+            .on_press(Message::PracticeSetPitchContourTimingMode(
+                PitchContourTimingMode::AlignedToNative
+            )),
+        space().width(Length::Fill),
+        text(timing_hint).size(11).color(colors.text_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
     let mut content = column![
         row![
@@ -413,9 +452,11 @@ pub(crate) fn render_pitch_panel<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
+        timing_toggle_row,
         canvas(PitchContourProgram {
             reference_semitones: ref_semitones,
             user_semitones,
+            timing_mode,
             resolved_theme,
         })
         .width(Length::Fill)

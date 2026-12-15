@@ -37,25 +37,40 @@ impl KotodamaApp {
         colors: &'static ThemeTokens,
     ) -> Element<'_, Message> {
         let has_active_deck = self.deck_workspace.active_deck.is_some();
+        let processing_progress = self.active_deck_processing_progress();
+        let is_processing = processing_progress.is_some() || self.is_deck_processing();
         let (title, subtitle, close_label) = if has_active_deck {
             (
                 "Manage / Re-import Anki Deck",
-                "Switch decks, adjust field mappings, or re-validate reference audio.",
+                "Switch decks, adjust field mappings, or re-verify reference audio.",
                 "Close",
             )
         } else {
             (
                 "Welcome to Kotodama — Connect Your Anki Deck",
-                "Import your learned (queue = 2) Anki cards once; they persist locally across restarts.",
+                "Import your learned (queue = 2) Anki cards once; they stay saved locally across restarts.",
                 "Skip for Now",
             )
         };
 
-        let close_label = if !self.loaded_cards.is_empty() {
+        let close_label = if is_processing {
+            "Importing..."
+        } else if !self.loaded_cards.is_empty() {
             "Done"
         } else {
             close_label
         };
+
+        let mut close_btn = button(text(close_label).size(13))
+            .padding([8, 16])
+            .style(if has_active_deck {
+                theme::primary_button_style
+            } else {
+                theme::secondary_button_style
+            });
+        if !is_processing {
+            close_btn = close_btn.on_press(Message::CloseSetupModal);
+        }
 
         let header = row![
             column![
@@ -64,14 +79,7 @@ impl KotodamaApp {
             ]
             .spacing(4)
             .width(Length::Fill),
-            button(text(close_label).size(13))
-                .padding([8, 16])
-                .style(if has_active_deck {
-                    theme::primary_button_style
-                } else {
-                    theme::secondary_button_style
-                })
-                .on_press(Message::CloseSetupModal),
+            close_btn,
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -90,17 +98,34 @@ impl KotodamaApp {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let dialog = container(
-            column![header, body]
-                .spacing(16)
+        let mut modal_col = column![header].spacing(16).width(Length::Fill).height(Length::Fill);
+        if let Some(progress) = processing_progress {
+            modal_col = modal_col.push(
+                container(
+                    column![
+                        text("Preparing Your Deck")
+                            .size(15)
+                            .color(colors.text_primary),
+                        setup::render_staged_progress_block(&progress, colors),
+                        text("Please wait while Kotodama indexes your deck and verifies reference audio before starting Practice.")
+                            .size(12)
+                            .color(colors.text_muted),
+                    ]
+                    .spacing(8),
+                )
                 .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .max_width(940)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(24)
-        .style(theme::modal_dialog_style);
+                .padding(14)
+                .style(theme::badge_style(colors.card_surface, colors.coral)),
+            );
+        }
+        modal_col = modal_col.push(body);
+
+        let dialog = container(modal_col)
+            .max_width(940)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(24)
+            .style(theme::modal_dialog_style);
 
         render_modal_overlay(dialog.into())
     }
