@@ -4,6 +4,7 @@ members = [
     "crates/kotodama-scoring",
     "crates/kotodama-core",
     "crates/kotodama-desktop",
+    "crates/kotodama-ffi",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ mdns-sd = "0.13"
 ureq = { version = "3.5.2", features = ["json"] }
 opus-decoder = "0.1.1"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uniffi = "0.29"
 
 [profile.release]
 opt-level = 3
