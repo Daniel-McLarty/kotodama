@@ -130,7 +130,7 @@ pub(crate) fn run_full_sync(
 ) -> Result<FfiSyncSummary, FfiError> {
     let mut state = load_pairing_state(pairing_path)?.ok_or_else(|| {
         FfiError::NotFound {
-            message: "No paired Kotodama Desktop host is configured yet.".to_string(),
+            detail: "No paired Kotodama Desktop host is configured yet.".to_string(),
         }
     })?;
 

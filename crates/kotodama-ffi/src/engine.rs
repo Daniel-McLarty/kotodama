@@ -345,13 +345,13 @@ impl KotodamaEngine {
                 );
             })
             .map_err(|err| FfiError::SyncFailed {
-                message: sanitize_mobile_copy(&err.to_string()),
+                detail: sanitize_mobile_copy(&err.to_string()),
             })?;
         }
 
         let backend = OrtPhonemeCtcBackend::load_from_dir(&models_dir).map_err(|err| {
             FfiError::ModelNotReady {
-                message: sanitize_mobile_copy(&err.to_string()),
+                detail: sanitize_mobile_copy(&err.to_string()),
             }
         })?;
         let mut guard = self.lock_inner()?;
@@ -648,7 +648,7 @@ impl KotodamaEngine {
         let mora_evaluation = match mode {
             PracticeMode::MoraPurity | PracticeMode::CombinedShadowing => {
                 let active_scorer = scorer.as_deref().ok_or_else(|| FfiError::ModelNotReady {
-                    message: "Japanese speech model is not downloaded yet.".to_string(),
+                    detail: "Japanese speech model is not downloaded yet.".to_string(),
                 })?;
                 match &resolution {
                     MoraTargetResolution::Ready {
@@ -1133,7 +1133,7 @@ impl KotodamaEngine {
 impl KotodamaEngine {
     fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, EngineInner>, FfiError> {
         self.inner.lock().map_err(|_| FfiError::Internal {
-            message: "Kotodama engine lock was poisoned.".to_string(),
+            detail: "Kotodama engine lock was poisoned.".to_string(),
         })
     }
 }
