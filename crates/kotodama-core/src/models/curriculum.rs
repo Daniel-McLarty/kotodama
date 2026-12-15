@@ -76,16 +76,15 @@ impl PitchPatternKind {
         }
     }
 
-    /// Listening quiz choice label, collapsing Heiban and Odaka on isolated citation words.
+    /// Listening quiz choice label across all four Tokyo pitch patterns.
     pub const fn perception_label(self, is_particle_phrase: bool) -> &'static str {
         match self {
+            Self::Heiban if is_particle_phrase => "Heiban · Stays high on particle (L→H→H)",
+            Self::Heiban => "Heiban · Rises and stays high (L→H)",
             Self::Atamadaka => "Atamadaka · Drops after mora 1 (H→L)",
             Self::Nakadaka => "Nakadaka · Drops mid-word (L→H→L)",
-            Self::Heiban | Self::Odaka if !is_particle_phrase => {
-                "Flat (Heiban / Odaka) · No drop in word (L→H)"
-            }
-            Self::Heiban => "Heiban · Stays high on particle (L→H→H)",
-            Self::Odaka => "Odaka · Drops onto particle (L→H→L)",
+            Self::Odaka if is_particle_phrase => "Odaka · Drops onto particle (L→H→L)",
+            Self::Odaka => "Odaka · Tail-high before particle drop",
             Self::MultiPhrase => "Multi-Phrase",
         }
     }
@@ -143,6 +142,8 @@ impl LearningStage {
 pub enum FocusedPracticeKind {
     /// Contrasting pitch-shape listening practice with recordings from your deck.
     PitchListening,
+    /// Continuous word speaking drill cycling across deck pitch patterns.
+    PitchAccent,
     /// Rhythm drills targeting doubled consonants (`っ`), long vowels, and tricky morae.
     MoraRhythm,
     /// Sentence shadowing matched to your comfortable sentence length.
@@ -153,8 +154,9 @@ pub enum FocusedPracticeKind {
 
 impl FocusedPracticeKind {
     /// Ordered list of all on-demand focused practice drills.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::PitchListening,
+        Self::PitchAccent,
         Self::MoraRhythm,
         Self::SentenceShadowing,
         Self::WeakestKana,
@@ -164,6 +166,7 @@ impl FocusedPracticeKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::PitchListening => "Pitch Listening",
+            Self::PitchAccent => "Pitch Accent",
             Self::MoraRhythm => "Mora Rhythm",
             Self::SentenceShadowing => "Sentence Shadowing",
             Self::WeakestKana => "Weakest Kana",
@@ -174,6 +177,7 @@ impl FocusedPracticeKind {
     pub const fn description(self) -> &'static str {
         match self {
             Self::PitchListening => "Contrast pitch patterns by ear",
+            Self::PitchAccent => "Speak words across all pitch patterns",
             Self::MoraRhythm => "Drill っ, long vowels, and tricky beats",
             Self::SentenceShadowing => "Shadow sentences at your length",
             Self::WeakestKana => "Target your lowest-scoring sounds",
@@ -468,6 +472,8 @@ impl LearnerSkillProfile {
     pub const MAX_SENTENCE_CEILING: usize = 24;
     /// Perception mastery threshold (`>= 85%`) required to unlock Production drills.
     pub const PERCEPTION_UNLOCK_THRESHOLD: f32 = 85.0;
+    /// Minimum total passed listening quiz items required to unlock Production drills (5 days * 20 items).
+    pub const PERCEPTION_MIN_PASSED_ITEMS: u32 = 100;
 
     /// Creates a fresh [`LearnerSkillProfile`] with default ceiling (`8` morae) and 0% mastery.
     pub fn new() -> Self {
@@ -503,10 +509,39 @@ impl LearnerSkillProfile {
         (sum / keys.len() as f32).clamp(0.0, 100.0)
     }
 
-    /// Returns `true` when Production drills are unlocked (`placement_tested_out` or perception `>= 85%`).
+    /// Returns cumulative `(passed_items, total_attempts)` across all Pitch Listening skills.
+    pub fn perception_totals(&self) -> (u32, u32) {
+        SkillKey::PERCEPTION_SKILLS.iter().fold((0, 0), |(ok, tot), &skill| {
+            if let Some(entry) = self.skills.get(skill.as_db_key()) {
+                (
+                    ok.saturating_add(entry.correct_count),
+                    tot.saturating_add(entry.attempts),
+                )
+            } else {
+                (ok, tot)
+            }
+        })
+    }
+
+    /// Returns cumulative overall Pitch Listening accuracy percentage (`0.0..=100.0`).
+    pub fn perception_accuracy_percent(&self) -> f32 {
+        let (passed, attempts) = self.perception_totals();
+        if attempts == 0 {
+            0.0
+        } else {
+            ((passed as f64 / attempts as f64) * 100.0).clamp(0.0, 100.0) as f32
+        }
+    }
+
+    /// Returns `true` when Speaking drills are unlocked (`placement_tested_out`, or >= 100 passed listening items at > 85% accuracy).
     pub fn is_production_unlocked(&self) -> bool {
-        self.placement_tested_out
-            || self.category_mastery(SkillCategory::Perception) >= Self::PERCEPTION_UNLOCK_THRESHOLD
+        if self.placement_tested_out {
+            return true;
+        }
+        let (passed, attempts) = self.perception_totals();
+        passed >= Self::PERCEPTION_MIN_PASSED_ITEMS
+            && attempts > 0
+            && u64::from(passed) * 100 >= u64::from(attempts) * 85
     }
 
     /// Returns the learner's current stage on the 3-stage Learning Path.
@@ -524,10 +559,13 @@ impl LearnerSkillProfile {
 
     /// Plain-English guidance describing what unlocks the next stage on the Learning Path.
     pub fn next_stage_unlock_hint(&self) -> String {
-        let listening = self.category_mastery(SkillCategory::Perception);
+        let (passed, attempts) = self.perception_totals();
+        let accuracy = self.perception_accuracy_percent();
         match self.current_learning_stage() {
             LearningStage::PitchListening => format!(
-                "Listening accuracy is {listening:.0}%. Reach 85% (or pass the Placement Check) to unlock Word Pronunciation."
+                "Listening progress: {passed}/{} passed ({accuracy:.0}% across {attempts} items). Pass {} items at 85%+ accuracy (or pass the Placement Check) to unlock Word Pronunciation.",
+                Self::PERCEPTION_MIN_PASSED_ITEMS,
+                Self::PERCEPTION_MIN_PASSED_ITEMS
             ),
             LearningStage::WordPronunciation => {
                 "Word Pronunciation is unlocked. Keep building word accuracy toward 75% to make Sentence Shadowing your main focus.".to_string()
@@ -608,8 +646,24 @@ impl LearnerSkillProfile {
     }
 }
 
-/// Indexed metadata for an Anki card in the Bring-Your-Own-Recordings (BYOR) media corpus.
+/// Detected target word + trailing particle pairing inside an example sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordParticlePhrase {
+    /// Highlighted word + particle surface text (e.g., `"桜が"`).
+    pub target_phrase: String,
+    /// Matched Japanese particle surface (e.g., `"が"`, `"は"`, `"から"`).
+    pub particle_surface: String,
+    /// Display morae for the trailing particle (e.g., `["は"]`, `["か", "ら"]`).
+    pub particle_morae: Vec<String>,
+    /// Cleaned example sentence text for highlighted prompt context.
+    pub sentence_text: String,
+    /// Half-open `[start, end)` canonical mora range inside the sentence utterance for PCM slicing.
+    #[serde(default)]
+    pub sentence_mora_range: Option<(usize, usize)>,
+}
+
+/// Indexed metadata for an Anki card in the Bring-Your-Own-Recordings (BYOR) media corpus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ByorCorpusEntry {
     /// Source deck name.
     pub deck_name: String,
@@ -631,10 +685,45 @@ pub struct ByorCorpusEntry {
     pub sentence_mora_count: Option<usize>,
     /// Phonetic hazards detected on this item.
     pub hazards: Vec<PronunciationHazard>,
-    /// Last practiced timestamp in Unix milliseconds (used for HVPT exemplar variety).
+    /// Last practiced timestamp in Unix milliseconds (used for exemplar variety).
     pub last_practiced_at_ms: i64,
     /// Total times this exemplar has been served in lessons.
     pub practice_count: u32,
+    /// Semitone pitch-contrast magnitude measured across verified reference audio, if available.
+    #[serde(default)]
+    pub pitch_contrast_st: Option<f32>,
+    /// Trailing particle surface detected right after this word in its example sentence.
+    #[serde(default)]
+    pub particle_surface: Option<String>,
+    /// Cached word + particle slice start offset in milliseconds within `sentence_audio`.
+    #[serde(default)]
+    pub phrase_slice_start_ms: Option<f32>,
+    /// Cached word + particle slice end offset in milliseconds within `sentence_audio`.
+    #[serde(default)]
+    pub phrase_slice_end_ms: Option<f32>,
+}
+
+impl Default for ByorCorpusEntry {
+    fn default() -> Self {
+        Self {
+            deck_name: String::new(),
+            card_id: 0,
+            word: String::new(),
+            canonical_kana: String::new(),
+            pitch_pattern: PitchPatternKind::Heiban,
+            mora_count: 0,
+            has_particle_context: false,
+            is_heavy_initial: false,
+            sentence_mora_count: None,
+            hazards: Vec::new(),
+            last_practiced_at_ms: 0,
+            practice_count: 0,
+            pitch_contrast_st: None,
+            particle_surface: None,
+            phrase_slice_start_ms: None,
+            phrase_slice_end_ms: None,
+        }
+    }
 }
 
 impl ByorCorpusEntry {
@@ -664,8 +753,11 @@ impl ByorCorpusEntry {
             .filter(|s| !s.trim().is_empty())
             .and_then(|_| sentence_utt.map(|s| s.morae.len()))
             .filter(|&len| len > 0);
+        let particle_surface =
+            crate::scoring::card_targets::extract_word_particle_phrase(card, Some(utt), sentence_utt)
+                .map(|p| p.particle_surface);
         let has_particle_context =
-            sentence_mora_count.is_some() || utt.accent_phrase_count > 1;
+            sentence_mora_count.is_some() || particle_surface.is_some() || utt.accent_phrase_count > 1;
 
         Some(Self {
             deck_name: card.deck_name.clone(),
@@ -680,6 +772,10 @@ impl ByorCorpusEntry {
             hazards,
             last_practiced_at_ms: 0,
             practice_count: 0,
+            pitch_contrast_st: None,
+            particle_surface,
+            phrase_slice_start_ms: None,
+            phrase_slice_end_ms: None,
         })
     }
 }
@@ -734,6 +830,12 @@ pub struct TeachingPromptInfo {
     pub mora_specs: Vec<(String, bool, bool)>,
     /// Canonical kana reading shown beneath the pitch diagram.
     pub canonical_kana: String,
+    /// Highlighted word + particle target phrase when using a sliced sentence clip.
+    #[serde(default)]
+    pub highlighted_phrase: Option<String>,
+    /// Optional cleaned example sentence context containing `highlighted_phrase`.
+    #[serde(default)]
+    pub sentence_context: Option<String>,
 }
 
 /// Single choice in a Kotu-style `1`–`4` pitch-shape perception drill.
@@ -768,6 +870,12 @@ pub struct PerceptionQuestion {
     pub options: Vec<PerceptionOption>,
     /// Tracked perception skill updated when the learner answers.
     pub target_skill: SkillKey,
+    /// Highlighted word + particle target phrase when judging a particle phrase recording.
+    #[serde(default)]
+    pub highlighted_phrase: Option<String>,
+    /// Optional cleaned example sentence context containing `highlighted_phrase`.
+    #[serde(default)]
+    pub sentence_context: Option<String>,
 }
 
 /// Single practice item within a [`LessonBlock`].
@@ -784,6 +892,12 @@ pub struct LessonItem {
     /// Optional teaching breakdown (populated for `TeachingIntro` blocks).
     #[serde(default)]
     pub teaching: Option<TeachingPromptInfo>,
+    /// Optional precomputed `(start_ms, end_ms)` audio window when slicing a sentence to word + particle.
+    #[serde(default)]
+    pub audio_slice_ms: Option<(f32, f32)>,
+    /// Optional detected word + particle metadata used for live CTC slicing and prompt highlighting.
+    #[serde(default)]
+    pub phrase_slice: Option<WordParticlePhrase>,
 }
 
 /// Ordered block inside a [`DailyLessonPlan`].

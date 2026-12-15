@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: &str = "6";
+const CURRENT_SCHEMA_VERSION: &str = "7";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS reference_audio_verifications (
     pitch_matched INTEGER,
     issues_json TEXT NOT NULL DEFAULT '[]',
     reference_realization_json TEXT,
+    pitch_contrast_st REAL,
     verified_at TEXT NOT NULL,
     PRIMARY KEY (audio_sha256, canonical_target_key)
 );
@@ -227,6 +228,10 @@ CREATE TABLE IF NOT EXISTS byor_corpus_index (
     hazards_json TEXT NOT NULL DEFAULT '[]',
     last_practiced_at_ms INTEGER NOT NULL DEFAULT 0,
     practice_count INTEGER NOT NULL DEFAULT 0,
+    pitch_contrast_st REAL,
+    particle_surface TEXT,
+    phrase_slice_start_ms REAL,
+    phrase_slice_end_ms REAL,
     PRIMARY KEY (deck_name, card_id)
 );
 
@@ -376,6 +381,36 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         "reference_audio_verifications",
         "reference_realization_json",
         "ALTER TABLE reference_audio_verifications ADD COLUMN reference_realization_json TEXT",
+    )?;
+    ensure_column_exists(
+        conn,
+        "reference_audio_verifications",
+        "pitch_contrast_st",
+        "ALTER TABLE reference_audio_verifications ADD COLUMN pitch_contrast_st REAL",
+    )?;
+    ensure_column_exists(
+        conn,
+        "byor_corpus_index",
+        "pitch_contrast_st",
+        "ALTER TABLE byor_corpus_index ADD COLUMN pitch_contrast_st REAL",
+    )?;
+    ensure_column_exists(
+        conn,
+        "byor_corpus_index",
+        "particle_surface",
+        "ALTER TABLE byor_corpus_index ADD COLUMN particle_surface TEXT",
+    )?;
+    ensure_column_exists(
+        conn,
+        "byor_corpus_index",
+        "phrase_slice_start_ms",
+        "ALTER TABLE byor_corpus_index ADD COLUMN phrase_slice_start_ms REAL",
+    )?;
+    ensure_column_exists(
+        conn,
+        "byor_corpus_index",
+        "phrase_slice_end_ms",
+        "ALTER TABLE byor_corpus_index ADD COLUMN phrase_slice_end_ms REAL",
     )?;
 
     let local_device_id = ensure_device_id(conn)?;
@@ -703,6 +738,7 @@ mod tests {
             assert!(table_columns(&conn, "excluded_cards")?.contains("exclusion_reason"));
             assert!(table_columns(&conn, "reference_audio_verifications")?.contains("issues_json"));
             assert!(table_columns(&conn, "reference_audio_verifications")?.contains("reference_realization_json"));
+            assert!(table_columns(&conn, "reference_audio_verifications")?.contains("pitch_contrast_st"));
             assert!(table_columns(&conn, "audio_file_cache")?.contains("audio_sha256"));
             assert!(table_columns(&conn, "app_settings")?.contains("value_json"));
             assert!(table_columns(&conn, "paired_devices")?.contains("token_hash"));
@@ -711,12 +747,16 @@ mod tests {
             assert!(table_columns(&conn, "skill_mastery")?.contains("mastery_percent"));
             assert!(table_columns(&conn, "learner_profile_state")?.contains("sentence_length_ceiling"));
             assert!(table_columns(&conn, "byor_corpus_index")?.contains("pitch_pattern"));
+            assert!(table_columns(&conn, "byor_corpus_index")?.contains("pitch_contrast_st"));
+            assert!(table_columns(&conn, "byor_corpus_index")?.contains("particle_surface"));
+            assert!(table_columns(&conn, "byor_corpus_index")?.contains("phrase_slice_start_ms"));
+            assert!(table_columns(&conn, "byor_corpus_index")?.contains("phrase_slice_end_ms"));
             let schema_version: String = conn.query_row(
                 "SELECT value FROM sync_meta WHERE key = 'schema_version'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(schema_version, "6");
+            assert_eq!(schema_version, "7");
 
             let linked_count: i64 = conn.query_row(
                 "SELECT COUNT(*)

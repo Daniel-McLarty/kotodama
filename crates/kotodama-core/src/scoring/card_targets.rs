@@ -13,7 +13,120 @@ use kotodama_scoring::text::{
     strip_parenthetical_annotations,
 };
 
-use crate::models::{AnkiCard, CanonicalUtterance, MoraTargetResolution, PracticeTargetClip};
+use crate::models::{
+    AnkiCard, CanonicalUtterance, MoraTargetResolution, PracticeTargetClip, WordParticlePhrase,
+};
+
+/// Japanese particles matched directly after a target word for phrase slicing and particle contrast drills.
+pub const SUPPORTED_PARTICLES: [&str; 11] = [
+    "から", "まで", "が", "を", "に", "は", "も", "へ", "で", "と", "の",
+];
+
+/// Extracts a target word + trailing particle pairing (and optional canonical sentence mora span) from `card`.
+pub fn extract_word_particle_phrase(
+    card: &AnkiCard,
+    word_utt: Option<&CanonicalUtterance>,
+    sentence_utt: Option<&CanonicalUtterance>,
+) -> Option<WordParticlePhrase> {
+    let raw_sentence = card
+        .sentence
+        .as_deref()
+        .map(clean_anki_field_text)
+        .filter(|s| !s.trim().is_empty())?;
+    let clean_sentence = strip_parenthetical_annotations(&raw_sentence);
+
+    let clean_word = clean_anki_field_text(&card.word);
+    let explicit_kana = extract_kana_reading_from_anki_text(&card.kana);
+
+    let mut matched: Option<(String, &'static str)> = None;
+    for candidate in [clean_word.as_str(), explicit_kana.as_str()] {
+        let base = candidate.trim();
+        if base.is_empty() {
+            continue;
+        }
+        if let Some(found) = find_word_plus_particle_in_text(&clean_sentence, base) {
+            matched = Some(found);
+            break;
+        }
+    }
+    let (target_phrase, particle) = matched?;
+    let particle_morae = segment_kana_into_morae(particle);
+
+    let sentence_mora_range = match (word_utt, sentence_utt) {
+        (Some(w_utt), Some(s_utt)) if !w_utt.morae.is_empty() && !s_utt.morae.is_empty() => {
+            find_word_particle_mora_range(&w_utt.canonical_kana, particle, s_utt)
+        }
+        _ => None,
+    };
+
+    Some(WordParticlePhrase {
+        target_phrase,
+        particle_surface: particle.to_string(),
+        particle_morae,
+        sentence_text: clean_sentence,
+        sentence_mora_range,
+    })
+}
+
+fn find_word_plus_particle_in_text(text: &str, base: &str) -> Option<(String, &'static str)> {
+    for (byte_idx, _) in text.match_indices(base) {
+        let after = &text[byte_idx + base.len()..];
+        for &particle in &SUPPORTED_PARTICLES {
+            if after.starts_with(particle) {
+                return Some((format!("{base}{particle}"), particle));
+            }
+        }
+    }
+    None
+}
+
+fn particle_canonical_mora_alternatives(particle: &str) -> Vec<Vec<&'static str>> {
+    match particle {
+        "は" => vec![vec!["わ"], vec!["は"]],
+        "へ" => vec![vec!["え"], vec!["へ"]],
+        "を" => vec![vec!["お"], vec!["を"]],
+        "が" => vec![vec!["が"]],
+        "に" => vec![vec!["に"]],
+        "も" => vec![vec!["も"]],
+        "で" => vec![vec!["で"]],
+        "と" => vec![vec!["と"]],
+        "の" => vec![vec!["の"]],
+        "から" => vec![vec!["か", "ら"]],
+        "まで" => vec![vec!["ま", "で"]],
+        _ => Vec::new(),
+    }
+}
+
+fn find_word_particle_mora_range(
+    word_canonical_kana: &str,
+    particle: &str,
+    sentence_utt: &CanonicalUtterance,
+) -> Option<(usize, usize)> {
+    let word_mora_len = segment_kana_into_morae(&normalize_to_hiragana(word_canonical_kana)).len();
+    if word_mora_len == 0 {
+        return None;
+    }
+    let particle_alts = particle_canonical_mora_alternatives(particle);
+    let sent_morae: Vec<&str> = sentence_utt.morae.iter().map(|m| m.kana.as_str()).collect();
+
+    for p_alt in &particle_alts {
+        let total_len = word_mora_len + p_alt.len();
+        if total_len > sent_morae.len() {
+            continue;
+        }
+        for start in 0..=sent_morae.len() - total_len {
+            let word_slice = sent_morae[start..start + word_mora_len].concat();
+            if !readings_compatible(&word_slice, word_canonical_kana) {
+                continue;
+            }
+            let tail = &sent_morae[start + word_mora_len..start + total_len];
+            if tail == p_alt.as_slice() {
+                return Some((start, start + total_len));
+            }
+        }
+    }
+    None
+}
 
 /// Resolves the canonical `jpreprocess` G2P and pitch-accent target for `card` under `clip`.
 pub fn resolve_canonical_card_target(
@@ -356,5 +469,55 @@ mod tests {
         assert!(kitte.difficulty_score < bridge.difficulty_score);
         assert!(bridge.is_minimal_pair);
         assert!(chopsticks.is_minimal_pair);
+    }
+
+    #[test]
+    fn extract_word_particle_phrase_finds_surface_pairing_and_sentence_mora_span() -> Result<()> {
+        let card = sample_card("桜", "さくら", Some("昨日、桜がきれいに咲いた。"));
+        let word_utt = resolve_canonical_card_target(&card, PracticeTargetClip::Word)?
+            .expect("word utterance");
+        let sent_utt = resolve_canonical_card_target(&card, PracticeTargetClip::Sentence)?
+            .expect("sentence utterance");
+
+        let phrase = extract_word_particle_phrase(&card, Some(&word_utt), Some(&sent_utt))
+            .expect("桜が should be extracted");
+        assert_eq!(phrase.target_phrase, "桜が");
+        assert_eq!(phrase.particle_surface, "が");
+        assert_eq!(phrase.particle_morae, vec!["が"]);
+        let (start, end) = phrase
+            .sentence_mora_range
+            .expect("mora span inside sentence should resolve");
+        let span_kana: String = sent_utt.morae[start..end]
+            .iter()
+            .map(|m| m.kana.as_str())
+            .collect();
+        assert_eq!(span_kana, "さくらが");
+
+        // Topic particle は maps to canonical 'わ' in G2P while keeping display particle は.
+        let wa_card = sample_card("駅", "えき", Some("駅はすぐそこです。"));
+        let wa_word = resolve_canonical_card_target(&wa_card, PracticeTargetClip::Word)?
+            .expect("word utt");
+        let wa_sent = resolve_canonical_card_target(&wa_card, PracticeTargetClip::Sentence)?
+            .expect("sent utt");
+        let wa_phrase = extract_word_particle_phrase(&wa_card, Some(&wa_word), Some(&wa_sent))
+            .expect("駅は should be extracted");
+        assert_eq!(wa_phrase.target_phrase, "駅は");
+        assert_eq!(wa_phrase.particle_surface, "は");
+        assert!(wa_phrase.sentence_mora_range.is_some());
+
+        // Two-mora particle から is preferred before any shorter prefix.
+        let kara_card = sample_card("学校", "がっこう", Some("学校から帰る。"));
+        let kara_word = resolve_canonical_card_target(&kara_card, PracticeTargetClip::Word)?
+            .expect("word utt");
+        let kara_sent = resolve_canonical_card_target(&kara_card, PracticeTargetClip::Sentence)?
+            .expect("sent utt");
+        let kara_phrase =
+            extract_word_particle_phrase(&kara_card, Some(&kara_word), Some(&kara_sent))
+                .expect("学校から should be extracted");
+        assert_eq!(kara_phrase.target_phrase, "学校から");
+        assert_eq!(kara_phrase.particle_surface, "から");
+        assert_eq!(kara_phrase.particle_morae, vec!["か", "ら"]);
+        assert!(kara_phrase.sentence_mora_range.is_some());
+        Ok(())
     }
 }

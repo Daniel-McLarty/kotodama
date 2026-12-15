@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::models::{
     AnkiCard, ByorCorpusEntry, PitchPatternKind, PracticeTargetClip, PronunciationHazard,
@@ -35,9 +35,31 @@ impl KotodamaDb {
                         .ok()
                         .flatten()
                 });
-            if let Some(entry) =
+            if let Some(mut entry) =
                 ByorCorpusEntry::from_card_and_targets(card, word_utt.as_ref(), sentence_utt.as_ref())
             {
+                let sha_candidates = [
+                    card.word_audio_sha256.as_deref(),
+                    card.sentence_audio_sha256.as_deref(),
+                ];
+                for sha in sha_candidates.into_iter().flatten().filter(|s| !s.is_empty()) {
+                    if let Ok(Some(contrast)) = self
+                        .conn
+                        .query_row(
+                            "SELECT pitch_contrast_st
+                             FROM reference_audio_verifications
+                             WHERE audio_sha256 = ?1 AND passed = 1 AND pitch_contrast_st IS NOT NULL
+                             LIMIT 1",
+                            params![sha],
+                            |r| r.get::<_, Option<f64>>(0),
+                        )
+                        .optional()
+                        && let Some(val) = contrast
+                    {
+                        entry.pitch_contrast_st = Some(val as f32);
+                        break;
+                    }
+                }
                 entries.push(entry);
             }
         }
@@ -51,12 +73,16 @@ impl KotodamaDb {
         for entry in &entries {
             let hazards_json = serde_json::to_string(&entry.hazards)
                 .context("Failed to serialize BYOR hazards")?;
+            let contrast_f64: Option<f64> = entry.pitch_contrast_st.map(f64::from);
+            let start_f64: Option<f64> = entry.phrase_slice_start_ms.map(f64::from);
+            let end_f64: Option<f64> = entry.phrase_slice_end_ms.map(f64::from);
             tx.execute(
                 "INSERT INTO byor_corpus_index (
                      deck_name, card_id, word, canonical_kana, pitch_pattern,
                      mora_count, has_particle_context, is_heavy_initial,
-                     sentence_mora_count, hazards_json, last_practiced_at_ms, practice_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)
+                     sentence_mora_count, hazards_json, last_practiced_at_ms, practice_count,
+                     pitch_contrast_st, particle_surface, phrase_slice_start_ms, phrase_slice_end_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, ?11, ?12, ?13, ?14)
                  ON CONFLICT(deck_name, card_id) DO UPDATE SET
                      word = excluded.word,
                      canonical_kana = excluded.canonical_kana,
@@ -65,7 +91,11 @@ impl KotodamaDb {
                      has_particle_context = excluded.has_particle_context,
                      is_heavy_initial = excluded.is_heavy_initial,
                      sentence_mora_count = excluded.sentence_mora_count,
-                     hazards_json = excluded.hazards_json",
+                     hazards_json = excluded.hazards_json,
+                     pitch_contrast_st = COALESCE(excluded.pitch_contrast_st, byor_corpus_index.pitch_contrast_st),
+                     particle_surface = excluded.particle_surface,
+                     phrase_slice_start_ms = COALESCE(excluded.phrase_slice_start_ms, byor_corpus_index.phrase_slice_start_ms),
+                     phrase_slice_end_ms = COALESCE(excluded.phrase_slice_end_ms, byor_corpus_index.phrase_slice_end_ms)",
                 params![
                     entry.deck_name,
                     entry.card_id,
@@ -77,6 +107,10 @@ impl KotodamaDb {
                     i64::from(entry.is_heavy_initial),
                     entry.sentence_mora_count.and_then(|v| i64::try_from(v).ok()),
                     hazards_json,
+                    contrast_f64,
+                    entry.particle_surface.as_deref(),
+                    start_f64,
+                    end_f64,
                 ],
             )
             .with_context(|| format!("Failed to upsert BYOR corpus entry {}", entry.card_id))?;
@@ -96,7 +130,8 @@ impl KotodamaDb {
             .prepare(
                 "SELECT deck_name, card_id, word, canonical_kana, pitch_pattern,
                         mora_count, has_particle_context, is_heavy_initial,
-                        sentence_mora_count, hazards_json, last_practiced_at_ms, practice_count
+                        sentence_mora_count, hazards_json, last_practiced_at_ms, practice_count,
+                        pitch_contrast_st, particle_surface, phrase_slice_start_ms, phrase_slice_end_ms
                  FROM byor_corpus_index
                  WHERE deck_name = ?1
                  ORDER BY last_practiced_at_ms ASC, practice_count ASC, card_id ASC",
@@ -119,6 +154,10 @@ impl KotodamaDb {
                 let hazards_json: String = row.get(9)?;
                 let last_practiced_at_ms: i64 = row.get(10)?;
                 let practice_count = u32::try_from(row.get::<_, i64>(11)?).unwrap_or(0);
+                let pitch_contrast_st = row.get::<_, Option<f64>>(12)?.map(|v| v as f32);
+                let particle_surface: Option<String> = row.get(13)?;
+                let phrase_slice_start_ms = row.get::<_, Option<f64>>(14)?.map(|v| v as f32);
+                let phrase_slice_end_ms = row.get::<_, Option<f64>>(15)?.map(|v| v as f32);
 
                 Ok((
                     deck_name,
@@ -133,6 +172,10 @@ impl KotodamaDb {
                     hazards_json,
                     last_practiced_at_ms,
                     practice_count,
+                    pitch_contrast_st,
+                    particle_surface,
+                    phrase_slice_start_ms,
+                    phrase_slice_end_ms,
                 ))
             })
             .context("Failed to query byor_corpus_index")?;
@@ -152,6 +195,10 @@ impl KotodamaDb {
                 hazards_json,
                 last_practiced_at_ms,
                 practice_count,
+                pitch_contrast_st,
+                particle_surface,
+                phrase_slice_start_ms,
+                phrase_slice_end_ms,
             ) = row.context("Failed to decode byor_corpus_index row")?;
 
             let pitch_pattern =
@@ -172,9 +219,41 @@ impl KotodamaDb {
                 hazards,
                 last_practiced_at_ms,
                 practice_count,
+                pitch_contrast_st,
+                particle_surface,
+                phrase_slice_start_ms,
+                phrase_slice_end_ms,
             });
         }
         Ok(entries)
+    }
+
+    /// Updates measured acoustic metadata (`pitch_contrast_st` and/or sentence phrase slice window)
+    /// for an existing entry in `byor_corpus_index`.
+    pub fn update_byor_corpus_acoustics(
+        &self,
+        deck_name: &str,
+        card_id: i64,
+        pitch_contrast_st: Option<f32>,
+        phrase_slice_ms: Option<(f32, f32)>,
+    ) -> Result<()> {
+        if pitch_contrast_st.is_none() && phrase_slice_ms.is_none() {
+            return Ok(());
+        }
+        let contrast_f64: Option<f64> = pitch_contrast_st.map(f64::from);
+        let start_f64: Option<f64> = phrase_slice_ms.map(|(s, _)| f64::from(s));
+        let end_f64: Option<f64> = phrase_slice_ms.map(|(_, e)| f64::from(e));
+        self.conn
+            .execute(
+                "UPDATE byor_corpus_index
+                 SET pitch_contrast_st = COALESCE(?1, pitch_contrast_st),
+                     phrase_slice_start_ms = COALESCE(?2, phrase_slice_start_ms),
+                     phrase_slice_end_ms = COALESCE(?3, phrase_slice_end_ms)
+                 WHERE deck_name = ?4 AND card_id = ?5",
+                params![contrast_f64, start_f64, end_f64, deck_name, card_id],
+            )
+            .with_context(|| format!("Failed to update BYOR acoustic metadata for card {card_id}"))?;
+        Ok(())
     }
 
     /// Marks `card_ids` in `deck_name` as practiced now so subsequent lessons select fresh exemplars.
@@ -254,6 +333,16 @@ mod tests {
         assert_ne!(second_load[0].card_id, 1);
         assert_eq!(second_load.last().map(|e| e.card_id), Some(1));
         assert_eq!(second_load.last().map(|e| e.practice_count), Some(1));
+
+        db.update_byor_corpus_acoustics("Core 2k", 2, Some(7.5), Some((120.0, 680.0)))?;
+        let updated = db.load_byor_corpus("Core 2k")?;
+        let card2 = updated
+            .iter()
+            .find(|e| e.card_id == 2)
+            .expect("card 2 in corpus");
+        assert_eq!(card2.pitch_contrast_st, Some(7.5));
+        assert_eq!(card2.phrase_slice_start_ms, Some(120.0));
+        assert_eq!(card2.phrase_slice_end_ms, Some(680.0));
         Ok(())
     }
 }

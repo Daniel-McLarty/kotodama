@@ -11,7 +11,30 @@ use crate::models::{
     PerceptionQuestion, PitchLevel, PitchPatternKind, PracticeTargetClip, PronunciationHazard,
     SkillKey, TeachingPromptInfo,
 };
-use crate::scoring::card_targets::resolve_canonical_card_target;
+use crate::scoring::card_targets::{
+    extract_word_particle_phrase, resolve_canonical_card_target,
+};
+
+/// Default number of items in a Pitch Pattern Listening quiz block.
+pub const DEFAULT_PITCH_LISTENING_QUIZ_LEN: usize = 20;
+/// Number of teaching guide examples shown in Pitch Pattern Listening (2 for each of the 4 patterns).
+pub const PITCH_TEACHING_INTRO_LEN: usize = 8;
+
+/// Computes the preferred pitch-contrast magnitude (semitones) for the learner's listening accuracy.
+///
+/// Below `65%` prefers prominent high-contrast contours (`f32::INFINITY`); `65%..85%` linearly tapers
+/// target contrast from `6.0 st` down to `2.0 st`; `>= 85%` returns `None` to prefer subtle native
+/// contours (lowest positive semitone step).
+pub fn target_pitch_contrast_for_accuracy(accuracy_percent: f32) -> Option<f32> {
+    if accuracy_percent < 65.0 {
+        Some(f32::INFINITY)
+    } else if accuracy_percent < 85.0 {
+        let progress = ((accuracy_percent - 65.0) / 20.0).clamp(0.0, 1.0);
+        Some(6.0 - 4.0 * progress)
+    } else {
+        None
+    }
+}
 
 /// Generates a deterministic ~5–10 minute adaptive daily lesson from the learner's
 /// [`LearnerSkillProfile`] and indexed deck corpus.
@@ -24,6 +47,7 @@ pub fn generate_daily_lesson(
     let card_map: HashMap<i64, &AnkiCard> = cards.iter().map(|c| (c.card_id, c)).collect();
     let entry_map: HashMap<i64, &ByorCorpusEntry> = corpus.iter().map(|e| (e.card_id, e)).collect();
     let perception_unlocked = profile.is_production_unlocked();
+    let listening_accuracy = profile.perception_accuracy_percent();
     let focus_skill = if perception_unlocked {
         profile.weakest_production_skill()
     } else {
@@ -37,7 +61,12 @@ pub fn generate_daily_lesson(
     let intro_cards = if perception_unlocked {
         select_exemplars_for_skill(focus_skill, corpus, &card_map, &used_card_ids, 3, true)
     } else {
-        select_contrasting_teaching_cards(focus_skill, corpus, &card_map, &used_card_ids, 3)
+        select_contrasting_teaching_cards(
+            corpus,
+            &card_map,
+            &used_card_ids,
+            PITCH_TEACHING_INTRO_LEN,
+        )
     };
     for card in &intro_cards {
         used_card_ids.insert(card.card_id);
@@ -45,23 +74,24 @@ pub fn generate_daily_lesson(
     let intro_items: Vec<LessonItem> = intro_cards
         .into_iter()
         .map(|card| {
-            let teaching = entry_map
-                .get(&card.card_id)
-                .map(|entry| build_teaching_prompt(card, entry));
-            LessonItem {
-                card: card.clone(),
-                target_clip: PracticeTargetClip::Word,
-                target_skill: focus_skill,
-                perception: None,
-                teaching,
-            }
+            let entry = entry_map.get(&card.card_id).copied();
+            build_teaching_lesson_item(card, entry, focus_skill)
         })
         .collect();
 
-    let micro_lesson_id = focus_skill.micro_lesson_id();
+    let micro_lesson_id = if perception_unlocked {
+        focus_skill.micro_lesson_id()
+    } else {
+        "four-pitch-patterns"
+    };
+    let guide_title = if perception_unlocked {
+        format!("Lesson Guide · {}", focus_skill.label())
+    } else {
+        "Lesson Guide · Pitch Pattern Listening".to_string()
+    };
     blocks.push(LessonBlock {
         kind: LessonBlockKind::TeachingIntro,
-        title: format!("Lesson Guide · {}", focus_skill.label()),
+        title: guide_title,
         subtitle: "Listen to these recordings from your deck and notice the pitch shape before any grading."
             .to_string(),
         grading_state: LessonGradingState::UngradedTeaching,
@@ -71,25 +101,32 @@ pub fn generate_daily_lesson(
 
     // 2. Contrasting Listening Practice Block
     let perception_skill = profile.weakest_perception_skill();
+    let quiz_count = if perception_unlocked {
+        5
+    } else {
+        DEFAULT_PITCH_LISTENING_QUIZ_LEN
+    };
     let perception_items = build_perception_block_items(
         perception_skill,
         corpus,
         &card_map,
         &mut used_card_ids,
-        5,
+        listening_accuracy,
+        quiz_count,
     );
     if !perception_items.is_empty() {
         let subtitle = if perception_unlocked {
             "Pick the pitch shape you hear (keys 1–4).".to_string()
         } else {
+            let (passed, _) = profile.perception_totals();
             format!(
-                "Listening Stage: reach {:.0}% accuracy (or pass the Placement Check) to unlock speaking drills.",
-                LearnerSkillProfile::PERCEPTION_UNLOCK_THRESHOLD
+                "Listening Stage ({passed}/{} passed, {listening_accuracy:.0}% accuracy): reach 100 passed items at 85%+ accuracy to unlock speaking.",
+                LearnerSkillProfile::PERCEPTION_MIN_PASSED_ITEMS,
             )
         };
         blocks.push(LessonBlock {
             kind: LessonBlockKind::PerceptionDrill,
-            title: "Listening Practice".to_string(),
+            title: "Pitch Pattern Listening".to_string(),
             subtitle,
             grading_state: LessonGradingState::Graded,
             micro_lesson_id: None,
@@ -113,6 +150,8 @@ pub fn generate_daily_lesson(
                     target_skill: focus_skill,
                     perception: None,
                     teaching: None,
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
@@ -139,6 +178,8 @@ pub fn generate_daily_lesson(
                     target_skill: focus_skill,
                     perception: None,
                     teaching: None,
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
@@ -168,6 +209,8 @@ pub fn generate_daily_lesson(
                     target_skill: SkillKey::RhythmDurationAccuracy,
                     perception: None,
                     teaching: None,
+                    audio_slice_ms: None,
+                    phrase_slice: None,
                 })
                 .collect();
             blocks.push(LessonBlock {
@@ -185,10 +228,16 @@ pub fn generate_daily_lesson(
         }
     }
 
+    let focus_label = if perception_unlocked {
+        focus_skill.label().to_string()
+    } else {
+        "Pitch Pattern Listening".to_string()
+    };
+
     DailyLessonPlan {
         date,
         focus_skill,
-        focus_label: focus_skill.label().to_string(),
+        focus_label,
         perception_unlocked,
         sentence_length_ceiling: profile.sentence_length_ceiling,
         blocks,
@@ -212,12 +261,12 @@ pub fn generate_focused_practice_lesson(
     match kind {
         FocusedPracticeKind::PitchListening => {
             let focus_skill = profile.weakest_perception_skill();
+            let listening_accuracy = profile.perception_accuracy_percent();
             let intro_cards = select_contrasting_teaching_cards(
-                focus_skill,
                 corpus,
                 &card_map,
                 &used_card_ids,
-                3,
+                PITCH_TEACHING_INTRO_LEN,
             );
             for c in &intro_cards {
                 used_card_ids.insert(c.card_id);
@@ -225,20 +274,16 @@ pub fn generate_focused_practice_lesson(
             if !intro_cards.is_empty() {
                 blocks.push(LessonBlock {
                     kind: LessonBlockKind::TeachingIntro,
-                    title: "Lesson Guide · Pitch Listening".to_string(),
-                    subtitle: "Hear each pitch shape before testing your ear.".to_string(),
+                    title: "Lesson Guide · Pitch Pattern Listening".to_string(),
+                    subtitle: "Hear two examples from each pitch pattern before the quiz."
+                        .to_string(),
                     grading_state: LessonGradingState::UngradedTeaching,
                     micro_lesson_id: Some("four-pitch-patterns".to_string()),
                     items: intro_cards
                         .into_iter()
-                        .map(|card| LessonItem {
-                            teaching: entry_map
-                                .get(&card.card_id)
-                                .map(|entry| build_teaching_prompt(card, entry)),
-                            card: card.clone(),
-                            target_clip: PracticeTargetClip::Word,
-                            target_skill: focus_skill,
-                            perception: None,
+                        .map(|card| {
+                            let entry = entry_map.get(&card.card_id).copied();
+                            build_teaching_lesson_item(card, entry, focus_skill)
                         })
                         .collect(),
                 });
@@ -249,16 +294,62 @@ pub fn generate_focused_practice_lesson(
                 corpus,
                 &card_map,
                 &mut used_card_ids,
-                6,
+                listening_accuracy,
+                DEFAULT_PITCH_LISTENING_QUIZ_LEN,
             );
             if !quiz_items.is_empty() {
                 blocks.push(LessonBlock {
                     kind: LessonBlockKind::PerceptionDrill,
-                    title: "Listening Practice · Contrasting Patterns".to_string(),
-                    subtitle: "Pick the pitch shape you hear (keys 1–4).".to_string(),
+                    title: "Pitch Pattern Listening".to_string(),
+                    subtitle: "Pick the pitch pattern you hear (keys 1–4).".to_string(),
                     grading_state: LessonGradingState::Graded,
                     micro_lesson_id: None,
                     items: quiz_items,
+                });
+            }
+
+            DailyLessonPlan {
+                date,
+                focus_skill,
+                focus_label: "Pitch Pattern Listening".to_string(),
+                perception_unlocked: profile.is_production_unlocked(),
+                sentence_length_ceiling: profile.sentence_length_ceiling,
+                blocks,
+            }
+        }
+        FocusedPracticeKind::PitchAccent => {
+            let focus_skill = profile.weakest_production_skill();
+            let mut candidates: Vec<&ByorCorpusEntry> = corpus
+                .iter()
+                .filter(|e| card_map.contains_key(&e.card_id) && e.mora_count >= 2)
+                .collect();
+            sort_corpus_preferring_3_to_4_morae(&mut candidates, &card_map);
+            let chosen = interleave_four_pattern_buckets(&candidates, 20);
+            let drill_items: Vec<LessonItem> = chosen
+                .into_iter()
+                .filter_map(|entry| {
+                    let card = (*card_map.get(&entry.card_id)?).clone();
+                    let target_skill = production_skill_for_entry(entry);
+                    Some(LessonItem {
+                        card,
+                        target_clip: PracticeTargetClip::Word,
+                        target_skill,
+                        perception: None,
+                        teaching: None,
+                        audio_slice_ms: None,
+                        phrase_slice: None,
+                    })
+                })
+                .collect();
+            if !drill_items.is_empty() {
+                blocks.push(LessonBlock {
+                    kind: LessonBlockKind::BlockedProduction,
+                    title: "Pitch Accent Speaking".to_string(),
+                    subtitle: "Speak words across your deck's pitch patterns and compare your live pitch curve."
+                        .to_string(),
+                    grading_state: LessonGradingState::Graded,
+                    micro_lesson_id: None,
+                    items: drill_items,
                 });
             }
 
@@ -291,14 +382,9 @@ pub fn generate_focused_practice_lesson(
                     micro_lesson_id: Some("long-vowels-geminates-nasal".to_string()),
                     items: intro_cards
                         .into_iter()
-                        .map(|card| LessonItem {
-                            teaching: entry_map
-                                .get(&card.card_id)
-                                .map(|entry| build_teaching_prompt(card, entry)),
-                            card: card.clone(),
-                            target_clip: PracticeTargetClip::Word,
-                            target_skill: rhythm_skill,
-                            perception: None,
+                        .map(|card| {
+                            let entry = entry_map.get(&card.card_id).copied();
+                            build_teaching_lesson_item(card, entry, rhythm_skill)
                         })
                         .collect(),
                 });
@@ -322,6 +408,8 @@ pub fn generate_focused_practice_lesson(
                             target_skill: rhythm_skill,
                             perception: None,
                             teaching: None,
+                            audio_slice_ms: None,
+                            phrase_slice: None,
                         })
                         .collect(),
                 });
@@ -344,6 +432,8 @@ pub fn generate_focused_practice_lesson(
                             target_skill: rhythm_skill,
                             perception: None,
                             teaching: None,
+                            audio_slice_ms: None,
+                            phrase_slice: None,
                         })
                         .collect(),
                 });
@@ -386,6 +476,8 @@ pub fn generate_focused_practice_lesson(
                             target_skill: skill,
                             perception: None,
                             teaching: None,
+                            audio_slice_ms: None,
+                            phrase_slice: None,
                         })
                         .collect(),
                 });
@@ -417,6 +509,8 @@ pub fn generate_focused_practice_lesson(
                             target_skill: skill,
                             perception: None,
                             teaching: None,
+                            audio_slice_ms: None,
+                            phrase_slice: None,
                         })
                         .collect(),
                 });
@@ -451,14 +545,9 @@ pub fn generate_focused_practice_lesson(
                     micro_lesson_id: Some("mora-timing-vs-stress".to_string()),
                     items: intro_cards
                         .into_iter()
-                        .map(|card| LessonItem {
-                            teaching: entry_map
-                                .get(&card.card_id)
-                                .map(|entry| build_teaching_prompt(card, entry)),
-                            card: card.clone(),
-                            target_clip: PracticeTargetClip::Word,
-                            target_skill: skill,
-                            perception: None,
+                        .map(|card| {
+                            let entry = entry_map.get(&card.card_id).copied();
+                            build_teaching_lesson_item(card, entry, skill)
                         })
                         .collect(),
                 });
@@ -481,6 +570,8 @@ pub fn generate_focused_practice_lesson(
                             target_skill: skill,
                             perception: None,
                             teaching: None,
+                            audio_slice_ms: None,
+                            phrase_slice: None,
                         })
                         .collect(),
                 });
@@ -498,8 +589,8 @@ pub fn generate_focused_practice_lesson(
     }
 }
 
-/// Builds a 4-question Placement Check covering contrasting pitch patterns and particle phrases
-/// so experienced learners can unlock Word Pronunciation immediately.
+/// Builds a 4-question Placement Check covering all four contrasting pitch patterns so
+/// experienced learners can unlock Word Pronunciation immediately.
 pub fn generate_placement_check(
     corpus: &[ByorCorpusEntry],
     cards: &[AnkiCard],
@@ -511,54 +602,64 @@ pub fn generate_placement_check(
         corpus,
         &card_map,
         &mut used,
+        75.0,
         4,
     )
 }
 
-/// Builds Kotu-style multiple-choice pitch-shape options for a deck recording.
-///
-/// Isolated citation words collapse *Heiban* and *Odaka* into a single `"Flat (Heiban / Odaka)"`
-/// choice, whereas particle phrases separate *Heiban* (`L→H→H`) from *Odaka* (`L→H→L`).
+/// Builds 4-choice pitch-pattern listening options (*Heiban*, *Atamadaka*, *Nakadaka*, *Odaka*)
+/// for a deck recording, using word + particle phrase clips when available.
 pub fn build_perception_question(
     card: &AnkiCard,
     entry: &ByorCorpusEntry,
     target_skill: SkillKey,
 ) -> PerceptionQuestion {
-    let is_particle_phrase = entry.has_particle_context
-        && matches!(
-            entry.pitch_pattern,
-            PitchPatternKind::Heiban | PitchPatternKind::Odaka
-        );
+    let word_utt = resolve_canonical_card_target(card, PracticeTargetClip::Word)
+        .ok()
+        .flatten();
+    let sentence_utt = resolve_canonical_card_target(card, PracticeTargetClip::Sentence)
+        .ok()
+        .flatten();
+    let phrase = extract_word_particle_phrase(card, word_utt.as_ref(), sentence_utt.as_ref());
+    let has_sentence_audio = card
+        .sentence_audio
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_particle_phrase =
+        has_sentence_audio && (phrase.is_some() || entry.has_particle_context);
+
     let morae = segment_kana_into_morae(&entry.canonical_kana);
     let correct = entry.pitch_pattern;
+    let particle_morae: Vec<String> = phrase
+        .as_ref()
+        .map(|p| p.particle_morae.clone())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| {
+            entry
+                .particle_surface
+                .as_deref()
+                .map(segment_kana_into_morae)
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| vec!["が".to_string()])
+        });
 
-    let candidate_patterns: Vec<PitchPatternKind> = if is_particle_phrase {
-        vec![
-            PitchPatternKind::Atamadaka,
-            PitchPatternKind::Nakadaka,
-            PitchPatternKind::Heiban,
-            PitchPatternKind::Odaka,
-        ]
-    } else {
-        vec![
-            PitchPatternKind::Atamadaka,
-            PitchPatternKind::Nakadaka,
-            PitchPatternKind::Heiban,
-        ]
-    };
+    let candidate_patterns = [
+        PitchPatternKind::Heiban,
+        PitchPatternKind::Atamadaka,
+        PitchPatternKind::Nakadaka,
+        PitchPatternKind::Odaka,
+    ];
 
     let options = candidate_patterns
         .into_iter()
         .enumerate()
         .map(|(index, pattern)| {
-            let is_correct = if !is_particle_phrase
-                && matches!(correct, PitchPatternKind::Heiban | PitchPatternKind::Odaka)
-            {
-                pattern == PitchPatternKind::Heiban
-            } else {
-                pattern == correct
+            let is_correct = match correct {
+                PitchPatternKind::MultiPhrase => pattern == PitchPatternKind::Nakadaka,
+                _ => pattern == correct,
             };
-            let mora_specs = synthesize_pattern_mora_specs(&morae, pattern, is_particle_phrase);
+            let mora_specs =
+                synthesize_pattern_mora_specs(&morae, pattern, is_particle_phrase, &particle_morae);
             PerceptionOption {
                 index,
                 label: pattern.perception_label(is_particle_phrase).to_string(),
@@ -586,18 +687,32 @@ pub fn build_perception_question(
         correct_pattern: correct,
         options,
         target_skill,
+        highlighted_phrase: phrase.as_ref().map(|p| p.target_phrase.clone()),
+        sentence_context: phrase.as_ref().map(|p| p.sentence_text.clone()),
     }
 }
 
 /// Builds a rich [`TeachingPromptInfo`] with pitch-shape cells, exact pattern label,
 /// and a plain-English listening tip.
 pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> TeachingPromptInfo {
-    let resolved = resolve_canonical_card_target(card, PracticeTargetClip::Word)
+    let resolved_word = resolve_canonical_card_target(card, PracticeTargetClip::Word)
         .ok()
         .flatten()
         .filter(|utt| !utt.morae.is_empty() && utt.accent_phrase_count <= 1);
+    let resolved_sentence = card
+        .sentence_audio
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        .then(|| {
+            resolve_canonical_card_target(card, PracticeTargetClip::Sentence)
+                .ok()
+                .flatten()
+        })
+        .flatten();
+    let phrase =
+        extract_word_particle_phrase(card, resolved_word.as_ref(), resolved_sentence.as_ref());
 
-    let (canonical_kana, pattern, mora_specs, drop_pos) = if let Some(utt) = resolved {
+    let (canonical_kana, pattern, mut mora_specs, drop_pos) = if let Some(utt) = resolved_word {
         let pattern = PitchPatternKind::from_canonical_utterance(&utt);
         let drop_pos = utt.morae.iter().position(|m| m.is_accent_nucleus);
         let specs = utt
@@ -614,7 +729,7 @@ pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> Teachi
         (utt.canonical_kana, pattern, specs, drop_pos)
     } else {
         let morae = segment_kana_into_morae(&entry.canonical_kana);
-        let specs = synthesize_pattern_mora_specs(&morae, entry.pitch_pattern, false);
+        let specs = synthesize_pattern_mora_specs(&morae, entry.pitch_pattern, false, &[]);
         let drop_pos = specs.iter().position(|(_, _, drop_after)| *drop_after);
         (
             entry.canonical_kana.clone(),
@@ -624,10 +739,27 @@ pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> Teachi
         )
     };
 
+    if let Some(phrase_info) = phrase.as_ref()
+        && card
+            .sentence_audio
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        if pattern == PitchPatternKind::Odaka
+            && let Some(last) = mora_specs.last_mut()
+        {
+            last.2 = true;
+        }
+        let particle_high = pattern == PitchPatternKind::Heiban;
+        for kana in &phrase_info.particle_morae {
+            mora_specs.push((kana.clone(), particle_high, false));
+        }
+    }
+
     let (pattern_label, listening_tip) = match pattern {
         PitchPatternKind::Heiban => (
             "Heiban · Rises on mora 2 and stays high".to_string(),
-            "Listen for a low first beat, then a steady high tone all the way to the end."
+            "Listen for a low first beat, then a steady high tone that stays high onto the following particle."
                 .to_string(),
         ),
         PitchPatternKind::Atamadaka => (
@@ -645,8 +777,8 @@ pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> Teachi
             )
         }
         PitchPatternKind::Odaka => (
-            "Odaka · Drops onto a following particle".to_string(),
-            "On its own it sounds flat like Heiban, but notice how the pitch drops onto the next particle."
+            "Odaka · Drops onto the following particle".to_string(),
+            "Unlike Heiban, the voice drops sharply onto the particle right after the word ends."
                 .to_string(),
         ),
         PitchPatternKind::MultiPhrase => (
@@ -661,6 +793,49 @@ pub fn build_teaching_prompt(card: &AnkiCard, entry: &ByorCorpusEntry) -> Teachi
         listening_tip,
         mora_specs,
         canonical_kana,
+        highlighted_phrase: phrase.as_ref().map(|p| p.target_phrase.clone()),
+        sentence_context: phrase.as_ref().map(|p| p.sentence_text.clone()),
+    }
+}
+
+fn build_teaching_lesson_item(
+    card: &AnkiCard,
+    entry: Option<&ByorCorpusEntry>,
+    target_skill: SkillKey,
+) -> LessonItem {
+    let teaching = entry.map(|e| build_teaching_prompt(card, e));
+    let word_utt = resolve_canonical_card_target(card, PracticeTargetClip::Word)
+        .ok()
+        .flatten();
+    let sentence_utt = resolve_canonical_card_target(card, PracticeTargetClip::Sentence)
+        .ok()
+        .flatten();
+    let phrase_slice = extract_word_particle_phrase(card, word_utt.as_ref(), sentence_utt.as_ref());
+    let has_sentence_audio = card
+        .sentence_audio
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let use_sentence_phrase = has_sentence_audio
+        && (phrase_slice.is_some() || entry.is_some_and(|e| e.has_particle_context));
+    let target_clip = if use_sentence_phrase {
+        PracticeTargetClip::Sentence
+    } else {
+        PracticeTargetClip::Word
+    };
+    let audio_slice_ms = if use_sentence_phrase {
+        entry.and_then(|e| e.phrase_slice_start_ms.zip(e.phrase_slice_end_ms))
+    } else {
+        None
+    };
+
+    LessonItem {
+        card: card.clone(),
+        target_clip,
+        target_skill,
+        perception: None,
+        teaching,
+        audio_slice_ms,
+        phrase_slice,
     }
 }
 
@@ -670,6 +845,34 @@ fn teaching_length_rank(mora_count: usize) -> u8 {
         5 | 6 => 1,
         7.. => 2,
         _ => 3,
+    }
+}
+
+fn has_particle_phrase_clip(entry: &ByorCorpusEntry, card_map: &HashMap<i64, &AnkiCard>) -> bool {
+    let has_sentence_audio = card_map
+        .get(&entry.card_id)
+        .and_then(|c| c.sentence_audio.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    has_sentence_audio && (entry.particle_surface.is_some() || entry.has_particle_context)
+}
+
+fn compare_pitch_contrast(
+    a: Option<f32>,
+    b: Option<f32>,
+    accuracy_percent: f32,
+) -> std::cmp::Ordering {
+    match (a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite())) {
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(va), Some(vb)) => match target_pitch_contrast_for_accuracy(accuracy_percent) {
+            Some(target) if target.is_infinite() => vb.total_cmp(&va),
+            Some(target) => (va - target)
+                .abs()
+                .total_cmp(&(vb - target).abs())
+                .then_with(|| vb.total_cmp(&va)),
+            None => va.total_cmp(&vb),
+        },
     }
 }
 
@@ -686,6 +889,38 @@ fn sort_corpus_preferring_3_to_4_morae(
             .map_or(0, |c| c.audio_issues.len());
         teaching_length_rank(a.mora_count)
             .cmp(&teaching_length_rank(b.mora_count))
+            .then_with(|| a_issues.cmp(&b_issues))
+            .then_with(|| a.last_practiced_at_ms.cmp(&b.last_practiced_at_ms))
+            .then_with(|| a.practice_count.cmp(&b.practice_count))
+            .then_with(|| a.card_id.cmp(&b.card_id))
+    });
+}
+
+fn sort_corpus_for_pitch_listening(
+    entries: &mut [&ByorCorpusEntry],
+    card_map: &HashMap<i64, &AnkiCard>,
+    listening_accuracy_percent: f32,
+) {
+    entries.sort_by(|a, b| {
+        let a_phrase = has_particle_phrase_clip(a, card_map);
+        let b_phrase = has_particle_phrase_clip(b, card_map);
+        let a_issues = card_map
+            .get(&a.card_id)
+            .map_or(0, |c| c.audio_issues.len());
+        let b_issues = card_map
+            .get(&b.card_id)
+            .map_or(0, |c| c.audio_issues.len());
+
+        b_phrase
+            .cmp(&a_phrase)
+            .then_with(|| teaching_length_rank(a.mora_count).cmp(&teaching_length_rank(b.mora_count)))
+            .then_with(|| {
+                compare_pitch_contrast(
+                    a.pitch_contrast_st,
+                    b.pitch_contrast_st,
+                    listening_accuracy_percent,
+                )
+            })
             .then_with(|| a_issues.cmp(&b_issues))
             .then_with(|| a.last_practiced_at_ms.cmp(&b.last_practiced_at_ms))
             .then_with(|| a.practice_count.cmp(&b.practice_count))
@@ -752,7 +987,6 @@ fn take_cards_with_fallback<'a>(
 }
 
 fn select_contrasting_teaching_cards<'a>(
-    focus_skill: SkillKey,
     corpus: &[ByorCorpusEntry],
     card_map: &HashMap<i64, &'a AnkiCard>,
     used_card_ids: &HashSet<i64>,
@@ -766,66 +1000,26 @@ fn select_contrasting_teaching_cards<'a>(
                 && e.mora_count >= 2
         })
         .collect();
-    sort_corpus_preferring_3_to_4_morae(&mut available, card_map);
+    // For Teaching guides, favor word+particle phrases, 3-4 morae, and clear prominent contrast (< 65% sorting).
+    sort_corpus_for_pitch_listening(&mut available, card_map, 0.0);
 
-    let mut atamadaka = Vec::new();
-    let mut nakadaka = Vec::new();
-    let mut flat = Vec::new();
-    for entry in &available {
-        match entry.pitch_pattern {
-            PitchPatternKind::Atamadaka => atamadaka.push(*entry),
-            PitchPatternKind::Nakadaka => nakadaka.push(*entry),
-            PitchPatternKind::Heiban | PitchPatternKind::Odaka | PitchPatternKind::MultiPhrase => {
-                flat.push(*entry);
-            }
+    let ordered = interleave_four_pattern_buckets(&available, limit);
+    ordered
+        .into_iter()
+        .filter_map(|entry| card_map.get(&entry.card_id).copied())
+        .collect()
+}
+
+fn production_skill_for_entry(entry: &ByorCorpusEntry) -> SkillKey {
+    match entry.pitch_pattern {
+        PitchPatternKind::Heiban if entry.is_heavy_initial => {
+            SkillKey::ProductionHeavyInitialHeiban
         }
+        PitchPatternKind::Heiban | PitchPatternKind::MultiPhrase => SkillKey::ProductionHeiban,
+        PitchPatternKind::Atamadaka => SkillKey::ProductionAtamadaka,
+        PitchPatternKind::Nakadaka => SkillKey::ProductionNakadaka,
+        PitchPatternKind::Odaka => SkillKey::ProductionOdaka,
     }
-
-    let mut buckets = match focus_skill {
-        SkillKey::PerceptionNakadaka => vec![nakadaka, flat, atamadaka],
-        SkillKey::PerceptionFlatIsolated | SkillKey::PerceptionHeibanVsOdakaParticle => {
-            vec![flat, atamadaka, nakadaka]
-        }
-        _ => vec![atamadaka, nakadaka, flat],
-    };
-
-    let mut chosen = Vec::with_capacity(limit);
-    let mut seen = HashSet::new();
-    let mut round = 0;
-    while chosen.len() < limit {
-        let mut added_any = false;
-        for bucket in &mut buckets {
-            if chosen.len() >= limit {
-                break;
-            }
-            if let Some(entry) = bucket.get(round).copied()
-                && seen.insert(entry.card_id)
-                && let Some(&card) = card_map.get(&entry.card_id)
-            {
-                chosen.push(card);
-                added_any = true;
-            }
-        }
-        if !added_any {
-            break;
-        }
-        round += 1;
-    }
-
-    if chosen.len() < limit {
-        for entry in available {
-            if chosen.len() >= limit {
-                break;
-            }
-            if seen.insert(entry.card_id)
-                && let Some(&card) = card_map.get(&entry.card_id)
-            {
-                chosen.push(card);
-            }
-        }
-    }
-
-    chosen
 }
 
 fn perception_skill_for_entry(entry: &ByorCorpusEntry, requested: SkillKey) -> SkillKey {
@@ -852,69 +1046,34 @@ fn perception_skill_for_entry(entry: &ByorCorpusEntry, requested: SkillKey) -> S
     }
 }
 
-fn interleave_contrasting_buckets<'a>(
+fn interleave_four_pattern_buckets<'a>(
     entries: &[&'a ByorCorpusEntry],
-    perception_skill: SkillKey,
     count: usize,
 ) -> Vec<&'a ByorCorpusEntry> {
     if count == 0 || entries.is_empty() {
         return Vec::new();
     }
-    let mut buckets: Vec<Vec<&ByorCorpusEntry>> =
-        if perception_skill == SkillKey::PerceptionHeibanVsOdakaParticle {
-            let mut heiban_particle = Vec::new();
-            let mut odaka_particle = Vec::new();
-            let mut atamadaka = Vec::new();
-            let mut nakadaka = Vec::new();
-            let mut flat_other = Vec::new();
-            for &entry in entries {
-                match entry.pitch_pattern {
-                    PitchPatternKind::Heiban if entry.has_particle_context => {
-                        heiban_particle.push(entry);
-                    }
-                    PitchPatternKind::Odaka if entry.has_particle_context => {
-                        odaka_particle.push(entry);
-                    }
-                    PitchPatternKind::Atamadaka => atamadaka.push(entry),
-                    PitchPatternKind::Nakadaka => nakadaka.push(entry),
-                    PitchPatternKind::Heiban
-                    | PitchPatternKind::Odaka
-                    | PitchPatternKind::MultiPhrase => flat_other.push(entry),
-                }
-            }
-            vec![
-                heiban_particle,
-                odaka_particle,
-                atamadaka,
-                nakadaka,
-                flat_other,
-            ]
-        } else {
-            let mut atamadaka = Vec::new();
-            let mut nakadaka = Vec::new();
-            let mut flat = Vec::new();
-            for &entry in entries {
-                match entry.pitch_pattern {
-                    PitchPatternKind::Atamadaka => atamadaka.push(entry),
-                    PitchPatternKind::Nakadaka => nakadaka.push(entry),
-                    PitchPatternKind::Heiban
-                    | PitchPatternKind::Odaka
-                    | PitchPatternKind::MultiPhrase => flat.push(entry),
-                }
-            }
-            match perception_skill {
-                SkillKey::PerceptionNakadaka => vec![nakadaka, atamadaka, flat],
-                SkillKey::PerceptionFlatIsolated => vec![flat, atamadaka, nakadaka],
-                _ => vec![atamadaka, nakadaka, flat],
-            }
-        };
-
+    let mut heiban = Vec::new();
+    let mut atamadaka = Vec::new();
+    let mut nakadaka = Vec::new();
+    let mut odaka = Vec::new();
+    let mut other = Vec::new();
+    for &entry in entries {
+        match entry.pitch_pattern {
+            PitchPatternKind::Heiban => heiban.push(entry),
+            PitchPatternKind::Atamadaka => atamadaka.push(entry),
+            PitchPatternKind::Nakadaka => nakadaka.push(entry),
+            PitchPatternKind::Odaka => odaka.push(entry),
+            PitchPatternKind::MultiPhrase => other.push(entry),
+        }
+    }
+    let buckets = [heiban, atamadaka, nakadaka, odaka];
     let mut chosen: Vec<&ByorCorpusEntry> = Vec::with_capacity(count);
     let mut chosen_ids = HashSet::new();
     let mut round = 0;
     while chosen.len() < count {
         let mut added_any = false;
-        for bucket in &mut buckets {
+        for bucket in &buckets {
             if chosen.len() >= count {
                 break;
             }
@@ -930,6 +1089,17 @@ fn interleave_contrasting_buckets<'a>(
         }
         round += 1;
     }
+
+    if chosen.len() < count {
+        for entry in other.into_iter().chain(entries.iter().copied()) {
+            if chosen.len() >= count {
+                break;
+            }
+            if chosen_ids.insert(entry.card_id) {
+                chosen.push(entry);
+            }
+        }
+    }
     chosen
 }
 
@@ -938,6 +1108,7 @@ fn build_perception_block_items(
     corpus: &[ByorCorpusEntry],
     card_map: &HashMap<i64, &AnkiCard>,
     used_card_ids: &mut HashSet<i64>,
+    listening_accuracy_percent: f32,
     count: usize,
 ) -> Vec<LessonItem> {
     let mut available: Vec<&ByorCorpusEntry> = corpus
@@ -948,7 +1119,7 @@ fn build_perception_block_items(
                 && e.mora_count >= 2
         })
         .collect();
-    sort_corpus_preferring_3_to_4_morae(&mut available, card_map);
+    sort_corpus_for_pitch_listening(&mut available, card_map, listening_accuracy_percent);
 
     // Strictly prefer 3-4 mora words before falling back to shorter/longer words.
     let ideal_len: Vec<&ByorCorpusEntry> = available
@@ -956,16 +1127,40 @@ fn build_perception_block_items(
         .copied()
         .filter(|e| matches!(e.mora_count, 3 | 4))
         .collect();
-    let mut chosen = interleave_contrasting_buckets(&ideal_len, perception_skill, count);
+    let mut chosen = interleave_four_pattern_buckets(&ideal_len, count);
     if chosen.len() < count {
-        let chosen_ids: HashSet<i64> = chosen.iter().map(|e| e.card_id).collect();
+        let mut chosen_ids: HashSet<i64> = chosen.iter().map(|e| e.card_id).collect();
         let remaining: Vec<&ByorCorpusEntry> = available
             .iter()
             .copied()
             .filter(|e| !chosen_ids.contains(&e.card_id))
             .collect();
-        let extra = interleave_contrasting_buckets(&remaining, perception_skill, count - chosen.len());
-        chosen.extend(extra);
+        let extra = interleave_four_pattern_buckets(&remaining, count - chosen.len());
+        for entry in extra {
+            if chosen_ids.insert(entry.card_id) {
+                chosen.push(entry);
+            }
+        }
+    }
+
+    // If a small deck (< 28 cards) was partially used by TeachingIntro, top up uniquely from the deck
+    // so a >= 20-card deck still reaches full quiz length without duplicating items within the quiz.
+    if chosen.len() < count {
+        let mut fallback_pool: Vec<&ByorCorpusEntry> = corpus
+            .iter()
+            .filter(|e| card_map.contains_key(&e.card_id) && e.mora_count >= 2)
+            .collect();
+        sort_corpus_for_pitch_listening(&mut fallback_pool, card_map, listening_accuracy_percent);
+        let mut chosen_ids: HashSet<i64> = chosen.iter().map(|e| e.card_id).collect();
+        let remaining: Vec<&ByorCorpusEntry> = fallback_pool
+            .into_iter()
+            .filter(|e| !chosen_ids.contains(&e.card_id))
+            .collect();
+        for entry in interleave_four_pattern_buckets(&remaining, count - chosen.len()) {
+            if chosen_ids.insert(entry.card_id) {
+                chosen.push(entry);
+            }
+        }
     }
 
     chosen
@@ -975,15 +1170,28 @@ fn build_perception_block_items(
             used_card_ids.insert(card.card_id);
             let item_skill = perception_skill_for_entry(entry, perception_skill);
             let question = build_perception_question(&card, entry, item_skill);
-            let target_clip = if question.is_particle_phrase
+            let word_utt = resolve_canonical_card_target(&card, PracticeTargetClip::Word)
+                .ok()
+                .flatten();
+            let sentence_utt = resolve_canonical_card_target(&card, PracticeTargetClip::Sentence)
+                .ok()
+                .flatten();
+            let phrase_slice =
+                extract_word_particle_phrase(&card, word_utt.as_ref(), sentence_utt.as_ref());
+            let use_sentence = question.is_particle_phrase
                 && card
                     .sentence_audio
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
+                    .is_some_and(|s| !s.trim().is_empty());
+            let target_clip = if use_sentence {
                 PracticeTargetClip::Sentence
             } else {
                 PracticeTargetClip::Word
+            };
+            let audio_slice_ms = if use_sentence {
+                entry.phrase_slice_start_ms.zip(entry.phrase_slice_end_ms)
+            } else {
+                None
             };
             Some(LessonItem {
                 card,
@@ -991,6 +1199,8 @@ fn build_perception_block_items(
                 target_skill: item_skill,
                 perception: Some(question),
                 teaching: None,
+                audio_slice_ms,
+                phrase_slice,
             })
         })
         .collect()
@@ -1117,8 +1327,14 @@ fn synthesize_pattern_mora_specs(
     morae: &[String],
     pattern: PitchPatternKind,
     is_particle_phrase: bool,
+    particle_morae: &[String],
 ) -> Vec<(String, bool, bool)> {
-    let mut specs = Vec::with_capacity(morae.len() + usize::from(is_particle_phrase));
+    let extra_len = if is_particle_phrase {
+        particle_morae.len().max(1)
+    } else {
+        0
+    };
+    let mut specs = Vec::with_capacity(morae.len() + extra_len);
     let len = morae.len();
     for (idx, kana) in morae.iter().enumerate() {
         let (is_high, drop_after) = match pattern {
@@ -1134,7 +1350,13 @@ fn synthesize_pattern_mora_specs(
     }
     if is_particle_phrase {
         let particle_high = pattern == PitchPatternKind::Heiban;
-        specs.push(("が".to_string(), particle_high, false));
+        if particle_morae.is_empty() {
+            specs.push(("が".to_string(), particle_high, false));
+        } else {
+            for p_kana in particle_morae {
+                specs.push((p_kana.clone(), particle_high, false));
+            }
+        }
     }
     specs
 }

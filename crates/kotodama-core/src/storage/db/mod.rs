@@ -276,7 +276,8 @@ impl KotodamaDb {
             .conn
             .query_row(
                 "SELECT audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
-                        pitch_matched, issues_json, reference_realization_json, verified_at
+                        pitch_matched, issues_json, reference_realization_json, pitch_contrast_st,
+                        verified_at
                  FROM reference_audio_verifications
                  WHERE audio_sha256 = ?1 AND canonical_target_key = ?2",
                 params![audio_sha256, canonical_target_key],
@@ -288,7 +289,8 @@ impl KotodamaDb {
                     let pitch_matched = r.get::<_, Option<i64>>(4)?.map(|v| v != 0);
                     let issues_json: String = r.get(5)?;
                     let realization_json: Option<String> = r.get(6)?;
-                    let verified_raw: String = r.get(7)?;
+                    let pitch_contrast_st = r.get::<_, Option<f64>>(7)?.map(|v| v as f32);
+                    let verified_raw: String = r.get(8)?;
                     Ok((
                         sha,
                         key,
@@ -297,6 +299,7 @@ impl KotodamaDb {
                         pitch_matched,
                         issues_json,
                         realization_json,
+                        pitch_contrast_st,
                         verified_raw,
                     ))
                 },
@@ -313,6 +316,7 @@ impl KotodamaDb {
                 pitch_matched,
                 issues_json,
                 realization_json,
+                pitch_contrast_st,
                 verified_raw,
             )| {
                 let issues: Vec<AudioQualityIssue> =
@@ -330,6 +334,7 @@ impl KotodamaDb {
                     pitch_matched,
                     issues,
                     reference_realization,
+                    pitch_contrast_st,
                     verified_at,
                 })
             },
@@ -352,18 +357,21 @@ impl KotodamaDb {
             .context("Failed to serialize ReferenceRealization")?;
         let pitch_int: Option<i64> = record.pitch_matched.map(i64::from);
         let mora_f64: Option<f64> = record.mora_accuracy_percent.map(f64::from);
+        let contrast_f64: Option<f64> = record.pitch_contrast_st.map(f64::from);
         self.conn
             .execute(
                 "INSERT INTO reference_audio_verifications (
                      audio_sha256, canonical_target_key, passed, mora_accuracy_percent,
-                     pitch_matched, issues_json, reference_realization_json, verified_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     pitch_matched, issues_json, reference_realization_json, pitch_contrast_st,
+                     verified_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(audio_sha256, canonical_target_key) DO UPDATE SET
                      passed = excluded.passed,
                      mora_accuracy_percent = excluded.mora_accuracy_percent,
                      pitch_matched = excluded.pitch_matched,
                      issues_json = excluded.issues_json,
                      reference_realization_json = excluded.reference_realization_json,
+                     pitch_contrast_st = COALESCE(excluded.pitch_contrast_st, reference_audio_verifications.pitch_contrast_st),
                      verified_at = excluded.verified_at",
                 params![
                     record.audio_sha256,
@@ -373,6 +381,7 @@ impl KotodamaDb {
                     pitch_int,
                     issues_json,
                     realization_json,
+                    contrast_f64,
                     format_utc(record.verified_at),
                 ],
             )
@@ -2942,6 +2951,7 @@ mod tests {
                 mora_units: Vec::new(),
                 pitch_levels: Vec::new(),
             }),
+            pitch_contrast_st: Some(4.5),
             verified_at: now,
         };
         assert!(db.get_reference_verification("deadbeef", "くつ:LH")?.is_none());

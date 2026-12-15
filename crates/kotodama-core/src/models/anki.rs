@@ -594,6 +594,9 @@ pub struct ReferenceVerificationRecord {
     /// Acoustic kana and Viterbi `H`/`L` pitch realization observed on the verified native reference clip.
     #[serde(default)]
     pub reference_realization: Option<ReferenceRealization>,
+    /// Semitone pitch-contrast magnitude measured across the canonical `H`/`L` contour.
+    #[serde(default)]
+    pub pitch_contrast_st: Option<f32>,
     /// UTC timestamp when this verification ran.
     pub verified_at: DateTime<Utc>,
 }

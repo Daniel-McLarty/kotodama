@@ -13,7 +13,74 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::models::DecodedAudio;
+use crate::models::{DecodedAudio, MoraTimeSpan};
+
+/// Pre-speech padding (`ms`) retained before a sliced word + particle phrase.
+pub const WORD_PARTICLE_PRE_PAD_MS: f32 = 150.0;
+/// Post-speech padding (`ms`) retained after a sliced word + particle phrase.
+pub const WORD_PARTICLE_POST_PAD_MS: f32 = 250.0;
+
+/// Computes a clamped `(start_ms, end_ms)` window covering `mora_range` inside `spans` with padding.
+pub fn compute_mora_slice_window_ms(
+    spans: &[MoraTimeSpan],
+    mora_range: (usize, usize),
+    audio_duration_ms: f32,
+    pre_pad_ms: f32,
+    post_pad_ms: f32,
+) -> Option<(f32, f32)> {
+    let (start_idx, end_idx) = mora_range;
+    if start_idx >= end_idx
+        || end_idx > spans.len()
+        || !audio_duration_ms.is_finite()
+        || audio_duration_ms <= 0.0
+    {
+        return None;
+    }
+
+    let raw_start = spans[start_idx].start_ms;
+    let raw_end = spans[end_idx - 1].end_ms;
+    if !raw_start.is_finite() || !raw_end.is_finite() || raw_end <= raw_start {
+        return None;
+    }
+
+    let start_ms = (raw_start - pre_pad_ms.max(0.0)).max(0.0);
+    let end_ms = (raw_end + post_pad_ms.max(0.0)).min(audio_duration_ms);
+    if end_ms > start_ms {
+        Some((start_ms, end_ms))
+    } else {
+        None
+    }
+}
+
+/// Slices `audio` cleanly to `[start_ms, end_ms]`, falling back to `audio` if bounds are invalid.
+pub fn slice_decoded_audio_ms(audio: &DecodedAudio, start_ms: f32, end_ms: f32) -> DecodedAudio {
+    let channels = usize::from(audio.channels.max(1));
+    let total_frames = audio.samples.len() / channels;
+    if audio.sample_rate == 0
+        || total_frames == 0
+        || !start_ms.is_finite()
+        || !end_ms.is_finite()
+        || end_ms <= start_ms
+    {
+        return audio.clone();
+    }
+
+    let rate = audio.sample_rate as f32;
+    let start_frame = ((start_ms.max(0.0) / 1000.0) * rate).floor() as usize;
+    let end_frame = ((end_ms.max(0.0) / 1000.0) * rate).ceil() as usize;
+    let start_frame = start_frame.min(total_frames);
+    let end_frame = end_frame.min(total_frames);
+
+    if end_frame <= start_frame {
+        return audio.clone();
+    }
+
+    DecodedAudio {
+        samples: audio.samples[start_frame * channels..end_frame * channels].to_vec(),
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+    }
+}
 
 /// Decodes an audio file (`.mp3`, `.ogg`, `.wav`, `.flac`, `.m4a`, etc.) into interleaved `f32` PCM.
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
@@ -239,5 +306,71 @@ mod tests {
         fs::write(&corrupt, b"definitely not valid audio bytes")?;
         assert!(decode_audio_file(&corrupt).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mora_slice_window_and_audio_slicing_respect_padding_and_clamping() {
+        let make_span = |kana: &str, start_ms: f32, end_ms: f32| MoraTimeSpan {
+            kana: kana.to_string(),
+            start_ms,
+            end_ms,
+            nucleus_start_ms: start_ms + 10.0,
+            nucleus_end_ms: end_ms - 10.0,
+            start_frame: 0,
+            end_frame: 1,
+            total_frames: 10,
+        };
+        let spans = vec![
+            make_span("き", 100.0, 220.0),
+            make_span("の", 220.0, 340.0),
+            make_span("う", 340.0, 440.0),
+            make_span("さ", 500.0, 620.0),
+            make_span("く", 620.0, 740.0),
+            make_span("ら", 740.0, 860.0),
+            make_span("が", 860.0, 980.0),
+            make_span("さ", 1050.0, 1180.0),
+        ];
+
+        // Mora range 3..7 covers さくらが (500ms..980ms); +/- 150/250ms = 350ms..1230ms.
+        let (start_ms, end_ms) = compute_mora_slice_window_ms(
+            &spans,
+            (3, 7),
+            2000.0,
+            WORD_PARTICLE_PRE_PAD_MS,
+            WORD_PARTICLE_POST_PAD_MS,
+        )
+        .expect("valid mora slice window");
+        assert!((start_ms - 350.0).abs() < 1e-4);
+        assert!((end_ms - 1230.0).abs() < 1e-4);
+
+        // Edge clamping to [0.0, duration_ms].
+        let (edge_start, edge_end) = compute_mora_slice_window_ms(
+            &spans,
+            (0, 8),
+            1200.0,
+            WORD_PARTICLE_PRE_PAD_MS,
+            WORD_PARTICLE_POST_PAD_MS,
+        )
+        .expect("clamped slice window");
+        assert!((edge_start - 0.0).abs() < 1e-4);
+        assert!((edge_end - 1200.0).abs() < 1e-4);
+
+        // Out-of-bounds range falls back cleanly to None.
+        assert!(compute_mora_slice_window_ms(&spans, (5, 20), 2000.0, 150.0, 250.0).is_none());
+
+        // Stereo interleaved PCM slice matches expected frame count.
+        let audio = DecodedAudio {
+            samples: vec![0.25_f32; 16_000 * 2 * 2], // 2.0s stereo 16 kHz
+            sample_rate: 16_000,
+            channels: 2,
+        };
+        let sliced = slice_decoded_audio_ms(&audio, start_ms, end_ms);
+        let expected_ms = (end_ms - start_ms).round() as u64;
+        assert!((sliced.duration_ms() as i64 - expected_ms as i64).abs() <= 2);
+        assert_eq!(sliced.channels, 2);
+
+        // Invalid range falls back gracefully to original buffer.
+        let fallback = slice_decoded_audio_ms(&audio, 500.0, 400.0);
+        assert_eq!(fallback.samples.len(), audio.samples.len());
     }
 }
