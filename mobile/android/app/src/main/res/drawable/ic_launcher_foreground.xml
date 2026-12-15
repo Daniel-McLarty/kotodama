@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.145"
+        android:scaleY="0.145"
+        android:translateX="16.88"
+        android:translateY="16.88">
+
+        <!-- 5 acoustic waveform bars -->
+        <group android:alpha="0.34">
+            <path
+                android:fillColor="#FFF2B5AA"
+                android:pathData="M128,216 L128,216 A14,14 0 0 1 142,230 L142,302 A14,14 0 0 1 128,316 L128,316 A14,14 0 0 1 114,302 L114,230 A14,14 0 0 1 128,216 Z" />
+            <path
+                android:fillColor="#FFD98F2B"
+                android:pathData="M190,168 L190,168 A14,14 0 0 1 204,182 L204,350 A14,14 0 0 1 190,364 L190,364 A14,14 0 0 1 176,350 L176,182 A14,14 0 0 1 190,168 Z" />
+            <path
+                android:fillColor="#FFE86A58"
+                android:pathData="M256,132 L256,132 A14,14 0 0 1 270,146 L270,370 A14,14 0 0 1 256,384 L256,384 A14,14 0 0 1 242,370 L242,146 A14,14 0 0 1 256,132 Z" />
+            <path
+                android:fillColor="#FFD98F2B"
+                android:pathData="M322,162 L322,162 A14,14 0 0 1 336,176 L336,352 A14,14 0 0 1 322,366 L322,366 A14,14 0 0 1 308,352 L308,176 A14,14 0 0 1 322,162 Z" />
+            <path
+                android:fillColor="#FFF2B5AA"
+                android:pathData="M384,212 L384,212 A14,14 0 0 1 398,226 L398,306 A14,14 0 0 1 384,320 L384,320 A14,14 0 0 1 370,306 L370,226 A14,14 0 0 1 384,212 Z" />
+        </group>
+
+        <!-- Reference baseline -->
+        <path
+            android:pathData="M92,324 L420,324"
+            android:strokeColor="#FFE6DAC8"
+            android:strokeLineCap="round"
+            android:strokeWidth="6" />
+
+        <!-- Japanese pitch-accent step contour (L -> H -> H -> L) -->
+        <path
+            android:pathData="M108,320 C138,320 152,178 196,178 L296,178 C340,178 356,320 404,320"
+            android:strokeColor="#FF52996E"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="18" />
+
+        <!-- Mora nodes -->
+        <path
+            android:fillColor="#FF52996E"
+            android:pathData="M108,299 A21,21 0 1,0 108,341 A21,21 0 1,0 108,299 Z"
+            android:strokeColor="#FFFFFDF9"
+            android:strokeWidth="7" />
+        <path
+            android:fillColor="#FF52996E"
+            android:pathData="M196,157 A21,21 0 1,0 196,199 A21,21 0 1,0 196,157 Z"
+            android:strokeColor="#FFFFFDF9"
+            android:strokeWidth="7" />
+        <path
+            android:fillColor="#FFE86A58"
+            android:pathData="M296,153 A25,25 0 1,0 296,203 A25,25 0 1,0 296,153 Z"
+            android:strokeColor="#FFFFFDF9"
+            android:strokeWidth="7" />
+        <path
+            android:fillColor="#FFFFFDF9"
+            android:pathData="M296,171 A7,7 0 1,0 296,185 A7,7 0 1,0 296,171 Z" />
+        <path
+            android:fillColor="#FF52996E"
+            android:pathData="M404,299 A21,21 0 1,0 404,341 A21,21 0 1,0 404,299 Z"
+            android:strokeColor="#FFFFFDF9"
+            android:strokeWidth="7" />
+    </group>
+</vector>

@@ -36,6 +36,15 @@ kotodama_anki_*
 # Environment & secrets
 .env
 .env.*
+*.jks
+*.keystore
+
+# Android build artifacts and generated UniFFI bindings
+mobile/android/.gradle/
+mobile/android/**/build/
+mobile/android/local.properties
+mobile/android/app/src/main/jniLibs/
+mobile/android/app/src/main/java/uniffi/
 
 # OS and editor artifacts
 .DS_Store
