@@ -32,8 +32,10 @@ if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
 fi
 
 HOST_OS="linux-x86_64"
+HOST_LIB_EXT="so"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   HOST_OS="darwin-x86_64"
+  HOST_LIB_EXT="dylib"
 fi
 TOOLCHAIN_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${HOST_OS}/bin"
 SYSROOT_LIB="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${HOST_OS}/sysroot/usr/lib"
@@ -42,8 +44,6 @@ ABIS="${KOTODAMA_ANDROID_ABIS:-arm64-v8a x86_64}"
 API_LEVEL=26
 
 mkdir -p "${JNILIBS_DIR}" "${KOTLIN_OUT_DIR}"
-
-BUILT_SO=""
 
 for ABI in ${ABIS}; do
   case "${ABI}" in
@@ -89,18 +89,21 @@ for ABI in ${ABIS}; do
   if [[ ! -f "${JNILIBS_DIR}/${ABI}/libc++_shared.so" && -f "${SYSROOT_LIB}/${TARGET}/libc++_shared.so" ]]; then
     cp -f "${SYSROOT_LIB}/${TARGET}/libc++_shared.so" "${JNILIBS_DIR}/${ABI}/libc++_shared.so"
   fi
-
-  if [[ -z "${BUILT_SO}" ]]; then
-    BUILT_SO="${JNILIBS_DIR}/${ABI}/libkotodama_ffi.so"
-  fi
 done
 
-echo "==> Generating Kotlin UniFFI bindings from ${BUILT_SO}..."
+echo "==> Generating Kotlin UniFFI bindings from unstripped host build..."
+BINDGEN_LIB="${ROOT_DIR}/target/debug/libkotodama_ffi.${HOST_LIB_EXT}"
 rm -rf "${KOTLIN_OUT_DIR}/uniffi"
 (
   cd "${ROOT_DIR}"
+  cargo build -p kotodama-ffi --lib --features bindgen-cli
   cargo run -p kotodama-ffi --features bindgen-cli --bin uniffi-bindgen -- \
-    generate --library "${BUILT_SO}" --language kotlin --no-format --out-dir "${KOTLIN_OUT_DIR}"
+    generate --library "${BINDGEN_LIB}" --language kotlin --no-format --out-dir "${KOTLIN_OUT_DIR}"
 )
+
+if [[ ! -s "${KOTLIN_OUT_DIR}/uniffi/kotodama_ffi/kotodama_ffi.kt" ]]; then
+  echo "ERROR: uniffi-bindgen did not generate ${KOTLIN_OUT_DIR}/uniffi/kotodama_ffi/kotodama_ffi.kt" >&2
+  exit 1
+fi
 
 echo "==> Android FFI build complete."
